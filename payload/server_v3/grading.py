@@ -30,6 +30,7 @@ import itertools
 import logging
 import math
 import os
+import sys
 import threading
 from collections import OrderedDict
 import time
@@ -3887,19 +3888,40 @@ class _Planner:
             # (the road bridges too, as covers of NEGATIVE half width: |half| is the deck's own cover, _under_bridge_spans
             # reads them: the ground inside a deck's span is held to its soffit and abutment seat, never over the deck)
             bspecs = roadsmod.bridge_specs(feats)
+            has_br = any(b is not None for b in bspecs)
+            urban_fn = getattr(self.store, "urban", None) if self.store is not None else None
+            lh_br = bool(getattr(self.store, "left_hand", False)) if self.store is not None else False
+            if urban_fn is None:
+                bw_mod = sys.modules.get("blockworker")
+                bw_sf = getattr(getattr(bw_mod, "_s", None), "surface", None) if bw_mod is not None else None
+                urban_fn = getattr(bw_sf, "urban", None)
+                if urban_fn is None:
+                    veg_mod = sys.modules.get("vegetation")
+                    urban_fn = getattr(getattr(veg_mod, "surface", None), "urban", None) if veg_mod is not None else None
+            rspecs_br = roadsmod.road_specs(feats, urban_fn, self.widths, lh_br) if has_br else None
+            lshifts_br = roadsmod.lane_shifts(feats, urban_fn, self.widths, lh_br) if has_br else None
+            rtapers_br = roadsmod.road_tapers(feats, urban_fn, self.widths, lh_br) if has_br else None
             placement = roadsmod.placement_context([feats], None, self.widths)
             for i, bsp in enumerate(bspecs):
                 if bsp is None:
                     continue
                 bfid = str(feats.ids[i])
+                dwk = roadsmod.deck_walks(feats, i, rspecs_br, lh_br) if rspecs_br is not None else None
+                walk_ext = max(float(dwk[0]), 0.0) if dwk else 0.0
+                sh_list = lshifts_br[i] if lshifts_br is not None else ()
+                tp_list = rtapers_br[i] if rtapers_br is not None else ()
                 for ring in roadsmod.bridge_parts(feats, i):
                     ring = placement.ring(self.frame, feats, i, np.asarray(ring, np.float64), bsp, bfid)
                     if len(ring) < 2:
                         continue
+                    sh = roadsmod.shift_at(sh_list, ring[:, 0], ring[:, 1]) if sh_list else None
+                    sh_ext = float(np.max(np.abs(sh))) if sh is not None and len(sh) else 0.0
+                    tw = roadsmod.taper_widths(bsp.width, tp_list, ring[:, 0], ring[:, 1]) if tp_list else None
+                    w_use = max(float(bsp.width), float(np.max(tw))) if tw is not None and len(tw) else float(bsp.width)
                     be, bn, _ = self.frame.geodetic_to_enu(ring[:, 1], ring[:, 0], 0.0)
                     bxy = np.stack([np.asarray(be, np.float64), np.asarray(bn, np.float64)], axis=1)
                     if float(dnp.hypot(*np.diff(bxy, axis=0).T).sum()) > 6.0:
-                        covers.append((bxy, -(bsp.width / 2 + 6.0)))
+                        covers.append((bxy, -(0.5 * w_use + walk_ext + sh_ext + 6.0)))
             opens = [(xy, spec) for _f, spec, xy, _z, k in secs if k == 0]
         # (the plans' roads as the road stage made them, or not: a tunnel's portals are graded by the stage alone,
         # whether its cells are planned yet or not (_cell_road_plans). The lowered approaches under their own ids fed
@@ -12883,8 +12905,9 @@ class PlanStore:
     first use. mapdata, elev (lat, lon -> m at PROFILE_ZOOM, raw), widths as the Grader's; wet, dem, shared (the
     planners' settings) set after it is made, as on a Grader (which forwards them here)."""
 
-    def __init__(self, mapdata, elev, widths=None):
+    def __init__(self, mapdata, elev, widths=None, urban=None, left_hand=False):
         self.md, self.elev, self.widths = mapdata, elev, widths
+        self.urban, self.left_hand = urban, bool(left_hand)
         global _ACTIVE_STORE
         _ACTIVE_STORE = self
         self.wet = None

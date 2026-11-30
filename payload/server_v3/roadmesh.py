@@ -15,9 +15,11 @@ materials render on a mesh (probe 2026-10-11: they are translucent with zwrite, 
 ribbons in one mesh draw in a fixed order and do not flicker). No collision: the tyres stay on the
 terrain, whose surface masks carry the asphalt / dirt ground models. Pure given elev.
 """
+from collections import OrderedDict
 from runtimeprofiler import step as profile_step
 import math
 import os
+import threading
 
 import numpy as np
 import dmath
@@ -3320,8 +3322,9 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
     m_v_pts = m_tv.reshape(-1, 3)
     m_v_mi = np.repeat(M[mark_t], 3)
 
-    # Precompute long marking edges for angled-hook avoidance (> 0.36 m clear of any mark angled > 31 deg)
+    # Precompute longest marking edge unit vectors per mark triangle for angular hook avoidance and corridor matching.
     ang_edges = []
+    m_dirs = np.zeros((len(m_tv), 2), dtype=np.float64)
     for li in range(len(m_tv)):
         tri2 = m_tv[li, :, :2]
         best_l = 0.0
@@ -3332,8 +3335,11 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
             if el > best_l:
                 best_l = el
                 best_ab = (tri2[ia], tri2[ib], d / max(el, 1e-9))
-        if best_ab is not None and best_l >= 0.60:
-            ang_edges.append((best_ab[0], best_ab[1], best_ab[2], m_tv[li, :, :2]))
+        if best_ab is not None:
+            m_dirs[li] = best_ab[2]
+            if best_l >= 0.60:
+                ang_edges.append((best_ab[0], best_ab[1], best_ab[2], m_tv[li, :, :2]))
+    m_v_u = np.repeat(m_dirs, 3, axis=0)
 
     def _dash_clear_of_hooks(corners_xy, u_dir):
         lo_c = corners_xy.min(axis=0) - 0.42
@@ -3352,7 +3358,7 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
                 return False
         return True
 
-    new_P, new_UV, new_T, new_M, new_RI = [], [], [], [], []
+    new_P, new_UV, new_T, new_M, new_RI, new_U = [], [], [], [], [], []
     n_cur = len(P)
 
     comp_groups = list(asph_comps.values())
@@ -3361,6 +3367,15 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
         cg_pts = [tv[g].reshape(-1, 3) for g in comp_groups]
         cg_lo = [pts[:, :2].min(0) for pts in cg_pts]
         cg_hi = [pts[:, :2].max(0) for pts in cg_pts]
+        cg_u = []
+        for pts_g in cg_pts:
+            uxy = np.unique(np.round(pts_g[:, :2], 3), axis=0)
+            p_g = uxy if len(uxy) >= 3 else pts_g[:, :2]
+            rel_g = p_g - p_g.mean(axis=0)
+            _vg, vecs_g = dnp.eigh(dnp.matmul(rel_g.T, rel_g))
+            ug = vecs_g[:, -1]
+            nug = float(dnp.hypot(ug[0], ug[1]))
+            cg_u.append(np.array([1.0, 0.0], np.float64) if nug < 1e-9 else (ug / nug))
         cg_par = list(range(ncg))
 
         def _fcg(x):
@@ -3372,6 +3387,8 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
         for gi in range(ncg):
             for gj in range(gi + 1, ncg):
                 if _fcg(gi) == _fcg(gj):
+                    continue
+                if abs(float(cg_u[gi][0] * cg_u[gj][0] + cg_u[gi][1] * cg_u[gj][1])) < 0.85:
                     continue
                 if (cg_hi[gi][0] + 2.6 < cg_lo[gj][0] or cg_lo[gi][0] - 2.6 > cg_hi[gj][0]
                         or cg_hi[gi][1] + 2.6 < cg_lo[gj][1] or cg_lo[gi][1] - 2.6 > cg_hi[gj][1]):
@@ -3407,18 +3424,20 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
         d_lat = dnp.matmul(dpts[:, :2] - cen, u_lat)
         p_lo, p_hi = float(d_proj.min()), float(d_proj.max())
         lmaj = p_hi - p_lo
-        if lmaj < 8.0:
+        lmin = float(d_lat.max() - d_lat.min())
+        if lmaj < 8.0 or lmaj < 1.6 * max(lmin, 1e-6):
             continue
         dz_med = float(np.median(dpts[:, 2]))
-        half_w = max(1.5, 0.5 * float(d_lat.max() - d_lat.min()))
+        half_w = max(1.5, 0.5 * lmin)
 
         cur_m_pts = np.vstack([m_v_pts] + new_P) if new_P else m_v_pts
         cur_m_mi = np.concatenate([m_v_mi] + [np.repeat(m_arr, 4) for m_arr in new_M]) if new_M else m_v_mi
+        cur_m_u = np.vstack([m_v_u] + new_U) if new_U else m_v_u
         rel_m = cur_m_pts[:, :2] - cen
         mp = dnp.matmul(rel_m, u_ax)
         mlat = dnp.matmul(rel_m, u_lat)
         mz = cur_m_pts[:, 2]
-        corr = (np.abs(mlat) <= half_w * 0.90) & (np.abs(mz - dz_med) <= 2.50)
+        corr = (np.abs(mlat) <= half_w * 0.90) & (np.abs(mz - dz_med) <= 2.50) & (np.abs(dnp.matmul(cur_m_u, u_ax)) >= 0.80)
         if not corr.any():
             continue
         mp_c, mlat_c, mi_c = mp[corr], mlat[corr], cur_m_mi[corr]
@@ -3474,6 +3493,9 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
                     zq = zf_q + LIFT["mark"] + float(lift) + (0.002 if not lift else 0.0)
                     if float(np.max(np.abs(zq - dz_med))) > 2.48:
                         continue
+                    z_dk = _deck_z_at(float(q4[:, 0].mean()), float(q4[:, 1].mean()), float(zq.mean()))
+                    if z_dk is not None and z_dk - float(zq.mean()) > 0.25:
+                        continue
                     v3d = np.c_[q4, zq]
                     nrm_chk = np.cross(v3d[1] - v3d[0], v3d[2] - v3d[0])
                     t_pair = np.array([[0, 1, 2], [0, 2, 3]], np.int64) if float(nrm_chk[2]) >= 0.0 else np.array([[0, 2, 1], [0, 3, 2]], np.int64)
@@ -3482,6 +3504,7 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
                     new_T.append(t_pair + n_cur)
                     new_M.append(np.array([mat_i], M.dtype))
                     new_RI.append(np.array([-1, -1], RI.dtype))
+                    new_U.append(np.repeat(u_out_v[None, :], 4, axis=0))
                     n_cur += 4
                     cur_out_near = min(cur_out_near, d0_o)
                     if (cur_out_near + s_in_near) <= 15.0:
@@ -3512,6 +3535,7 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
                     new_T.append(t_pair + n_cur)
                     new_M.append(np.array([mat_i], M.dtype))
                     new_RI.append(np.array([-1, -1], RI.dtype))
+                    new_U.append(np.repeat(u_out_v[None, :], 4, axis=0))
                     n_cur += 4
                     if (cur_out_near + d0_i) <= 15.0:
                         break
@@ -4509,8 +4533,12 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
             order = sorted(range(len(mats)), key=lambda j: (v2_rank(mats[j]), j))
             remap = np.empty(len(mats), np.int64)
             remap[order] = np.arange(len(mats))
-            return out[0], T, UV, [mats[j] for j in order], remap[np.asarray(M, np.int64)]
-        return out
+            out_m = (out[0], T, UV, [mats[j] for j in order], remap[np.asarray(M, np.int64)])
+        else:
+            out_m = out
+        if grid_pack is not None:
+            _stash_plaza_grid(out_m[0], origin, grid_pack, lift, frame=frame, elev_fn=drawn or elev)
+        return out_m
     # a strip in the mesh: the fade uv for every point (a sixth element: write, plazas.merge), and the strips' materials
     # first, so the markings and anything else translucent in the mesh draw over them (one primitive per material, in
     # the list's order)
@@ -4527,7 +4555,10 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
                    (not (mats[j].startswith(FADE_PREFIX) or mats[j] == FRONTAGE_ASPHALT), j))
     remap = np.empty(len(mats), np.int64)
     remap[order] = np.arange(len(mats))
-    return out[0], T, UV, [mats[j] for j in order], remap[np.asarray(M, np.int64)], fade
+    out_m = (out[0], T, UV, [mats[j] for j in order], remap[np.asarray(M, np.int64)], fade)
+    if grid_pack is not None:
+        _stash_plaza_grid(out_m[0], origin, grid_pack, lift, frame=frame, elev_fn=drawn or elev)
+    return out_m
 
 
 def _quads(base, k, row_a, row_b):
@@ -8522,12 +8553,152 @@ def _tunnel_lamps(P, T, UV, M, nv, mid, u, z, hw, origin, wl_k=None, wr_k=None):
     return nv
 
 
+_PLAZA_GRIDS_LOCK = threading.Lock()
+_PLAZA_GRIDS = OrderedDict()
+_PLAZA_MESH_MATS = frozenset(("italy_sidewalk_tiles", "italy_cobblestone", "eca_bld_bricks_dark"))
+
+
+def _plaza_prefix_sig(P_arr):
+    k = min(8, len(P_arr))
+    return bytes(np.round(np.asarray(P_arr[:k, :3], np.float64), 4).tobytes())
+
+
+def _stash_plaza_grid(P_arr, origin, grid_pack, lift, frame=None, elev_fn=None):
+    if P_arr is None or not len(P_arr) or grid_pack is None:
+        return
+    key = (len(P_arr), _plaza_prefix_sig(P_arr))
+    val = (np.asarray(origin, np.float64).copy(), grid_pack, float(lift), frame, elev_fn)
+    with _PLAZA_GRIDS_LOCK:
+        _PLAZA_GRIDS[key] = val
+        _PLAZA_GRIDS.move_to_end(key)
+        while len(_PLAZA_GRIDS) > 24:
+            _PLAZA_GRIDS.popitem(last=False)
+
+
+def _lookup_plaza_grid(P_arr):
+    if P_arr is None or not len(P_arr):
+        return None
+    n_p = len(P_arr)
+    sig_full = None
+    with _PLAZA_GRIDS_LOCK:
+        for (k_len, sig_b), val in reversed(list(_PLAZA_GRIDS.items())):
+            if n_p < k_len:
+                continue
+            k_pref = min(8, k_len)
+            if k_pref == min(8, n_p):
+                if sig_full is None:
+                    sig_full = _plaza_prefix_sig(P_arr)
+                cand_sig = sig_full
+            else:
+                cand_sig = bytes(np.round(np.asarray(P_arr[:k_pref, :3], np.float64), 4).tobytes())
+            if cand_sig == sig_b:
+                return val
+    return None
+
+
+def _refine_merged_plaza_tris(mesh):
+    """Subdivide and re-drape coarse merged plaza triangles crossing steep road-bank edges (> 0.70 slope dropped)."""
+    P, T, UV, mats, M = mesh[:5]
+    uvs2 = mesh[5] if len(mesh) > 5 else None
+    p_mis = [i for i, m in enumerate(mats) if str(m) in _PLAZA_MESH_MATS]
+    if not p_mis or not len(T) or M is None:
+        return mesh
+    m_arr = np.asarray(M, np.int64)
+    is_p = np.isin(m_arr, p_mis)
+    if not is_p.any():
+        return mesh
+    got = _lookup_plaza_grid(P)
+    if got is None:
+        return mesh
+    origin, (g_arr, gi0, gj0), lift_val, frame_ref, elev_ref = got
+    p_tris = np.asarray(T[is_p], np.int64)
+    p_mats = m_arr[is_p]
+    # Clone plaza vertex slots so shared indices (if any) on road triangles stay untouched.
+    pP = np.asarray(P, np.float64)[p_tris].reshape(-1, 3).copy()
+    pUV = np.asarray(UV, np.float64)[p_tris].reshape(-1, 2).copy()
+    pUV2 = np.asarray(uvs2, np.float64)[p_tris].reshape(-1, 2).copy() if uvs2 is not None else None
+    pT = np.arange(len(pP), dtype=np.int64).reshape(-1, 3)
+
+    ny_g, nx_g = g_arr.shape
+    gx0_m, gx1_m = float(gi0 * GRID_M), float((gi0 + max(0, nx_g - 1)) * GRID_M)
+    gy0_m, gy1_m = float(gj0 * GRID_M), float((gj0 + max(0, ny_g - 1)) * GRID_M)
+
+    def _plaza_floor_z(xy_w, z_fb):
+        zf = _grid_surface_floor(xy_w, g_arr, gi0, gj0, z_fb)
+        if frame_ref is not None and elev_ref is not None and len(xy_w):
+            out_g = (xy_w[:, 0] < gx0_m) | (xy_w[:, 0] > gx1_m) | (xy_w[:, 1] < gy0_m) | (xy_w[:, 1] > gy1_m)
+            if out_g.any():
+                la_o, lo_o, _ = frame_ref.enu_to_geodetic(xy_w[out_g, 0], xy_w[out_g, 1], 0.0)
+                h_o = np.asarray(elev_ref(la_o, lo_o), np.float64)
+                _, _, z_o = frame_ref.geodetic_to_enu(la_o, lo_o, h_o)
+                fin_o = np.isfinite(z_o)
+                if fin_o.any():
+                    idx_o = np.flatnonzero(out_g)[fin_o]
+                    zf[idx_o] = np.asarray(z_o, np.float64)[fin_o]
+        return zf
+
+    for _pass in range(2):
+        e01 = dnp.hypot(*(pP[pT[:, 1], :2] - pP[pT[:, 0], :2]).T)
+        e12 = dnp.hypot(*(pP[pT[:, 2], :2] - pP[pT[:, 1], :2]).T)
+        e20 = dnp.hypot(*(pP[pT[:, 0], :2] - pP[pT[:, 2], :2]).T)
+        big = np.maximum(e01, np.maximum(e12, e20)) > 2.5
+        if not big.any():
+            break
+        keep_t = ~big
+        sub = pT[big]
+        which = np.argmax(np.c_[e01[big], e12[big], e20[big]], axis=1)
+        rr = np.arange(len(sub))
+        a = sub[rr, which]
+        b = sub[rr, (which + 1) % 3]
+        c = sub[rr, (which + 2) % 3]
+        pm = 0.5 * (pP[a] + pP[b])
+        uvm = 0.5 * (pUV[a] + pUV[b])
+        xy_w = pm[:, :2] + origin[:2]
+        zf_m = _plaza_floor_z(xy_w, pm[:, 2] + origin[2]) - origin[2]
+        pm[:, 2] = np.maximum(pm[:, 2], zf_m + 0.02 + lift_val)
+        m_idx = len(pP) + rr
+        pP = np.vstack([pP, pm])
+        pUV = np.vstack([pUV, uvm])
+        if pUV2 is not None:
+            pUV2 = np.vstack([pUV2, 0.5 * (pUV2[a] + pUV2[b])])
+        pT = np.vstack([pT[keep_t], np.c_[a, m_idx, c], np.c_[m_idx, b, c]])
+        p_mats = np.concatenate([p_mats[keep_t], p_mats[big], p_mats[big]])
+
+    # Lift any buried original plaza vertices cleanly and drop triangles steeper than MAX_SLOPE (0.70).
+    xy_all = pP[:, :2] + origin[:2]
+    zf_all = _plaza_floor_z(xy_all, pP[:, 2] + origin[2]) - origin[2]
+    buried = pP[:, 2] < (zf_all - 0.15)
+    if buried.any():
+        pP[buried, 2] = zf_all[buried] + 0.02 + lift_val
+    ev = pP[pT]
+    nrm = np.cross(ev[:, 1] - ev[:, 0], ev[:, 2] - ev[:, 0])
+    level = dnp.hypot(nrm[:, 0], nrm[:, 1]) <= 0.70 * np.abs(nrm[:, 2])
+    pT = pT[level]
+    p_mats = p_mats[level]
+
+    keep_non = ~is_p
+    T_keep = np.asarray(T[keep_non], np.int64)
+    M_keep = m_arr[keep_non]
+    if not len(pT):
+        return (P, T_keep, UV, mats, M_keep) if uvs2 is None else (P, T_keep, UV, mats, M_keep, uvs2)
+    base_n = len(P)
+    P_out = np.vstack([P, pP])
+    UV_out = np.vstack([UV, pUV])
+    T_out = np.vstack([T_keep, pT + base_n])
+    M_out = np.concatenate([M_keep, p_mats])
+    if uvs2 is None:
+        return P_out, T_out, UV_out, mats, M_out
+    return P_out, T_out, UV_out, mats, M_out, np.vstack([np.asarray(uvs2, np.float64), pUV2])
+
+
 def write(path, mesh, close=True, collider=False, materials=None):
     """mesh: build's (positions, tris, uvs, materials, tri material) and, with a dirt or gravel strip in it, its fade
     uv: the second uv, in the vertex format that also carries a colour (white: the strips' materials leave vertColor
     off, and the others in the mesh ignore it or multiply by 1). collider: the drawn mesh is its own collider (the
     mod's "Visible Mesh Final": decks, tunnels, median barriers): moved off the axis-aligned lattice (cdae.unalign; a
     straight N-S / E-W deck's rows are a degenerate input for the Windows collision build, 8k triangles ~200 ms)."""
+    if not collider:
+        mesh = _refine_merged_plaza_tris(mesh)
     P, T, UV, mats, M = mesh[:5]
     uvs2 = mesh[5] if len(mesh) > 5 else None
     colors = None if uvs2 is None else np.full((len(P), 4), 255, np.uint8)
