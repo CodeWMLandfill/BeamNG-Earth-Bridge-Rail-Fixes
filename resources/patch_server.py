@@ -30,17 +30,20 @@ import uuid
 import zipfile
 import zlib
 
-VERSION = "0.5.0"
-MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_5_0"
+VERSION = "0.6.0"
+MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_6_0"
 MARKER_PREFIX = "EARTH_BRIDGE_RAIL_FIXES_"
 TAG = "earthBridgeRailFixes"
 MAX_SOLVER_FAST_VERSION = 305
 MIN_V2_SOLVER_FAST_VERSION = 621
 MAX_V2_SOLVER_FAST_VERSION = 640
+MIN_V3_SOLVER_FAST_VERSION = 670
+MAX_V3_SOLVER_FAST_VERSION = 685
 TIER_FULL_SOLVER = "full_solver"
 TIER_CLIENT_AND_REPORTER = "client_and_reporter"
 SOLVER_MODE_DIRECT = "direct"
 SOLVER_MODE_V2 = "server_v2"
+SOLVER_MODE_V3 = "server_v3"
 SOLVER_MODE_CLIENT_ONLY = "client_only"
 ORIG_EARTHD_MODULE = "_brf_orig_earthd"
 SIBLING_ORIG_EARTHD_MODULES = (
@@ -78,6 +81,35 @@ V2_FULL_OVERLAY_MODULES = (
     "roads",
     "tunnellids",
 )
+V3_FULL_OVERLAY_MODULES = (
+    "bridgetypes",
+    "buildings",
+    "carriageways",
+    "fences",
+    "furniture",
+    "gradesep",
+    "grading",
+    "guardrails",
+    "plancache",
+    "portals",
+    "railprofile",
+    "rails",
+    "railways",
+    "roadmesh",
+    "roads",
+    "tunnellids",
+)
+OVERLAY_SOLVER_SPECS = (
+    (SOLVER_MODE_V2, "server_v2", V2_FULL_OVERLAY_MODULES, MIN_V2_SOLVER_FAST_VERSION, MAX_V2_SOLVER_FAST_VERSION),
+    (SOLVER_MODE_V3, "server_v3", V3_FULL_OVERLAY_MODULES, MIN_V3_SOLVER_FAST_VERSION, MAX_V3_SOLVER_FAST_VERSION),
+)
+
+
+def _overlay_spec_for_mode(solver_mode):
+    for mode, subdir, mods, _fmin, _fmax in OVERLAY_SOLVER_SPECS:
+        if mode == solver_mode:
+            return subdir, mods
+    return None, ()
 COOKIE = struct.Struct("!8sIIII64s")
 ENTRY = struct.Struct("!IIIIBc")
 MAGIC = b"MEI\x0c\x0b\x0a\x0b\x0e"
@@ -144,7 +176,6 @@ REQUIRED_UPSTREAM_MODULES = (
     "l0roads",
     "mapcells",
     "nyctanks",
-    "photosurface",
     "places",
     "plazas",
     "pools",
@@ -961,14 +992,14 @@ def _payload_module_exports(payload_dir):
     return exports
 
 
-def _payload_v2_module_exports(payload_dir):
+def _payload_overlay_module_exports(payload_dir, subdir="server_v2", modules=V2_FULL_OVERLAY_MODULES):
     if payload_dir is None:
         return None
-    srv = Path(payload_dir).resolve() / "server_v2"
+    srv = Path(payload_dir).resolve() / subdir
     if not srv.is_dir():
         return None
     sig = []
-    for mod in V2_FULL_OVERLAY_MODULES:
+    for mod in modules:
         p = srv / f"{mod}.py"
         if not p.is_file():
             return None
@@ -979,7 +1010,7 @@ def _payload_v2_module_exports(payload_dir):
     if cached is not None:
         return cached
     exports = {}
-    for mod in V2_FULL_OVERLAY_MODULES:
+    for mod in modules:
         src = (srv / f"{mod}.py").read_text(encoding="utf-8")
         co = compile(src, f"{mod}.py", "exec")
         exports[mod] = frozenset(
@@ -987,10 +1018,18 @@ def _payload_v2_module_exports(payload_dir):
             for inst in dis.get_instructions(co)
             if inst.opname in ("STORE_NAME", "STORE_GLOBAL")
         )
-    if len(_PAYLOAD_V2_EXPORTS_MEMO) >= 8:
+    if len(_PAYLOAD_V2_EXPORTS_MEMO) >= 16:
         _PAYLOAD_V2_EXPORTS_MEMO.clear()
     _PAYLOAD_V2_EXPORTS_MEMO[memo_key] = exports
     return exports
+
+
+def _payload_v2_module_exports(payload_dir):
+    return _payload_overlay_module_exports(payload_dir, "server_v2", V2_FULL_OVERLAY_MODULES)
+
+
+def _payload_v3_module_exports(payload_dir):
+    return _payload_overlay_module_exports(payload_dir, "server_v3", V3_FULL_OVERLAY_MODULES)
 
 
 def _extract_fast_min_version_from_code(fast_co):
@@ -1209,33 +1248,31 @@ def _detect_pyz_patch_tier_and_mode(data, offset, toc, payload_dir=None, extra_m
         fast_min = _extract_fast_min_version_from_code(fast_co)
         if fast_min is not None and fast_min > MAX_SOLVER_FAST_VERSION:
             _verify_earthd_dispatch_hook(_load_mod_code("earthd"), data=data, offset=offset, toc=toc)
-            if (
-                MIN_V2_SOLVER_FAST_VERSION <= fast_min <= MAX_V2_SOLVER_FAST_VERSION
-                and all(mod in toc for mod in V2_FULL_OVERLAY_MODULES)
-            ):
-                v2_exports = _payload_v2_module_exports(eff_payload)
-                if eff_payload is not None and v2_exports is None:
-                    return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
-                if v2_exports is not None:
-                    replaced_v2 = set(V2_FULL_OVERLAY_MODULES)
-                    missing_v2 = []
-                    for mod_name, (k, p_off, p_len) in toc.items():
-                        if (
-                            mod_name in replaced_v2
-                            or mod_name == "bench_pose"
-                            or mod_name in SIBLING_REPORTER_MODULES
-                            or mod_name.startswith(SIBLING_ORIG_PREFIXES)
-                            or k != 0
-                            or "." in mod_name
-                        ):
-                            continue
-                        if p_off < 12 or p_off + p_len > offset:
-                            continue
-                        co = marshal.loads(zlib.decompress(data[p_off:p_off + p_len]))
-                        _scan_missing_exports_in_code(co, replaced_v2, v2_exports, {}, missing_v2)
-                        if missing_v2:
-                            return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
-                return TIER_FULL_SOLVER, SOLVER_MODE_V2
+            for smode, subdir, overlay_mods, fmin, fmax in OVERLAY_SOLVER_SPECS:
+                if fmin <= fast_min <= fmax and all(mod in toc for mod in overlay_mods):
+                    ov_exports = _payload_overlay_module_exports(eff_payload, subdir, overlay_mods)
+                    if eff_payload is not None and ov_exports is None:
+                        return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
+                    if ov_exports is not None:
+                        replaced_ov = set(overlay_mods)
+                        missing_ov = []
+                        for mod_name, (k, p_off, p_len) in toc.items():
+                            if (
+                                mod_name in replaced_ov
+                                or mod_name == "bench_pose"
+                                or mod_name in SIBLING_REPORTER_MODULES
+                                or mod_name.startswith(SIBLING_ORIG_PREFIXES)
+                                or k != 0
+                                or "." in mod_name
+                            ):
+                                continue
+                            if p_off < 12 or p_off + p_len > offset:
+                                continue
+                            co = marshal.loads(zlib.decompress(data[p_off:p_off + p_len]))
+                            _scan_missing_exports_in_code(co, replaced_ov, ov_exports, {}, missing_ov)
+                            if missing_ov:
+                                return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
+                    return TIER_FULL_SOLVER, smode
             return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
 
     for mod in req_mods:
@@ -1305,33 +1342,31 @@ def _detect_source_patch_tier_and_mode(root, payload_dir=None):
         fast_min = _extract_fast_min_version_from_source(fast_raw)
         if fast_min is not None and fast_min > MAX_SOLVER_FAST_VERSION:
             _check_source_earthd_hook()
-            if (
-                MIN_V2_SOLVER_FAST_VERSION <= fast_min <= MAX_V2_SOLVER_FAST_VERSION
-                and all((server_dir / f"{m}.py").is_file() for m in V2_FULL_OVERLAY_MODULES)
-            ):
-                v2_exports = _payload_v2_module_exports(eff_payload)
-                if eff_payload is not None and v2_exports is None:
-                    return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
-                if v2_exports is not None:
-                    replaced_v2 = set(V2_FULL_OVERLAY_MODULES)
-                    missing_v2 = []
-                    for py_file in sorted(server_dir.glob("*.py")):
-                        mod_name = py_file.stem
-                        if (
-                            mod_name in replaced_v2
-                            or mod_name == "bench_pose"
-                            or mod_name in SIBLING_REPORTER_MODULES
-                            or mod_name.startswith(SIBLING_ORIG_PREFIXES)
-                        ):
-                            continue
-                        try:
-                            co = compile(py_file.read_text(encoding="utf-8"), py_file.name, "exec")
-                        except (OSError, SyntaxError, UnicodeDecodeError):
-                            continue
-                        _scan_missing_exports_in_code(co, replaced_v2, v2_exports, {}, missing_v2)
-                        if missing_v2:
-                            return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
-                return TIER_FULL_SOLVER, SOLVER_MODE_V2
+            for smode, subdir, overlay_mods, fmin, fmax in OVERLAY_SOLVER_SPECS:
+                if fmin <= fast_min <= fmax and all((server_dir / f"{m}.py").is_file() for m in overlay_mods):
+                    ov_exports = _payload_overlay_module_exports(eff_payload, subdir, overlay_mods)
+                    if eff_payload is not None and ov_exports is None:
+                        return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
+                    if ov_exports is not None:
+                        replaced_ov = set(overlay_mods)
+                        missing_ov = []
+                        for py_file in sorted(server_dir.glob("*.py")):
+                            mod_name = py_file.stem
+                            if (
+                                mod_name in replaced_ov
+                                or mod_name == "bench_pose"
+                                or mod_name in SIBLING_REPORTER_MODULES
+                                or mod_name.startswith(SIBLING_ORIG_PREFIXES)
+                            ):
+                                continue
+                            try:
+                                co = compile(py_file.read_text(encoding="utf-8"), py_file.name, "exec")
+                            except (OSError, SyntaxError, UnicodeDecodeError):
+                                continue
+                            _scan_missing_exports_in_code(co, replaced_ov, ov_exports, {}, missing_ov)
+                            if missing_ov:
+                                return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
+                    return TIER_FULL_SOLVER, smode
             return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
 
     for mod in active_mods:
@@ -1408,13 +1443,14 @@ def _server_cache_rev(payload_dir):
         if src_path.is_file():
             h.update(b"v1:" + mod.encode("utf-8") + b"\0")
             h.update(src_path.read_bytes() + b"\0")
-    srv_v2 = payload_root / "server_v2"
-    if srv_v2.is_dir():
-        for mod in V2_FULL_OVERLAY_MODULES:
-            v2_path = srv_v2 / f"{mod}.py"
-            if v2_path.is_file():
-                h.update(b"v2:" + mod.encode("utf-8") + b"\0")
-                h.update(v2_path.read_bytes() + b"\0")
+    for tag, subdir, mods in (("v2", "server_v2", V2_FULL_OVERLAY_MODULES), ("v3", "server_v3", V3_FULL_OVERLAY_MODULES)):
+        srv_ov = payload_root / subdir
+        if srv_ov.is_dir():
+            for mod in mods:
+                ov_path = srv_ov / f"{mod}.py"
+                if ov_path.is_file():
+                    h.update(f"{tag}:{mod}".encode("utf-8") + b"\0")
+                    h.update(ov_path.read_bytes() + b"\0")
     return f"{VERSION}-{h.hexdigest()[:12]}"
 
 
@@ -1640,15 +1676,16 @@ def _compile_server_payload(
     """Return {module_name: compressed_marshal_bytes} to replace/add in PYZ."""
     payload_root = Path(payload_dir)
     payload_server = payload_root / "server"
-    payload_server_v2 = payload_root / "server_v2"
+    ov_subdir, ov_mods = _overlay_spec_for_mode(solver_mode)
     eff_payload_sha = payload_sha if payload_sha is not None else _payload_digest(payload_dir)
     compiled = {}
-    if apply_fixes and patch_tier == TIER_FULL_SOLVER and solver_mode == SOLVER_MODE_V2:
+    if apply_fixes and patch_tier == TIER_FULL_SOLVER and ov_subdir is not None:
+        payload_server_ov = payload_root / ov_subdir
         cache_rev = _server_cache_rev(payload_dir)
-        for mod in V2_FULL_OVERLAY_MODULES:
-            src_path = payload_server_v2 / f"{mod}.py"
+        for mod in ov_mods:
+            src_path = payload_server_ov / f"{mod}.py"
             if not src_path.is_file():
-                raise PatchError(f"Packaged add-on payload is missing server_v2/{mod}.py")
+                raise PatchError(f"Packaged add-on payload is missing {ov_subdir}/{mod}.py")
             src = _stamp_v2_addon_rev(mod, src_path.read_text(encoding="utf-8"), cache_rev)
             src_tagged = src + f"\n_earth_bridge_rail_fixes_patch = {MARKER!r}\n"
             code = compile(src_tagged, existing_filenames.get(mod, f"{mod}.py"), "exec")
@@ -1657,7 +1694,7 @@ def _compile_server_payload(
         ed_src = _build_tier2_earthd_wrapper_src(
             enable_reporter=bool(enable_reporter),
             patch_tier=TIER_FULL_SOLVER,
-            solver_mode=SOLVER_MODE_V2,
+            solver_mode=solver_mode,
             cache_rev=cache_rev,
             payload_sha=eff_payload_sha,
             apply_fixes=bool(apply_fixes),
@@ -1827,10 +1864,11 @@ def patch_pyz_with_tier_and_mode(
         solver_mode = SOLVER_MODE_CLIENT_ONLY
 
     existing_filenames = {"earthd": earthd_code.co_filename}
-    if patch_tier == TIER_FULL_SOLVER and solver_mode == SOLVER_MODE_V2:
+    _ov_subdir, ov_mods = _overlay_spec_for_mode(solver_mode)
+    if patch_tier == TIER_FULL_SOLVER and ov_mods:
         _verify_earthd_dispatch_hook(earthd_code, data=data, offset=offset, toc=toc)
         toc[ORIG_EARTHD_MODULE] = toc["earthd"]
-        for mod in V2_FULL_OVERLAY_MODULES:
+        for mod in ov_mods:
             kind, pos, length = toc[mod]
             if kind != 0 or pos < 12 or pos + length > offset:
                 raise PatchError(f"Unsupported PYZ entry layout for '{mod}'")
@@ -3202,17 +3240,19 @@ def _build_source_plan(root, payload_dir, apply_fixes, enable_reporter, patch_ti
         patch_tier = TIER_CLIENT_AND_REPORTER
         solver_mode = SOLVER_MODE_CLIENT_ONLY
     desired = {}
+    ov_subdir, ov_mods = _overlay_spec_for_mode(solver_mode)
+    is_overlay_solver = patch_tier == TIER_FULL_SOLVER and ov_subdir is not None
     if apply_fixes:
-        if patch_tier == TIER_FULL_SOLVER and solver_mode == SOLVER_MODE_V2:
+        if is_overlay_solver:
             cache_rev = _server_cache_rev(payload_dir)
-            for mod in V2_FULL_OVERLAY_MODULES:
+            for mod in ov_mods:
                 desired[f"server/_brf_orig_{mod}.py"] = _read_pristine(root, f"server/{mod}.py")
-                v2_src = _stamp_v2_addon_rev(
+                ov_src = _stamp_v2_addon_rev(
                     mod,
-                    (payload_root / f"server_v2/{mod}.py").read_text(encoding="utf-8"),
+                    (payload_root / f"{ov_subdir}/{mod}.py").read_text(encoding="utf-8"),
                     cache_rev,
                 )
-                desired[f"server/{mod}.py"] = v2_src.encode("utf-8")
+                desired[f"server/{mod}.py"] = ov_src.encode("utf-8")
             if not enable_reporter:
                 raw_earthd_bytes = _read_shared_or_pristine(root, "server/earthd.py", _unpatch_source_earthd_brf)
                 raw_earthd = raw_earthd_bytes.decode("utf-8")
@@ -3221,7 +3261,7 @@ def _build_source_plan(root, payload_dir, apply_fixes, enable_reporter, patch_ti
                     desired["server/earthd.py"] = _build_tier2_earthd_wrapper_src(
                         enable_reporter=False,
                         patch_tier=TIER_FULL_SOLVER,
-                        solver_mode=SOLVER_MODE_V2,
+                        solver_mode=solver_mode,
                         cache_rev=cache_rev,
                         payload_sha=payload_sha,
                         apply_fixes=True,
@@ -3252,12 +3292,12 @@ def _build_source_plan(root, payload_dir, apply_fixes, enable_reporter, patch_ti
         desired[MOD_ROADS_LUA] = patch_roads_lua_bytes(base_roads, fallback_bytes=fallback_roads)
     if enable_reporter:
         desired["server/bridge_rail_report.py"] = (payload_root / "server/bridge_rail_report.py").read_bytes()
-        if patch_tier != TIER_FULL_SOLVER or solver_mode == SOLVER_MODE_V2:
+        if patch_tier != TIER_FULL_SOLVER or is_overlay_solver:
             raw_earthd_bytes = _read_shared_or_pristine(root, "server/earthd.py", _unpatch_source_earthd_brf)
             raw_earthd = raw_earthd_bytes.decode("utf-8")
             anchor = '        elif kind == "terrain_patch":'
             if anchor in raw_earthd:
-                if patch_tier == TIER_FULL_SOLVER and solver_mode == SOLVER_MODE_V2:
+                if is_overlay_solver:
                     cache_rev = _server_cache_rev(payload_dir)
                     raw_earthd = (
                         "import os as _brf_os\n"
@@ -3283,7 +3323,7 @@ def _build_source_plan(root, payload_dir, apply_fixes, enable_reporter, patch_ti
                     patched_earthd = patched_earthd.replace(hello_anchor, hello_anchor + hello_hook, 1)
                 desired["server/earthd.py"] = patched_earthd.encode("utf-8")
             elif any(sib in raw_earthd for sib in SIBLING_ORIG_EARTHD_MODULES):
-                cache_rev = _server_cache_rev(payload_dir) if (patch_tier == TIER_FULL_SOLVER and solver_mode == SOLVER_MODE_V2) else None
+                cache_rev = _server_cache_rev(payload_dir) if is_overlay_solver else None
                 desired[f"server/{ORIG_EARTHD_MODULE}.py"] = raw_earthd_bytes
                 desired["server/earthd.py"] = _build_tier2_earthd_wrapper_src(
                     enable_reporter=True,

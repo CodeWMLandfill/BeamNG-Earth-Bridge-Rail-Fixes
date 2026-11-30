@@ -69,4 +69,4 @@ Press **`Ctrl+Shift+B`** anytime while driving to silently send a quick screensh
 ## Requirements
 
 - **Windows 10 or 11** (`64-bit`) or **Linux** (`x86_64`, native **BeamNG.Earth** `AppImage` / source + native Linux **BeamNG.drive**).
-- **BeamNG.Earth v1.9.1-beta.dev.424** through **v1.10.1-beta** (`direct` full solver mode) and **v1.10.1-beta.dev.574** through **v1.10.1-beta.dev.617** (`server_v2` full solver mode across 17 deterministic solver modules), with automatic forward-compatible client & reporter fallback for intermediate (`dev.567`) and newer `dev.*` builds (older versions are skipped safely with a clear notice).
+- **BeamNG.Earth v1.9.1-beta.dev.424** through **v1.10.1-beta** (`direct` full solver mode), **v1.10.1-beta.dev.574** through **v1.10.1-beta.dev.617** (`server_v2` full solver mode across 17 deterministic solver modules), and **v1.10.1-beta.dev.661** (`earthfast` `670..685`, `server_v3` full solver mode across 16 deterministic solver modules), with automatic forward-compatible client & reporter fallback for intermediate (`dev.567`, `dev.650`) and newer `dev.*` builds (older pre-`dev.424` builds are skipped safely with a clear notice).

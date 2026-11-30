@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.6.0
+
+### Highlights
+- Adds **`server_v3` `full_solver`** support for **BeamNG.Earth v1.10.1-beta.dev.661** (`earthfast` `670..685`, `PLANS_FORMAT = 83`) across `16` deterministic overlay modules (`bridgetypes`, `buildings`, `carriageways`, `fences`, `furniture`, `gradesep`, `grading`, `guardrails`, `plancache`, `portals`, `railprofile`, `rails`, `railways`, `roadmesh`, `roads`, `tunnellids`), while handling upstream retirement of legacy `photosurface` cleanly.
+- Keeps **`server_v2` `full_solver`** compatibility across **v1.10.1-beta.dev.574** through **v1.10.1-beta.dev.617** (`earthfast` `621..640`) refreshed with the latest Batch 5 solver improvements, alongside **`direct` `full_solver`** mode on **v1.9.1-beta.dev.424..v1.10.1-beta** and safe **`client_and_reporter`** fallback for intermediate and newer `dev.*` builds.
+
+### Solver, Underpass, Deck & Tunnel Fixes
+- Keeps `BNE_UNDERPASS=on` opt-in headroom solving cleanly separated from default grading while routing underpass-solved spans through thread-local `_chain_solve` sibling state so custom subclasses and callers remain compatible (`grading`, `roads`).
+- Adds arc-length overlap smoothing across deck profiles and transitions, pairs diverging subsea twin-tunnel boxes via `TWIN_SHARE`, isolates `_twin_beside` cleanly when structure shadows are active, and prevents fallback road layers from polluting `_FACTS_MEM` (`roads`, `portals`, `tunnellids`, `roadmesh`, `buildings`).
+
 ## v0.5.0
 
 ### Highlights

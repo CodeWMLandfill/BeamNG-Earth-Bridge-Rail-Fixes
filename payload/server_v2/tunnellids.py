@@ -42,6 +42,8 @@ LID_BANK_M = (8.0, 16.0, 24.0)  # m past the tunnel's edge where its banks are r
 TUNNEL_STEP_M = 4.0     # m: the tunnel sampled this often (grading.VERTEX_STEP)
 NOT_MOTOR = {"footway", "path", "steps", "cycleway", "pedestrian", "bridleway", "track", "corridor", "sidewalk",
              "crossing", "living_street_foot"}
+SADDLE_WALK_CLASSES = {"footway", "pedestrian", "cycleway", "path", "steps"}
+SADDLE_PORTAL_PAD_M = 6.0   # m inside an already-covered section before restoring a shallow vault-saddle lid
 CELLS_KEPT = 256        # cells' lids kept per process
 M_LAT = 111320.0
 
@@ -150,11 +152,30 @@ def _along(R, s0, ds, reach):
     return pts, d
 
 
-def lids_of(tunnels, roads, z_at):
+def _camber_lid(pa, da, za, pb, db, zb, f, lid_min_clear, thw_skew):
+    """Build (xy, z, z_cross) along a crossing strip, keeping full lift across thw_skew and tapering flush to za/zb."""
+    xy = np.r_[pa[::-1], pb[1:]]
+    t = np.r_[-(np.arange(len(pa)) * LID_STEP_M)[::-1], np.arange(1, len(pb)) * LID_STEP_M]
+    z = za + (zb - za) * (t + da) / max(da + db, 1e-9)
+    z_cross = za + (zb - za) * da / max(da + db, 1e-9)
+    need_lift = max(0.0, (f + lid_min_clear) - z_cross)
+    if need_lift > 1e-6:
+        thw_cam = min(float(thw_skew), max(0.0, min(da, db) - 2.0))
+        span_side = np.where(t < 0.0, np.maximum(da - thw_cam, 2.0), np.maximum(db - thw_cam, 2.0))
+        w_cam = np.clip(1.0 - np.maximum(0.0, np.abs(t) - thw_cam) / span_side, 0.0, 1.0)
+        w_cam[0] = 0.0
+        w_cam[-1] = 0.0
+        z = z + need_lift * w_cam
+        z_cross = z_cross + need_lift
+    return xy, z, z_cross
+
+
+def lids_of(tunnels, roads, z_at, walk_roads=()):
     """The lids of one map cell in a metric frame: [(xy (k, 2), z (k,), half width)].
 
     tunnels: [(xy (k, 2), half width)] of the tunnel parts; roads: [(xy (k, 2), half width)] of the ground parts of
-    the roads for motor traffic; z_at(xy) -> the raw DEM's heights. Pure (given z_at)."""
+    the roads for motor traffic; walk_roads: optional [(xy (k, 2), half width)] of surface walkways considered only
+    for shallow DEM saddles over already-covered tunnel sections; z_at(xy) -> the raw DEM's heights. Pure."""
     from roads import (
         SECTION_MIN_M,
         TUNNEL_OPEN_COVER,
@@ -164,11 +185,12 @@ def lids_of(tunnels, roads, z_at):
         tunnel_sections,
     )
     from grading import TUNNEL_KEEP_M
-    if not tunnels or not roads:
+    if not tunnels or (not roads and not walk_roads):
         return []
     lid_min_clear = max(float(TUNNEL_OPEN_COVER), float(TUNNEL_SOIL_M) + LID_ARCH_CLEAR_M)
     road_boxes = [(R, rhw, R.min(axis=0), R.max(axis=0)) for R, rhw in roads if len(R) >= 2]
-    if not road_boxes:
+    walk_boxes = [(R, rhw, R.min(axis=0), R.max(axis=0)) for R, rhw in walk_roads if len(R) >= 2]
+    if not road_boxes and not walk_boxes:
         return []
     out = []
     for T0, thw in tunnels:
@@ -185,17 +207,28 @@ def lids_of(tunnels, roads, z_at):
                 continue
             for s_t, s_r, sin in _crossings(T, R):
                 if sin >= TUNNEL_ROAD_MIN_SIN:
-                    candidates.append((R, rhw, s_t, s_r))
-        if not candidates:
+                    candidates.append((R, rhw, s_t, s_r, sin))
+        walk_candidates = []
+        for R, rhw, r_lo, r_hi in walk_boxes:
+            if (r_lo > tb_hi).any() or (r_hi < tb_lo).any():
+                continue
+            if (r_lo > t_hi).any() or (r_hi < t_lo).any():
+                continue
+            for s_t, s_r, sin in _crossings(T, R):
+                if sin >= TUNNEL_ROAD_MIN_SIN:
+                    walk_candidates.append((R, rhw, s_t, s_r, sin))
+        if not candidates and not walk_candidates:
             continue
         gT = np.asarray(z_at(T), np.float64)
         if not np.isfinite(gT).all():
             continue
         floor, _kinds = tunnel_sections(sT, gT)
         lids = []                       # (s along the tunnel, the lid's height there)
-        for R, rhw, s_t, s_r in candidates:
+        for R, rhw, s_t, s_r, sin in candidates:
             f = float(dnp.interp(s_t, sT, floor))
+            thw_skew = (float(thw) + 1.0) / max(float(sin), 0.35)
             ends = []
+            raw_sides = []
             for ds in (-1.0, 1.0):
                 pts, d = _along(R, s_r, ds, LID_REACH_M)
                 z = np.asarray(z_at(pts), np.float64)
@@ -210,24 +243,60 @@ def lids_of(tunnels, roads, z_at):
                        and z[k + 1] > z[k] + CREST_MIN_STEP_M):
                     k += 1
                 ends.append((pts[:k + 1], d[k], float(z[k])))
+                raw_sides.append((pts, d, z, k))
             if len(ends) != 2:
                 continue
             (pa, da, za), (pb, db, zb) = ends
-            xy = np.r_[pa[::-1], pb[1:]]
-            t = np.r_[-(np.arange(len(pa)) * LID_STEP_M)[::-1], np.arange(1, len(pb)) * LID_STEP_M]
-            z = za + (zb - za) * (t + da) / max(da + db, 1e-9)
-            z_cross = za + (zb - za) * da / max(da + db, 1e-9)
-            need_lift = max(0.0, (f + lid_min_clear) - z_cross)
-            if need_lift > 1e-6:
-                span_side = np.where(t < 0.0, np.maximum(da - thw, 2.0), np.maximum(db - thw, 2.0))
-                w_cam = np.clip(1.0 - np.maximum(0.0, np.abs(t) - thw) / span_side, 0.0, 1.0)
-                w_cam[0] = 0.0
-                w_cam[-1] = 0.0
-                z = z + need_lift * w_cam
-                z_cross = z_cross + need_lift
+            z_cross0 = za + (zb - za) * da / max(da + db, 1e-9)
+            if z_cross0 < f + lid_min_clear - 1e-6:
+                ext_ends = []
+                for pts_s, d_s, z_s, k_s in raw_sides:
+                    kk = k_s
+                    while kk + 1 < len(z_s) and d_s[kk] < thw_skew + 4.0 and z_s[kk + 1] >= f + TUNNEL_OPEN_COVER:
+                        kk += 1
+                    ext_ends.append((pts_s[:kk + 1], d_s[kk], float(z_s[kk])))
+                (pa, da, za), (pb, db, zb) = ext_ends
+            xy, z, z_cross = _camber_lid(pa, da, za, pb, db, zb, f, lid_min_clear, thw_skew)
             hw = max(rhw + TUNNEL_ROAD_CLEAR_M, 0.5 * SECTION_MIN_M + 1.0)
             out.append((xy, z, hw))
             lids.append((s_t, z_cross))
+        if (_kinds > 0).any() and float(sT[-1]) > 2.0 * SADDLE_PORTAL_PAD_M:
+            cov_f = (_kinds > 0).astype(np.float64)
+            s_max = float(sT[-1])
+            for R, rhw, s_t, s_r, sin in candidates + walk_candidates:
+                if s_t < SADDLE_PORTAL_PAD_M or s_t > s_max - SADDLE_PORTAL_PAD_M:
+                    continue
+                if (float(dnp.interp(s_t, sT, cov_f)) < 0.99
+                        or float(dnp.interp(s_t - SADDLE_PORTAL_PAD_M, sT, cov_f)) < 0.99
+                        or float(dnp.interp(s_t + SADDLE_PORTAL_PAD_M, sT, cov_f)) < 0.99):
+                    continue
+                f = float(dnp.interp(s_t, sT, floor))
+                thw_skew = (float(thw) + 1.2) / max(float(sin), 0.35)
+                s_ends = []
+                for ds in (-1.0, 1.0):
+                    pts, d = _along(R, s_r, ds, LID_REACH_M)
+                    z = np.asarray(z_at(pts), np.float64)
+                    if not np.isfinite(z).all():
+                        break
+                    dz0 = float(z[0]) - f
+                    if dz0 <= LID_FLOOR_M or dz0 >= lid_min_clear - 0.05:
+                        break
+                    up = np.flatnonzero(z >= f + lid_min_clear)
+                    if not len(up):
+                        break
+                    k0 = int(up[0])
+                    k = k0
+                    while (k + 1 < len(z) and (d[k + 1] - d[k0]) <= CREST_WALK_M
+                           and z[k + 1] > z[k] + CREST_MIN_STEP_M):
+                        k += 1
+                    while k + 1 < len(z) and d[k] < thw_skew + 4.0 and z[k + 1] >= f + lid_min_clear:
+                        k += 1
+                    s_ends.append((pts[:k + 1], d[k], float(z[k])))
+                if len(s_ends) != 2:
+                    continue
+                (pa, da, za), (pb, db, zb) = s_ends
+                xy, z, _zc = _camber_lid(pa, da, za, pb, db, zb, f, lid_min_clear, thw_skew)
+                out.append((xy, z, float(rhw) + float(TUNNEL_ROAD_CLEAR_M)))
         lids.sort()
         for (s1, z1), (s2, z2) in zip(lids, lids[1:]):
             if not 0.0 < s2 - s1 <= LID_JOIN_M:
@@ -341,7 +410,7 @@ class Lids:
         if key not in nkeys:
             nkeys.insert(0, key)
 
-        roads, seen = [], set()
+        roads, walk_roads, seen = [], [], set()
         for nk in nkeys:
             nf = feats if nk == key else None
             if nf is None:
@@ -353,9 +422,14 @@ class Lids:
                 continue
             rs = roadsmod.road_specs(nf)
             cls = nf.attrs.get("class")
+            sub = nf.attrs.get("subtype")
             for i in range(len(nf)):
-                if rs[i] is None or (cls is not None and str(cls[i]) in NOT_MOTOR):
+                c_name = str(cls[i]) if cls is not None else ""
+                is_walk = c_name in SADDLE_WALK_CLASSES and (sub is None or str(sub[i]) == "road")
+                is_motor = rs[i] is not None and c_name not in NOT_MOTOR
+                if not is_motor and not is_walk:
                     continue
+                hw_i = float(rs[i].width) / 2.0 if rs[i] is not None else 1.5
                 fid = str(nf.ids[i])
                 for r in roadsmod.ground_parts(nf, i):
                     if len(r) < 2:
@@ -371,12 +445,15 @@ class Lids:
                     if sig in seen:
                         continue
                     seen.add(sig)
-                    roads.append((xy(r), rs[i].width / 2))
+                    if is_motor:
+                        roads.append((xy(r), hw_i))
+                    else:
+                        walk_roads.append((xy(r), hw_i))
 
         def z_at(p):
             p = np.asarray(p, np.float64)
             return self.raw(la0 + p[:, 1] / M_LAT, lo0 + p[:, 0] / k)
-        return la0, lo0, lids_of(tunnels, roads, z_at)
+        return la0, lo0, lids_of(tunnels, roads, z_at, walk_roads=walk_roads)
 
     def apply(self, la, lo, z):
         """z (the ground at (la, lo)) raised to the lids there."""

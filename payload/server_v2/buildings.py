@@ -3909,6 +3909,122 @@ ML_ROAD_EDGE_M = 1.0       # m past a road's drawn edge a machine-learned footpr
                            # house in the fast lane: ML_ROAD_M alone covered its middle two lanes)
 ML_MEDIAN_M = 9.0          # m: a machine-learned footprint between two parallel roads this close on either side lies in a
                            # dual carriageway's median (GitHub #90: a house between Moscow's Bolshaya Tulskaya carriageways)
+ML_LANE_INTRUDE_M = 0.25   # m inside a road's drawn half-width a machine-learned footprint edge counts as on its lanes
+
+
+def _seg_box_intersects(ta, oa, tb, ob, x0, x1, y0, y1):
+    """True when 2D segment (ta, oa) -> (tb, ob) touches or crosses axis-aligned box [x0, x1] x [y0, y1]."""
+    dx = tb - ta
+    dy = ob - oa
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, ta - x0), (dx, x1 - ta), (-dy, oa - y0), (dy, y1 - oa)):
+        if abs(p) <= 1e-12:
+            if q < 0.0:
+                return False
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t0 <= t1
+
+
+def _segs_cross_2d(ax, ay, bx, by, cx, cy, dx, dy):
+    """True when 2D segments AB and CD intersect or touch."""
+    abx, aby = bx - ax, by - ay
+    cdx, cdy = dx - cx, dy - cy
+    o1 = abx * (cy - ay) - aby * (cx - ax)
+    o2 = abx * (dy - ay) - aby * (dx - ax)
+    o3 = cdx * (ay - cy) - cdy * (ax - cx)
+    o4 = cdx * (by - cy) - cdy * (bx - cx)
+    if (o1 > 0.0 and o2 > 0.0) or (o1 < 0.0 and o2 < 0.0):
+        return False
+    if (o3 > 0.0 and o4 > 0.0) or (o3 < 0.0 and o4 < 0.0):
+        return False
+    if abs(o1) <= 1e-12 and abs(o2) <= 1e-12 and abs(o3) <= 1e-12 and abs(o4) <= 1e-12:
+        return (
+            min(ax, bx) <= max(cx, dx) + 1e-9
+            and max(ax, bx) >= min(cx, dx) - 1e-9
+            and min(ay, by) <= max(cy, dy) + 1e-9
+            and max(ay, by) >= min(cy, dy) - 1e-9
+        )
+    return True
+
+
+def _pt_seg_dist2(px, py, ax, ay, bx, by):
+    dx, dy = bx - ax, by - ay
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-12:
+        qx, qy = px - ax, py - ay
+        return qx * qx + qy * qy
+    t = ((px - ax) * dx + (py - ay) * dy) / l2
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    qx = px - (ax + t * dx)
+    qy = py - (ay + t * dy)
+    return qx * qx + qy * qy
+
+
+def _ring_intrudes_lanes(ring, roads_xy):
+    """True when any edge of ring cuts deeper than ML_LANE_INTRUDE_M into a road's known drawn half-width."""
+    halves = getattr(roads_xy, "half", None)
+    if not halves:
+        return False
+    r = np.asarray(ring, np.float64)[:, :2]
+    if len(r) < 3:
+        return False
+    closed = r if np.allclose(r[0], r[-1]) else np.vstack([r, r[:1]])
+    rx0, ry0 = float(r[:, 0].min()), float(r[:, 1].min())
+    rx1, ry1 = float(r[:, 0].max()), float(r[:, 1].max())
+    edges = [(float(closed[i, 0]), float(closed[i, 1]), float(closed[i + 1, 0]), float(closed[i + 1, 1]))
+             for i in range(len(closed) - 1)]
+    for k, ln in enumerate(roads_xy):
+        h = halves[k] if k < len(halves) else None
+        if h is None or not math.isfinite(float(h)):
+            continue
+        lim = float(h) - ML_LANE_INTRUDE_M
+        if lim <= 0.0 or len(ln) < 2:
+            continue
+        pts = np.asarray(ln, np.float64)[:, :2]
+        if (
+            float(pts[:, 0].min()) > rx1 + lim
+            or float(pts[:, 0].max()) < rx0 - lim
+            or float(pts[:, 1].min()) > ry1 + lim
+            or float(pts[:, 1].max()) < ry0 - lim
+        ):
+            continue
+        lim2 = lim * lim
+        for idx in range(len(pts) - 1):
+            sx0, sy0 = float(pts[idx, 0]), float(pts[idx, 1])
+            sx1, sy1 = float(pts[idx + 1, 0]), float(pts[idx + 1, 1])
+            s_minx, s_maxx = (sx0, sx1) if sx0 <= sx1 else (sx1, sx0)
+            s_miny, s_maxy = (sy0, sy1) if sy0 <= sy1 else (sy1, sy0)
+            if s_minx > rx1 + lim or s_maxx < rx0 - lim or s_miny > ry1 + lim or s_maxy < ry0 - lim:
+                continue
+            for ex0, ey0, ex1, ey1 in edges:
+                e_minx, e_maxx = (ex0, ex1) if ex0 <= ex1 else (ex1, ex0)
+                e_miny, e_maxy = (ey0, ey1) if ey0 <= ey1 else (ey1, ey0)
+                if s_minx > e_maxx + lim or s_maxx < e_minx - lim or s_miny > e_maxy + lim or s_maxy < e_miny - lim:
+                    continue
+                if _segs_cross_2d(ex0, ey0, ex1, ey1, sx0, sy0, sx1, sy1):
+                    return True
+                if (
+                    _pt_seg_dist2(ex0, ey0, sx0, sy0, sx1, sy1) < lim2
+                    or _pt_seg_dist2(ex1, ey1, sx0, sy0, sx1, sy1) < lim2
+                    or _pt_seg_dist2(sx0, sy0, ex0, ey0, ex1, ey1) < lim2
+                    or _pt_seg_dist2(sx1, sy1, ex0, ey0, ex1, ey1) < lim2
+                ):
+                    return True
+    return False
 
 
 def _line_dist(p, lines):
@@ -3975,7 +4091,8 @@ def _ml_false(ring, bridges_xy, water_xy, roads_xy=None):
     GitHub #2; one in I-280's fast lane, ML_ROAD_EDGE_M) or in a dual carriageway's median (_in_median, GitHub #90)."""
     if bridges_xy and road_through(ring, bridges_xy) >= ML_BRIDGE_M:
         return True
-    if roads_xy and (_on_lanes(ring.mean(0), roads_xy) or _in_median(ring.mean(0), roads_xy)):
+    if roads_xy and (_on_lanes(ring.mean(0), roads_xy) or _in_median(ring.mean(0), roads_xy)
+                     or _ring_intrudes_lanes(ring, roads_xy)):
         return True
     if water_xy:
         from polygon import Path
@@ -5694,15 +5811,48 @@ DRIVEWAY = {"m": "road_asphalt_2lane", "tl": 11.0, "p": 19}     # a road tile ch
 def _entry_clear_of_roads(c, d, out, hw, depth, roads):
     """True when the outward entry footprint [c +/- d * hw, c + out * depth] stays PORCH_STOOP_CLEAR_M off roads."""
     starts, ends, radii = roads
-    if len(starts) == 0 or depth <= 0.0:
+    if len(starts) == 0 or depth <= 0.0 or hw <= 0.0:
         return True
-    nt = max(3, int(math.ceil(2.0 * hw / 0.75)) + 1)
-    no = max(2, int(math.ceil(depth / 0.55)) + 1)
-    ts = [(-hw + 2.0 * hw * j / (nt - 1)) for j in range(nt)]
-    os_ = [(depth * k / (no - 1)) for k in range(no)]
-    pts = np.ascontiguousarray([c + d * t + out * o for o in os_ for t in ts], np.float64)
-    fast.require(0, "points_near_segments")
-    return not bool(np.asarray(fast._ef.points_near_segments(pts, starts, ends, radii)).any())
+    mc = c + out * (0.5 * depth)
+    diag = math.sqrt(hw * hw + 0.25 * depth * depth)
+    reach = radii + diag
+    mask = (
+        (np.minimum(starts[:, 0], ends[:, 0]) <= mc[0] + reach)
+        & (np.maximum(starts[:, 0], ends[:, 0]) >= mc[0] - reach)
+        & (np.minimum(starts[:, 1], ends[:, 1]) <= mc[1] + reach)
+        & (np.maximum(starts[:, 1], ends[:, 1]) >= mc[1] - reach)
+    )
+    if not bool(mask.any()):
+        return True
+    va = starts[mask] - c
+    vb = ends[mask] - c
+    rad = radii[mask]
+    dx_v, dy_v = float(d[0]), float(d[1])
+    ox_v, oy_v = float(out[0]), float(out[1])
+    ta = va[:, 0] * dx_v + va[:, 1] * dy_v
+    oa = va[:, 0] * ox_v + va[:, 1] * oy_v
+    tb = vb[:, 0] * dx_v + vb[:, 1] * dy_v
+    ob = vb[:, 0] * ox_v + vb[:, 1] * oy_v
+    corners = ((-hw, 0.0), (hw, 0.0), (hw, depth), (-hw, depth))
+    for k in range(len(rad)):
+        rk = float(rad[k])
+        rk2 = rk * rk
+        tak, oak = float(ta[k]), float(oa[k])
+        tbk, obk = float(tb[k]), float(ob[k])
+        if _seg_box_intersects(tak, oak, tbk, obk, -hw, hw, 0.0, depth):
+            return False
+        dxa = max(0.0, abs(tak) - hw)
+        dya = max(0.0, -oak, oak - depth)
+        if dxa * dxa + dya * dya < rk2:
+            return False
+        dxb = max(0.0, abs(tbk) - hw)
+        dyb = max(0.0, -obk, obk - depth)
+        if dxb * dxb + dyb * dyb < rk2:
+            return False
+        for ct, co in corners:
+            if _pt_seg_dist2(ct, co, tak, oak, tbk, obk) < rk2:
+                return False
+    return True
 
 
 def doors(items, lines, x0, y0, drives=None, infer_fences=True):
@@ -5748,6 +5898,7 @@ def doors(items, lines, x0, y0, drives=None, infer_fences=True):
         if no_door and not storefront:
             continue
         ring = drawn_ring(spec) + np.array([x0, y0])
+        ccw = _area2(ring) > 0.0
         best = None
         # every wall's middle against every road segment at once (earthfast.nearest_segments: numpy's (walls,
         # segments) arrays per building, the same numbers): each wall's nearest segment K, the nearest point on it QK
@@ -5815,7 +5966,7 @@ def doors(items, lines, x0, y0, drives=None, infer_fences=True):
         spec.door = (edge, sd)              # _walls leaves the ground floor's band plain there
         spec.stoop = None
         if spec.porch:
-            if Le < 4.0:
+            if not ccw or Le < 4.0:
                 spec.porch = False
             else:
                 pw = min(Le * 0.75, 7.5)
@@ -5825,7 +5976,7 @@ def doors(items, lines, x0, y0, drives=None, infer_fences=True):
                 ):
                     spec.porch = False
         # brick row houses (an eastern city's): white marble steps up to the door
-        if narrow and spec.band == BAND_BRICK and spec.roof == "flat" and _hash01(spec.seed, "stoop") < STOOP_SHARE:
+        if ccw and narrow and spec.band == BAND_BRICK and spec.roof == "flat" and _hash01(spec.seed, "stoop") < STOOP_SHARE:
             stoop_depth = STOOP_LANDING + STOOP_MAX_STEPS * STOOP_TREAD
             if _entry_clear_of_roads(a + d * sd, d, out, STOOP_W / 2.0, stoop_depth, entry_roads):
                 spec.stoop = (edge, sd)
