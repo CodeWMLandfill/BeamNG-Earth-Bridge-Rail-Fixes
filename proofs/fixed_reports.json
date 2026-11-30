@@ -54,6 +54,11 @@
     "issueUrl": "https://github.com/CodeWMLandfill/BeamNG-Earth-Bridge-Rail-Fixes/issues/17",
     "kind": "bridge"
   },
+  "18": {
+    "fixedIn": "0.6.1",
+    "issueUrl": "https://github.com/CodeWMLandfill/BeamNG-Earth-Bridge-Rail-Fixes/issues/18",
+    "kind": "bridge"
+  },
   "19": {
     "fixedIn": "0.6.0",
     "issueUrl": "https://github.com/CodeWMLandfill/BeamNG-Earth-Bridge-Rail-Fixes/issues/19",
@@ -197,6 +202,16 @@
   "97": {
     "fixedIn": "0.5.0",
     "issueUrl": "https://github.com/CodeWMLandfill/BeamNG-Earth-Bridge-Rail-Fixes/issues/97",
+    "kind": "bridge"
+  },
+  "99": {
+    "fixedIn": "0.6.1",
+    "issueUrl": "https://github.com/CodeWMLandfill/BeamNG-Earth-Bridge-Rail-Fixes/issues/99",
+    "kind": "bridge"
+  },
+  "100": {
+    "fixedIn": "0.6.1",
+    "issueUrl": "https://github.com/CodeWMLandfill/BeamNG-Earth-Bridge-Rail-Fixes/issues/100",
     "kind": "bridge"
   }
 }
