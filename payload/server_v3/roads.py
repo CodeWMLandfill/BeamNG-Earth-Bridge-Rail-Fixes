@@ -12858,6 +12858,11 @@ class TunnelProfiles(BridgeProfiles):
                         pre[k][0], non_wet_s[k], kd_k, ground, non_wet_g[k] - non_wet_floor[k])
                 _, non_wet_kinds[k] = _shallow_full_low(
                     non_wet_s[k], non_wet_g[k], non_wet_floor[k], kd_k)
+                br_open = over_masks.get(k)
+                if br_open is not None and k in hill_kinds:
+                    keep_open = br_open & (hill_kinds[k] == 0)
+                    if keep_open.any():
+                        non_wet_kinds[k] = np.where(keep_open, 0, non_wet_kinds[k])
                 pre[k] = (pre[k][0], non_wet_s[k], pre[k][2], pre[k][3], non_wet_floor[k], non_wet_kinds[k], False,
                           pre[k][7], pre[k][8])
             if (BORE_FIT and ground and (non_wet_kinds[k] == 2).any()
@@ -13281,7 +13286,34 @@ class TunnelProfiles(BridgeProfiles):
                 if len(ln2) >= 2:
                     lo_x, lo_y = float(ln2[:, 0].min()) - reach, float(ln2[:, 1].min()) - reach
                     hi_x, hi_y = float(ln2[:, 0].max()) + reach, float(ln2[:, 1].max()) + reach
-                    over_lines.append((fid_b, False, ln2, reach, lo_x, lo_y, hi_x, hi_y))
+                    over_lines.append((fid_b, False, ln2, reach, lo_x, lo_y, hi_x, hi_y, None))
+        if self.frame is not None and self.cell_fn is not None and comp:
+            br_cells = {}
+            for k_c in comp:
+                xy_c = np.asarray(pool[k_c][1], np.float64)
+                if len(xy_c) < 2:
+                    continue
+                for pt_c in (xy_c[0, :2], xy_c[len(xy_c) // 2, :2], xy_c[-1, :2]):
+                    for ck in self._cells_near(pt_c, 30.0):
+                        br_cells[str(ck)] = ck
+            seen_br = set()
+            for ck in br_cells.values():
+                for b_xy in self._cell_feature_lines("_cell_bridges_cache", bridge_specs, bridge_parts, ck):
+                    if len(b_xy) < 2:
+                        continue
+                    bk = (round(float(b_xy[0, 0]), 1), round(float(b_xy[0, 1]), 1), len(b_xy))
+                    if bk in seen_br:
+                        continue
+                    seen_br.add(bk)
+                    reach_b = 4.0 + TUNNEL_ROAD_CLEAR_M
+                    ge_b = np.asarray(self._ends_ground(b_xy[[0, -1]]), np.float64).reshape(2)
+                    depth_b = deck_depth(geom_span([b_xy]))
+                    over_lines.append((
+                        "", True, b_xy, reach_b,
+                        float(b_xy[:, 0].min()) - reach_b, float(b_xy[:, 1].min()) - reach_b,
+                        float(b_xy[:, 0].max()) + reach_b, float(b_xy[:, 1].max()) + reach_b,
+                        (ge_b, depth_b),
+                    ))
         if not over_lines:
             return over_masks
         caps, pins = {}, {}
@@ -13322,10 +13354,45 @@ class TunnelProfiles(BridgeProfiles):
                 xmin, ymin = float(xy[:, 0].min()), float(xy[:, 1].min())
                 xmax, ymax = float(xy[:, 0].max()), float(xy[:, 1].max())
                 g_hit = np.zeros(n, bool)
-                for fid_b, is_br, ln2, reach, lo_x, lo_y, hi_x, hi_y in over_lines:
-                    if fid_b == self_fid_b:
+                br_open = np.zeros(n, bool)
+                for fid_b, is_br, ln2, reach, lo_x, lo_y, hi_x, hi_y, br_meta in over_lines:
+                    if not is_br and fid_b == self_fid_b:
                         continue
                     if hi_x < xmin or lo_x > xmax or hi_y < ymin or lo_y > ymax:
+                        continue
+                    if is_br:
+                        crs_br = _crossings_by([xy], [ln2])[0]
+                        if not crs_br:
+                            continue
+                        ge_b, depth_b = br_meta
+                        b_s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(ln2, axis=0).T))]
+                        L_b = float(b_s[-1])
+                        b_ab = np.diff(ln2, axis=0)
+                        b_l2 = np.maximum((b_ab * b_ab).sum(1), 1e-12)
+                        for _pi, arc_t, pt_b in crs_br:
+                            pt_ba = np.asarray(pt_b, np.float64)[:2]
+                            tb = np.clip(((pt_ba - ln2[:-1]) * b_ab).sum(1) / b_l2, 0.0, 1.0)
+                            jb = int(np.argmin(dnp.hypot(*(ln2[:-1] + tb[:, None] * b_ab - pt_ba).T)))
+                            arc_b = float(b_s[jb] + tb[jb] * (b_s[jb + 1] - b_s[jb]))
+                            if min(arc_b, L_b - arc_b) < 2.0:
+                                continue
+                            ub = arc_b / max(L_b, 1e-6)
+                            z_sof = ((1.0 - ub) * float(ge_b[0]) + ub * float(ge_b[1])) - float(depth_b)
+                            band = np.abs(s - float(arc_t)) <= reach
+                            for idx in np.flatnonzero(band):
+                                ov[idx] = True
+                                if kinds[idx] == 0:
+                                    br_open[idx] = True
+                                    cval_b = z_sof - (MIN_BRIDGE_HEADROOM_M + 0.85 + 0.25)
+                                else:
+                                    th_b = roadmesh.TUNNEL_H if (kinds[idx] == 2 and not chain_pins) else low_h
+                                    cval_b = z_sof - (th_b + TUNNEL_SOIL_M)
+                                if cval_b < cap[idx]:
+                                    cap[idx] = cval_b
+                                if end0_pin and float(s[idx]) <= 35.0 and cap[idx] < float(floor_b[0]) - 0.15:
+                                    pin[0] = False
+                                if end1_pin and float(s[-1] - s[idx]) <= 35.0 and cap[idx] < float(floor_b[-1]) - 0.15:
+                                    pin[-1] = False
                         continue
                     p0, p1 = ln2[:-1], ln2[1:]
                     sv = p1 - p0
@@ -13375,24 +13442,25 @@ class TunnelProfiles(BridgeProfiles):
                         ov[idx] = True
                         if not is_br:
                             g_hit[idx] = True
-                if ov.any():
-                    cov_idx = np.flatnonzero(ov)
-                    z_cross = g[cov_idx].copy()
-                    if g_hit.any() and self.ends is not None:
-                        gi = np.flatnonzero(g_hit)
-                        ez = np.asarray(self._ends_ground(xy[gi]), np.float64)
-                        pos_in_cov = np.searchsorted(cov_idx, gi)
-                        z_cross[pos_in_cov] = np.minimum(z_cross[pos_in_cov], ez)
-                    for m_i, idx in enumerate(cov_idx):
-                        th_need = roadmesh.TUNNEL_H if (kinds[idx] == 2 and not chain_pins) else low_h
-                        zc = float(z_cross[m_i])
-                        if zc - floor_b[idx] < th_need + 0.05:
-                            cval = zc - (th_need + TUNNEL_SOIL_M)
-                            if cval < cap[idx]:
-                                cap[idx] = cval
+                if g_hit.any() or (ov.any() and not br_open.any()):
+                    cov_idx = np.flatnonzero(ov & ~br_open)
+                    if len(cov_idx):
+                        z_cross = g[cov_idx].copy()
+                        if g_hit.any() and self.ends is not None:
+                            gi = np.flatnonzero(g_hit)
+                            ez = np.asarray(self._ends_ground(xy[gi]), np.float64)
+                            pos_in_cov = np.searchsorted(cov_idx, gi)
+                            z_cross[pos_in_cov] = np.minimum(z_cross[pos_in_cov], ez)
+                        for m_i, idx in enumerate(cov_idx):
+                            th_need = roadmesh.TUNNEL_H if (kinds[idx] == 2 and not chain_pins) else low_h
+                            zc = float(z_cross[m_i])
+                            if zc - floor_b[idx] < th_need + 0.05:
+                                cval = zc - (th_need + TUNNEL_SOIL_M)
+                                if cval < cap[idx]:
+                                    cap[idx] = cval
             caps[k] = cap
             pins[k] = pin
-            over_masks[k] = ov
+            over_masks[k] = br_open if n >= 2 else ov
         if not any(len(caps[k]) and float((floors[k] - caps[k]).max()) > 1e-3 for k in caps):
             return over_masks
         node_fmin, node_cap = {}, {}
@@ -19932,6 +20000,17 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
         if roadwear.tier_of(wear) > 0:
             grassy, leaves = roadwear.verges(frame, roads, cover_fn, has_sidewalks,
                                              roadwear.fall_of(wear, frame.lat0) if roadwear.tier_of(wear) >= 2 else 0.0)
+    deck_cand = []
+    for dch in decks_near:
+        if not dch.get("deck") or dch.get("tunnel"):
+            continue
+        dn = np.asarray(dch.get("n") or (), np.float64)
+        dw = float(np.max(np.asarray(dch.get("ws", dch.get("w", 0.0)), np.float64)))
+        if dn.ndim == 2 and len(dn) >= 2 and dn.shape[1] >= 3 and dw > 0.5:
+            dseg = np.diff(dn[:, :2], axis=0)
+            dlen = np.maximum(dnp.hypot(dseg[:, 0], dseg[:, 1]), 1e-9)
+            deck_cand.append((dch.get("fid"), dn, dw / 2.0, dseg / dlen[:, None],
+                              dn[:, :2].min(0), dn[:, :2].max(0)))
     for fid, spec, pts, lon in roads:
         ws = None                               # (tapered where it meets a road of another width: road_tapers)
         if fid in seen:
@@ -19962,15 +20041,53 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
         ex = rampmerges.trim(fid, ex, merge_layouts)
         # (every other road (ne) at its half width + CUT_MARGIN; edge lines not at a road it goes straight on in,
         # centre lines nor at its stems; French paint not at its continuations)
+        par_deck_cuts, decal_deck_cuts = [], []
+        if deck_cand and len(pts) >= 2:
+            w_max = float(np.max(ws)) if ws is not None and len(ws) else float(spec.width)
+            r_reach = 0.5 * w_max + EDGE_DECAL["w"] + 2.0
+            p_lo, p_hi = pts[:, :2].min(0), pts[:, :2].max(0)
+            pseg = np.diff(pts[:, :2], axis=0)
+            pl2 = np.maximum((pseg * pseg).sum(1), 1e-12)
+            pu = pseg / np.sqrt(pl2)[:, None]
+            for dfid, dn, dhw, du, d_lo, d_hi in deck_cand:
+                if dfid is not None and dfid == fid:
+                    continue
+                if (d_hi + dhw + r_reach < p_lo).any() or (d_lo - dhw - r_reach > p_hi).any():
+                    continue
+                if any(float(dnp.hypot(*(pts[ei, :2] - dn[di, :2]))) <= DECK_JOIN_M + 0.5
+                       for ei in (0, -1) for di in (0, -1)):
+                    continue
+                tt = np.clip(((dn[:, None, :2] - pts[None, :-1, :2]) * pseg[None]).sum(2) / pl2[None], 0.0, 1.0)
+                q = pts[None, :-1, :2] + tt[..., None] * pseg[None]
+                d2 = dnp.sq(dn[:, None, 0] - q[..., 0]) + dnp.sq(dn[:, None, 1] - q[..., 1])
+                pj = np.argmin(d2, axis=1)
+                row_k = np.arange(len(dn))
+                d_xy = np.sqrt(d2[row_k, pj])
+                hit_k = np.flatnonzero(d_xy <= dhw + r_reach)
+                if not len(hit_k):
+                    continue
+                matched = False
+                for k_d in hit_k.tolist():
+                    s_p = int(pj[k_d])
+                    z_r = float(pts[s_p, 2]) + float(tt[k_d, s_p]) * float(pts[s_p + 1, 2] - pts[s_p, 2])
+                    if abs(float(dn[k_d, 2]) - z_r) <= 2.5:
+                        u_d = du[min(k_d, len(du) - 1)]
+                        if abs(float(pu[s_p, 0] * u_d[0] + pu[s_p, 1] * u_d[1])) >= 0.70:
+                            matched = True
+                            break
+                if matched:
+                    par_deck_cuts.append((dn[:, :2], dhw + 0.25))
+                    decal_deck_cuts.append((dn[:, :2], dhw + 0.5 * EDGE_DECAL["w"] + 0.25))
         ne = np.fromiter((f2 != fid for f2 in fids_l), bool, len(fids_l))
         nst = tr.mask(straight_of, fid, ne)
-        blockers = _RoadCuts(tr, ne, hw_cut)
-        edge_blockers = _RoadCuts(tr, nst, hw_cut, zebras)
+        blockers = _RoadCuts(tr, ne, hw_cut, par_deck_cuts)
+        edge_blockers = _RoadCuts(tr, nst, hw_cut, list(zebras) + par_deck_cuts)
         centre_blockers = _RoadCuts(tr, tr.mask(stems_of, fid, nst), hw_cut, zebras)
         paint_blockers = _RoadCuts(tr, tr.mask(paintc_of, fid, ne), hw_cut)
         # (the gravel edge decal: built carriageways, CUT_MARGIN from one it goes on in, else the decal's width + gap)
         decal_blockers = _RoadCuts(tr, ne & built_m,
-                                   np.where(~tr.mask(going_of, fid, all_m), hw_cut, decal_far))
+                                   np.where(~tr.mask(going_of, fid, all_m), hw_cut, decal_far),
+                                   decal_deck_cuts)
         # ring roads: sidewalks stop ENTRY_CLEAR_M outside the carriageway (no stub into the circle); elsewhere
         # sidewalk_stop's rule for every other road at once (the wider road's, then the smaller id's, runs on)
         nw = -width_a
@@ -20039,7 +20156,8 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
                             for rj in tr.index.get(gfid, ()):
                                 lb_hw[rj] = min(lb_hw[rj], max(0.5, float(drv_hw_a[rj] + gside * drv_off_a[rj]) + 0.15))
                 line_blockers = lb_memo[lb_key] = _RoadCuts(
-                    tr, tr.mask(stems_of, fid, keep) if centre_kind else keep, lb_hw, zebras)
+                    tr, tr.mask(stems_of, fid, keep) if centre_kind else keep, lb_hw,
+                    list(zebras) + ([] if centre_kind else par_deck_cuts))
             wb = curb_blockers if look.get("median") else walk_blockers
             if (walk or gutter) and (fid, side) in inner:
                 continue                        # facing a traffic island: no sidewalk there

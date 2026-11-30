@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.1
+
+### Solver, Twin-Bridge, Portal & Deck Fixes
+- Separates opposing median nose parapet edges in `roadmesh` so adjacent concrete top caps sit cleanly side-by-side without coplanar z-fighting.
+- Dips tunnel portal approaches and open/covered bore sections below low crossing bridges (`grading`, `roads`) while keeping tunnel `Plan.road_half` strictly to carriageway width so nearby overhead abutments retain full height.
+- Equalizes height steps between banked parallel twin carriageway bridge abutments (`grading`) and clamps coarse-DEM earthen median fins down to adjacent bridge soffits across narrow medians (`grading`).
+- Clips overhanging parallel same-level ground lane markings and gravel edge decals outside adjacent bridge deck footprints across staggered twin abutments (`roads`).
+
 ## v0.6.0
 
 ### Highlights

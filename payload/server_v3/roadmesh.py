@@ -6631,10 +6631,95 @@ def _open_pad_walls(walls, strips, field=None):
     return out
 
 
+def _separate_opposing_nose_edges(runs, rb):
+    """Pull back crossing nose=True median barrier outer edges so opposing jersey top caps never z-fight."""
+    shifts = {}
+    for r_idx, run in enumerate(runs):
+        dk_idx = int(run.get("deck", -1))
+        if not run.get("nose") or dk_idx < 0:
+            continue
+        ed = np.asarray(run["edge"], np.float64)
+        z_r = np.asarray(run["z"], np.float64)
+        out_r = np.asarray(run["out"], np.float64)
+        n_pts = len(ed)
+        if n_pts < 2:
+            continue
+        own_fid = rb[dk_idx][1].get("fid") if 0 <= dk_idx < len(rb) else None
+        shift = np.zeros(n_pts, np.float64)
+        for o_idx, other in enumerate(runs):
+            if o_idx == r_idx:
+                continue
+            o_dk = int(other.get("deck", -1))
+            if o_dk == dk_idx:
+                continue
+            o_fid = rb[o_dk][1].get("fid") if 0 <= o_dk < len(rb) else None
+            if own_fid is not None and o_fid == own_fid:
+                continue
+            o_ed = np.asarray(other["edge"], np.float64)
+            o_z = np.asarray(other["z"], np.float64)
+            o_out = np.asarray(other["out"], np.float64)
+            if len(o_ed) < 2:
+                continue
+            pad = JERSEY_HALF_W * 2.0
+            if (float(ed[:, 0].max()) + pad < float(o_ed[:, 0].min())
+                    or float(ed[:, 0].min()) - pad > float(o_ed[:, 0].max())
+                    or float(ed[:, 1].max()) + pad < float(o_ed[:, 1].min())
+                    or float(ed[:, 1].min()) - pad > float(o_ed[:, 1].max())):
+                continue
+            a, b = o_ed[:-1], o_ed[1:]
+            ab = b - a
+            seg_len = dnp.hypot(ab[:, 0], ab[:, 1])
+            l2 = np.maximum(seg_len * seg_len, 1e-12)
+            f = np.clip(((ed[:, None, :] - a[None, :, :]) * ab[None, :, :]).sum(axis=2) / l2[None, :], 0.0, 1.0)
+            proj = a[None, :, :] + f[:, :, None] * ab[None, :, :]
+            d_mat = dnp.hypot(ed[:, None, 0] - proj[:, :, 0], ed[:, None, 1] - proj[:, :, 1])
+            jj = np.argmin(d_mat, axis=1)
+            ii = np.arange(n_pts)
+            d_best = d_mat[ii, jj]
+            f_best = f[ii, jj]
+            q_best = proj[ii, jj]
+            o_z_best = o_z[jj] + f_best * (o_z[jj + 1] - o_z[jj])
+            o_out_best = o_out[jj] + f_best[:, None] * (o_out[jj + 1] - o_out[jj])
+            o_out_u = o_out_best / np.maximum(dnp.hypot(o_out_best[:, 0], o_out_best[:, 1]), 1e-9)[:, None]
+            ab_u = ab[jj] / np.maximum(seg_len[jj], 1e-9)[:, None]
+            long_off = np.abs(((ed - q_best) * ab_u).sum(axis=1))
+            out_dot = (out_r * o_out_u).sum(axis=1)
+            cross = ((ed - q_best) * out_r).sum(axis=1)
+            opp_hit = (
+                (d_best < JERSEY_HALF_W * 1.5)
+                & (long_off < 0.25)
+                & (np.abs(z_r - o_z_best) < JERSEY_H + 0.25)
+                & (out_dot < -0.5)
+                & (cross > -0.004)
+            )
+            if not opp_hit.any():
+                continue
+            other_moves = bool(other.get("nose") and o_dk >= 0)
+            need = (0.5 * cross + 0.003) if other_moves else (cross + 0.006)
+            shift = np.where(opp_hit, np.maximum(shift, np.clip(need, 0.0, JERSEY_HALF_W)), shift)
+        if (shift > 0.0).any():
+            shifts[r_idx] = (ed - shift[:, None] * out_r, out_r)
+    if not shifts:
+        return runs
+    adjusted = []
+    for r_idx, run in enumerate(runs):
+        if r_idx not in shifts:
+            adjusted.append(run)
+            continue
+        ed_new, out_r = shifts[r_idx]
+        nr = dict(run)
+        nr["edge"] = ed_new
+        if "inner" in nr:
+            nr["inner"] = ed_new - out_r * JERSEY_HALF_W
+        adjusted.append(nr)
+    return adjusted
+
+
 def _trim_nose_parapet_runs(runs, rb, cr_all, chunks, context, ground):
     """Clip nose=True gore/median parapet stations that intrude onto ground roads, shoulders, sidewalks, or partner decks."""
     if not runs or not any(r.get("nose") and int(r.get("deck", -1)) >= 0 for r in runs):
         return runs
+    runs = _separate_opposing_nose_edges(runs, rb)
     deck_strips = []
     for di, ((left, right, _v, _m, _ly, z), c) in enumerate(rb):
         if z is None or c.get("tunnel") or c.get("surface_ref") or len(left) < 2:
