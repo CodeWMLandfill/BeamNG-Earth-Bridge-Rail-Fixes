@@ -1152,6 +1152,15 @@ def _reach_past(c, box=None, poly=None):
         if got is not None:         # (an end carried past the tile's edge is a cut, never the deck's skewed / buried end)
             out.pop(f"sk{e}", None)
             out.pop(f"ov{e}", None)
+    if c.get("rch") is not None:
+        rc = c["rch"]
+        st = list(rc.get("st") or ())
+        if st:
+            if ends[0] is not None:
+                st = [float(st[0]) - reach] + st
+            if ends[1] is not None:
+                st = st + [float(st[-1]) + reach]
+            out["rch"] = {**rc, "st": st}
     if c.get("s0") is not None and c.get("s1") is not None:    # (a strip's distance along its road: the same reach)
         out["s0"] = float(c["s0"]) - (reach if ends[0] is not None else 0.0)
         out["s1"] = float(c["s1"]) + (reach if ends[1] is not None else 0.0)
@@ -2270,6 +2279,108 @@ def _overlays_on_decks(rbc):
         a_, b_ = best
         if b_ - a_ >= 2:
             out.append(((left[a_:b_], right[a_:b_], v[a_:b_], m, layer, bz[a_:b_]), c))
+    return out
+
+
+def _trim_decks_by_rch(rbc):
+    """Pull base deck ribbons inward where negative c['rch'] narrows the deck slab so roadmesh.build() matches deck().
+    Returns (updated rbc, set of fid strings whose deck edges were pulled inward)."""
+    out = []
+    trimmed = set()
+    for r, c in rbc:
+        left, right, v, m, layer, z = r
+        rc = c.get("rch")
+        if z is not None and layer == "base" and c.get("deck") and rc and len(left) >= 2:
+            raw_n = c.get("n")
+            raw_st = rc.get("st")
+            nodes = np.asarray(raw_n if raw_n is not None else (), np.float64)
+            st = np.asarray(raw_st if raw_st is not None else (), np.float64)
+            if len(nodes) == len(st) and len(nodes) >= 2:
+                rl, rr, *_ = _slab_reach(
+                    c, v, None, np.zeros(len(left)), np.zeros(len(left)),
+                    dnp.hypot(*(np.asarray(left) - np.asarray(right)).T), left, right)
+            elif len(st) >= 2:
+                s_v = np.asarray(v, np.float64) * float(c.get("tl") or 10.0)
+                s = st[0] + (s_v - s_v[0]) * ((st[-1] - st[0]) / max(float(s_v[-1] - s_v[0]), 1e-6))
+                S = np.asarray(rc["s"], np.float64)
+                rl = dnp.interp(s, S, np.asarray(rc["l"], np.float64))
+                rr = dnp.interp(s, S, np.asarray(rc["r"], np.float64))
+            else:
+                out.append((r, c))
+                continue
+            in_l = np.maximum(0.0, -np.asarray(rl, np.float64))
+            in_r = np.maximum(0.0, -np.asarray(rr, np.float64))
+            if float(in_l.max()) > 1e-4 or float(in_r.max()) > 1e-4:
+                span = np.asarray(right, np.float64) - np.asarray(left, np.float64)
+                w = np.maximum(dnp.hypot(span[:, 0], span[:, 1]), 1e-6)
+                u = span / w[:, None]
+                cap = np.maximum(w - 0.2, 0.0)
+                tot = in_l + in_r
+                sc = np.where(tot > cap, cap / np.maximum(tot, 1e-9), 1.0)
+                left = np.asarray(left, np.float64) + u * (in_l * sc)[:, None]
+                right = np.asarray(right, np.float64) - u * (in_r * sc)[:, None]
+                r = (left, right, v, m, layer, z)
+                if c.get("fid") is not None:
+                    trimmed.add(c.get("fid"))
+        out.append((r, c))
+    return out, trimmed
+
+
+def _clip_marks_to_decks(rbc, fids):
+    """Trim longitudinal line markings on decks whose edges were pulled inward by negative rch so markings do not
+    overhang the narrowed deck asphalt."""
+    if not fids:
+        return rbc
+    base_geom = {}
+    for r, c in rbc:
+        if r[5] is not None and r[4] == "base" and c.get("deck") and c.get("fid") in fids and len(r[0]) >= 2:
+            mid = (np.asarray(r[0], np.float64) + np.asarray(r[1], np.float64)) * 0.5
+            hw = dnp.hypot(*(np.asarray(r[0], np.float64) - np.asarray(r[1], np.float64)).T) * 0.5
+            base_geom.setdefault(c.get("fid"), []).append((mid, hw))
+    if not base_geom:
+        return rbc
+    out = []
+    for r, c in rbc:
+        left, right, v, m, layer, z = r
+        lines = base_geom.get(c.get("fid"))
+        if z is None or layer != "mark" or not str(m).startswith("line_") or not lines or len(left) < 2:
+            out.append((r, c))
+            continue
+        L = np.asarray(left, np.float64)
+        R = np.asarray(right, np.float64)
+        mid = 0.5 * (L + R)
+        keep = np.ones(len(mid), bool)
+        for idx_k in range(len(mid)):
+            best_d = float("inf")
+            best_ok = True
+            for bmid, bhw in lines:
+                a, b_ = bmid[:-1], bmid[1:]
+                ab = b_ - a
+                l2 = np.maximum((ab * ab).sum(1), 1e-12)
+                t = np.clip(((mid[idx_k] - a) * ab).sum(1) / l2, 0.0, 1.0)
+                q = a + t[:, None] * ab
+                dd = dnp.hypot(*(mid[idx_k] - q).T)
+                j = int(np.argmin(dd))
+                if dd[j] < best_d:
+                    best_d = float(dd[j])
+                    sl = float(np.sqrt(l2[j]))
+                    tx, ty = ab[j, 0] / sl, ab[j, 1] / sl
+                    bw_j = bhw[j] + t[j] * (bhw[j + 1] - bhw[j])
+                    dl = abs((L[idx_k, 0] - q[j, 0]) * (-ty) + (L[idx_k, 1] - q[j, 1]) * tx)
+                    dr = abs((R[idx_k, 0] - q[j, 0]) * (-ty) + (R[idx_k, 1] - q[j, 1]) * tx)
+                    best_ok = (max(dl, dr) <= bw_j + 0.02)
+            keep[idx_k] = best_ok
+        if keep.all():
+            out.append((r, c))
+            continue
+        run_s = None
+        for i_k, fl in enumerate(np.r_[keep, False]):
+            if fl and run_s is None:
+                run_s = i_k
+            elif not fl and run_s is not None:
+                if i_k - run_s >= 2:
+                    out.append(((left[run_s:i_k], right[run_s:i_k], v[run_s:i_k], m, layer, z[run_s:i_k]), c))
+                run_s = None
     return out
 
 
@@ -4062,7 +4173,9 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
         rbc = _weld_collinear_deck_ribbons(rbc, junctions)
         rbc = list(trim_overlaps(rbc, ctx, junctions, coplanar=_coplanar_decks()))
         rbc = _weld_collinear_deck_ribbons(rbc, junctions)
+        rbc, rch_fids = _trim_decks_by_rch(rbc)
         rbc = _overlays_on_decks(rbc)
+        rbc = _clip_marks_to_decks(rbc, rch_fids)
         rbc = _trim_parallel_ground_past_decks(rbc, ctx)
     over_decks = _collect_overpass_decks(rbc, ctx) if follow else ()
     # (each deck end with its layer and width: a ground ribbon's end takes the edges of a deck end of its own layer and

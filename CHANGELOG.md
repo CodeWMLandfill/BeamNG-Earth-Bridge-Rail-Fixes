@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.4
+
+### Cross-Cell Sync, Underpass, Ramp & Abutment Fixes
+- Merges cross-cell bridge and tunnel level ranges, `~lanes` offsets, and `lanesections.replaced_roads` exclusions consistently across neighbouring cells (`roads`, `FACTS_FORMAT = 34`, `PLANS_FORMAT = 86`).
+- Preserves tighter dual-carriageway `median` and `dual_cap` attributes across `home_copy` synchronization (`roads`) and equalizes tight-median cross-slope twin highway abutments cleanly across longer corridors (`grading`).
+- Prevents unanchored bridge-to-bridge joints from falling back to valley ground in `_get_deck_ceil_cache`, adds terrain-aware climb checks to eliminate hillside canyon trenches, trims longitudinal `po.half` overhang beyond open twin abutments, passes abutment marks through `_stronger_z` connector pins, and triggers `ramp_envelope` when non-freeway bridge approaches lift non-abutment junctions (`grading`).
+- Propagates edge `rch` bounds through `_reach_past` + `_trim_decks_by_rch` / `_clip_marks_to_decks` (`roadmesh`) and shrinks sagging ground-fork junction pads over lower ground roads (`roads`).
+
 ## v0.6.3
 
 ### Solver & Abutment Fixes

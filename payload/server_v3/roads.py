@@ -512,6 +512,266 @@ def home_ranges(feats, i, other, j, rngs):
     return out
 
 
+def _replaced_in(cells_feats):
+    """Base road IDs fully covered by ~lanes sections in cells_feats."""
+    import lanesections
+    if not lanesections.ON or not cells_feats:
+        return set()
+    return lanesections.replaced_roads(cells_feats)
+
+
+def _dedupe_lanesections_pool(pool, ground, keep_fid=None):
+    """Drop replaced unsplit road entries from pool/ground when covering ~lanes sections exist (keeping keep_fid)."""
+    import lanesections
+    if not lanesections.ON:
+        return
+    intervals = {}
+    for d in (pool, ground):
+        for k in d:
+            span = _lanesection_span(k[0])
+            if span is not None:
+                intervals.setdefault(_base_road_id(k[0]), set()).add(span)
+    if not intervals:
+        return
+    covered = set()
+    for parent, spans in intervals.items():
+        end = 0
+        for a, b in sorted(spans):
+            if a > end:
+                break
+            end = max(end, b)
+        if end == 1000000000:
+            covered.add(parent)
+    if not covered:
+        return
+    for d in (pool, ground):
+        drop = []
+        for k in d:
+            fid = str(k[0])
+            base = _base_road_id(fid)
+            if base not in covered:
+                continue
+            if keep_fid == base:
+                if fid != base:
+                    drop.append(k)
+            elif fid == base:
+                drop.append(k)
+        for k in drop:
+            d.pop(k, None)
+
+
+def _xy_project_dist(xy, pt):
+    """(dist_m, along_m, total_m) of pt projected onto ENU polyline xy."""
+    dx = np.diff(xy[:, 0])
+    dy = np.diff(xy[:, 1])
+    L2 = np.maximum(dx * dx + dy * dy, 1e-12)
+    s = np.r_[0.0, np.cumsum(np.sqrt(L2))]
+    t = np.clip(((pt[0] - xy[:-1, 0]) * dx + (pt[1] - xy[:-1, 1]) * dy) / L2, 0.0, 1.0)
+    ex = xy[:-1, 0] + t * dx - pt[0]
+    ey = xy[:-1, 1] + t * dy - pt[1]
+    d2 = ex * ex + ey * ey
+    k = int(np.argmin(d2))
+    along = float(s[k] + t[k] * (s[k + 1] - s[k]))
+    return math.sqrt(float(d2[k])), along, float(s[-1])
+
+
+def _ring_matches_entries(ring_xy, entries):
+    """True if ring_xy lies along one of entries' ENU bridge polylines covering a non-trivial span."""
+    if len(ring_xy) < 2:
+        return False
+    p0, p1 = ring_xy[0], ring_xy[-1]
+    for v in entries:
+        xy = np.asarray(v[1], np.float64)
+        if len(xy) < 2:
+            continue
+        tol = HOME_MAP_TOL_M + float(getattr(v[0], "width", 12.0)) + DECK_STEP
+        d0, s0, _ = _xy_project_dist(xy, p0)
+        d1, s1, _ = _xy_project_dist(xy, p1)
+        if d0 <= tol and d1 <= tol and s1 > s0 + 0.5:
+            return True
+    return False
+
+
+def _base_road_id(fid):
+    """Strip any ~lanes<a>-<b> suffix from fid to recover the shared source segment ID."""
+    s = str(fid)
+    return s.partition("~lanes")[0]
+
+
+def _lanesection_span(fid):
+    """Numeric (a, b) span of a <road>~lanes<a>-<b> ID, or None if fid is unsplit."""
+    _road, sep, span = str(fid).partition("~lanes")
+    if not sep:
+        return None
+    a, dash, b = span.partition("-")
+    if dash and a.isdigit() and b.isdigit():
+        return int(a), int(b)
+    return None
+
+
+def _merge_level_ranges(a, b):
+    """Union two off-ground range lists, merging overlapping or touching spans of the same kind."""
+    if not b:
+        return list(a)
+    if not a:
+        return list(b)
+    out = []
+    for s, e, kind in sorted(list(a) + list(b), key=lambda r: (r[2], r[0], r[1])):
+        if out and out[-1][2] == kind and s <= out[-1][1] + 1e-6:
+            out[-1] = (out[-1][0], max(out[-1][1], e), kind)
+        else:
+            out.append((s, e, kind))
+    return sorted(out, key=lambda r: (r[0], r[1], r[2]))
+
+
+def _overlap_tol(other, j, feats, i):
+    """Lateral tolerance (m) when projecting between cross-cell copies (allowing cell-edge smoothing and ~lanes offsets)."""
+    base_tol = max(HOME_MAP_TOL_M, 5.0)
+    if str(other.ids[j]) == str(feats.ids[i]):
+        return base_tol
+    import lanesections
+    off = 0.0
+    for f, idx in ((other, j), (feats, i)):
+        prof = lanesections.profile(f, idx)
+        if isinstance(prof, str):
+            try:
+                prof = json.loads(prof)
+            except ValueError:
+                prof = None
+        if isinstance(prof, dict):
+            off += abs(float(prof.get("offset", 0.0) or 0.0))
+    return base_tol + off
+
+
+def _overlap_ranges(other, j, feats, i, rngs):
+    """Map rngs from (other, j) onto (feats, i) only when their geometries genuinely overlap."""
+    if not rngs:
+        return []
+    sa = _lanesection_span(other.ids[j])
+    sb = _lanesection_span(feats.ids[i])
+    if sa is not None and sb is not None and max(sa[0], sb[0]) >= min(sa[1], sb[1]):
+        return []
+    home = _single_ring(other, j)
+    mine = _single_ring(feats, i)
+    if home is None or mine is None:
+        return []
+    if home.shape == mine.shape and np.array_equal(home, mine):
+        return list(rngs)
+    tol = _overlap_tol(other, j, feats, i)
+    mh, mm = _ring_metric(home), _ring_metric(mine)
+    d0, h0 = _metric_project(mh, mine[0])
+    d1, h1 = _metric_project(mh, mine[-1])
+    on0, on1 = d0 <= tol, d1 <= tol
+    if not on0 and _metric_project(mm, home[0])[0] > tol:
+        return []
+    if not on1 and _metric_project(mm, home[-1])[0] > tol:
+        return []
+    if (h1 if on1 else 1.0) <= (h0 if on0 else 0.0) + 1e-9:
+        return []
+    return map_ranges(home, mine, rngs, tol=tol)
+
+
+def _cross_level_ranges(feats, idx):
+    """Merged {i: ranges} combining local _level_ranges with home_copy and overlapping neighbour copies."""
+    own = _level_memo(feats, idx)
+    if not HOME_RANGES_ON or not idx:
+        return own
+    me = feats.__dict__.get("_bnge_cell")
+    hook = feats.__dict__.get("_bnge_neighbours")
+    if me is None or hook is None:
+        return own
+    import mapcells
+    homes = _home_cells(feats)
+    away = {homes[i] for i in idx if homes[i] != me[0]}
+    cross_cells = {}
+    try:
+        c_me = mapcells.parse(me[0])
+    except Exception:
+        c_me = None
+    if c_me is not None:
+        w, s, e, n = c_me.bounds()
+        adj = [(str(nb), nb.bounds()) for nb in c_me.neighbours()]
+        po, ro, co = feats.part_off, feats.ring_off, feats.coord_off
+        ll = np.asarray(feats.lonlat, np.float64)
+        pad = 1e-4
+        for i in idx:
+            c0 = co[ro[po[i]]]
+            c1 = co[ro[po[i] + 1]]
+            if c1 <= c0:
+                continue
+            pts = ll[c0:c1]
+            x0, y0 = float(pts[:, 0].min()), float(pts[:, 1].min())
+            x1, y1 = float(pts[:, 0].max()), float(pts[:, 1].max())
+            if x0 <= w + pad or x1 >= e - pad or y0 <= s + pad or y1 >= n - pad:
+                hit = [nk for nk, (nw, ns, ne, nn) in adj
+                       if x1 >= nw - pad and x0 <= ne + pad and y1 >= ns - pad and y0 <= nn + pad]
+                if hit:
+                    cross_cells[i] = hit
+                    away.update(hit)
+    if not away:
+        return own
+    try:
+        near = {f.__dict__["_bnge_cell"][0]: f for f in _near_layers(hook, away)
+                if f is not None and f.__dict__.get("_bnge_cell")}
+    except Exception as e:          # (this cell's own)
+        log.debug("home copy: neighbours: %s: %s", type(e).__name__, e)
+        return own
+    if not near:
+        return own
+    need = {}
+    pairs = {}
+    for i in idx:
+        fid = feats.ids[i]
+        sfid = str(fid)
+        bfid = _base_road_id(sfid)
+        item_home = None
+        hcell = homes[i]
+        if hcell != me[0]:
+            other = near.get(hcell)
+            if other is not None:
+                pos = other.__dict__.get("_id_pos")
+                if pos is None:
+                    pos = other.__dict__["_id_pos"] = {k_id: k for k, k_id in enumerate(other.ids.tolist())}
+                jh = pos.get(fid)
+                if jh is not None:
+                    item_home = (other, jh)
+                    need.setdefault(id(other), (other, set()))[1].add(jh)
+        item_cross = []
+        for nk in cross_cells.get(i, ()):
+            other = near.get(nk)
+            if other is None:
+                continue
+            bpos = other.__dict__.get("_base_id_pos")
+            if bpos is None:
+                bpos = {}
+                for k, k_id in enumerate(other.ids.tolist()):
+                    bpos.setdefault(_base_road_id(k_id), []).append(k)
+                other.__dict__["_base_id_pos"] = bpos
+            for j in bpos.get(bfid, ()):
+                if item_home is not None and other is item_home[0] and j == item_home[1]:
+                    continue
+                item_cross.append((other, j))
+                need.setdefault(id(other), (other, set()))[1].add(j)
+        if item_home is not None or item_cross:
+            pairs[i] = (item_home, item_cross)
+    got_by = {oid: _level_memo(other, sorted(js)) for oid, (other, js) in need.items()}
+    out = {}
+    for i in idx:
+        res = own[i]
+        p = pairs.get(i)
+        if p is not None:
+            item_home, item_cross = p
+            if item_home is not None:
+                other, jh = item_home
+                res = _merge_level_ranges(res, home_ranges(feats, i, other, jh, got_by[id(other)][jh]))
+            for other, j in item_cross:
+                mapped = _overlap_ranges(other, j, feats, i, got_by[id(other)][j])
+                if mapped:
+                    res = _merge_level_ranges(res, mapped)
+        out[i] = res
+    return out
+
+
 def level_ranges(feats, i, _home=True):
     """The off-ground ranges of feature i as sorted (start, end, "bridge" | "tunnel") fractions of its
     length, from its flags (is_bridge / is_tunnel) and level (> 0 bridge, < 0 tunnel) rules. Overture
@@ -523,9 +783,7 @@ def level_ranges(feats, i, _home=True):
     if MAPPED_RANGES():
         return tag_level_ranges(feats, i)
     if _home and HOME_RANGES_ON:
-        h = home_copy(feats, i)
-        if h is not None:
-            return list(home_ranges(feats, i, h[0], h[1], level_ranges(h[0], h[1], _home=False)))
+        return list(_cross_level_ranges(feats, [i])[i])
     memo = feats.__dict__.setdefault("_level_ranges", {})
     got = memo.get(i)
     if got is None:
@@ -554,42 +812,10 @@ def MAPPED_RANGES():
 
 def _level_lists(feats, idx):
     """{i: level_ranges(feats, i)} of features idx (the memos' lists themselves: callers must not change them): the
-    home copies' (home_copy) and this layer's each made at once, the neighbours asked once."""
+    home copies' (home_copy), overlapping neighbour copies' and this layer's merged at once, the neighbours asked once."""
     if MAPPED_RANGES():
         return {i: tag_level_ranges(feats, i) for i in idx}
-    out, own, by = {}, [], {}
-    me = feats.__dict__.get("_bnge_cell")
-    hook = feats.__dict__.get("_bnge_neighbours")
-    if HOME_RANGES_ON and me is not None and hook is not None and len(idx):
-        homes = _home_cells(feats)
-        near = {}
-        away = {homes[i] for i in idx if homes[i] != me[0]}
-        if away:
-            try:
-                near = {f.__dict__["_bnge_cell"][0]: f for f in _near_layers(hook, away)
-                        if f is not None and f.__dict__.get("_bnge_cell")}
-            except Exception as e:          # (this cell's own)
-                log.debug("home copy: neighbours: %s: %s", type(e).__name__, e)
-        for i in idx:
-            other = near.get(homes[i]) if homes[i] != me[0] else None
-            j = None
-            if other is not None:
-                pos = other.__dict__.get("_id_pos")
-                if pos is None:
-                    pos = other.__dict__["_id_pos"] = {fid: k for k, fid in enumerate(other.ids.tolist())}
-                j = pos.get(feats.ids[i])
-            if j is None:
-                own.append(i)
-            else:
-                by.setdefault(id(other), (other, []))[1].append((i, j))
-    else:
-        own = list(idx)
-    for other, pairs in by.values():
-        got = _level_memo(other, [j for _, j in pairs])
-        for i, j in pairs:
-            out[i] = home_ranges(feats, i, other, j, got[j])
-    out.update(_level_memo(feats, own))
-    return out
+    return _cross_level_ranges(feats, idx)
 
 
 def _level_memo(feats, idx):
@@ -781,7 +1007,7 @@ def _facts_load(feats, kind, extra):
 # (bakepack.py), in place of the code hash; the plans' key holds it too (plancache.plans_format). Bump it whenever a
 # change makes other facts (level ranges, specs, lane flow, grade separations or their inputs' rules), or players keep
 # the old ones; tests/test_bake_formats.py fails until it is bumped.
-FACTS_FORMAT = 33     # 33: discard facts published from fallback layers; 32: a segment Overture merged from several OSM ways takes the surface most of it has (merged_surface; Sulzburg's Herrenweg, GitHub #1506), 2026-11-24; 31: small machine-learned outlines (sheds, garages) kept where OSM maps a house within 20 m (osmml.py, 2026-11-19); 30: the street walls without the machine-learned building outlines OSM's buildings make stale (osmml.py: an ML outline where OSM maps a cell's buildings, or overlapping an OSM one, left out of the buildings layer; Fells Point's demolished rowhouses on vacant lots, the user 2026-11-18): the widths of town streets between buildings (_wall_capped, _laned_walled), 2026-11-18; 29: a mapped width (Overture's width rule, OpenStreetMap's width) wider than WIDTH_PLATFORM_X x the road's lanes and a shoulder each side is a right-of-way, not the carriageway: left out by every reader of a mapped width (width_rejected, its lanes the most any lane data gives the road, read from its home copy; MA Route 2's 100 ft on a two-lane trunk, GitHub #901), 2026-11-17; 28: a long feature's level ranges from its home copy laid on this copy's own extent (home_ranges: the copies of a segment are cut to other lengths per cell; the Main-Weser-Bahn's bridge in Treysa lay 100 m off in one; PR #1399), 2026-11-16; 27: a motorway link mapped with 3 or more lanes, with no width or turn:lanes, that its diverge gives 2 or more fewer lanes takes what it gives (_lane_overrides, tapers::ramp_lane_rule; rampoverrides' I-65 Exit 76 correction by way id deleted: the road revamp's R1, 2026-11-16); 26: a cycleway with sidewalk=both / left / right is a street closed to cars, a road with its sidewalks (STYLE "cycleway", the user's London report 2026-11-12), 2026-11-12; 25: a town street of a mapped lane count between buildings takes its sidewalks out to them and, a two-lane primary, its parking lanes (roads._laned_walled; Eastern Avenue at Fells Point, the user's reports 18 and 19), 2026-11-12; 23: deterministic maths (GitHub #1169: the same facts on Windows, Linux and every glibc / CPU), 2026-11-12; 22: the roads layer's max_height_m rule (vehicle height limits) and the rail parts of a long segment where the map puts them (pmtiles anchors, railways MIN_PART_M: short rail bridges kept), Robitnik's PR #1193; 21: a motorway's or trunk road's built-up land read 90 m out (URBAN_HIGHWAY_BESIDE_M, PR #1117: its urban flag, widths); 20: a road's measured width and wall clearance from its own copy of the road in each cell, not whichever cell's copy the process measured first (roadwidth._memo_key), 2026-11-12; 19: a road joined at a bridge's end node is not a crossing under it on any system (earthfast levelrules END_EPS_M: the bridge's reach hung on the last bit of the C library's hypot, other level ranges on Ubuntu 22.04 / Windows than on a newer glibc at Vienna's S1 Rautenweg), 2026-11-12; 18: a town street's carriageway kept clear of the walls along it where the map gives no width (roads._wall_capped, roadwidth.clearance_row: Campulung, Setagaya, Trastevere; GitHub #1184, #543), 2026-11-12; 17: a junction standing over a tunnel the DEM shows open is an underpass: its arms' crossings by the node count (gradesep.JOINED_ENDS, Vienna's S1 under Rautenweg, GitHub #1083), 2026-11-12; 16: a merged highway's ways of other lane counts as lane sections of their own (lanesections.py, PR #880 by DerEifrige-f), the default widths of roads without a mapped width measured on aerials (WIDTH_TABLE: regions, town one-way streets, no parking on top of a mapped lane count), narrow winding rural roads (WINDING_*), 2026-11-12; 15: the road centrelines rounded and curvature continuous by default (roadsmooth.py), 2026-11-12; 14: the regional gravel rule needs REGIONAL_MIN_ROADS mapped roads, not one road's segments (GitHub #834), and a residential / unclassified street with built-up land beside it stays paved (REGIONAL_BESIDE_SHARE, GitHub #824); flagstone / tiles paving cobble (PR #971); 13: a grade separation's bridge spans a skew crossing (the bridged road's half width over the tangent added: a track at 45 deg under the A4 at Glaireuse cut a trench through its carriageway past a square deck, GitHub #1020), its fractions and every bridge/tunnel reach's in sub_polyline's metric (gradesep._metric, _ring_kx: on a 15 km road the deck stood 8.7 m off its crossing); 12: a long road's copy far from its home takes the grade separations its neighbour cells found too (_home_far: the A4 at Glaireuse, GitHub #1020); 11: an underpass in a cutting the DEM shows (gradesep._underpasses: a longer road tunnel with the ground over it under TUNNEL_OPEN_COVER, SEP_M under the line over it either side: Highway 3 at Hameenlinna, GitHub #1009) bridged by the roads over it; 10: a short ground gap between a tunnel's portal and a bridge of the same road made bridge (_portal_decks: CA-1's northbound Tom Lantos bore, a 22 % drop onto its bridge); 9: underpasses: a tunnel's portal kept where its own approach road joins it (_tunnel_reach, the I-280 underpass at Millbrae), a road's home cell takes the grade separations every cell it crosses found for it (_gradesep_elsewhere: CA-1's bridge over Wilder Tunnel); 8: bridge parts retain mapped local level transitions (PR #873), a segment's tunnel ranges joined only over a gap inside one source way (PR #927, was: any gap under 30 m); 7: PR #843 (restored highway shoulders, regional merge marking profiles: Spec.state); 6: busways (PR #836) and walkway spans (PR #842) in the cells; 5: PR #505's Spec.france (French road scenery flag); 4: pass roads with a mapped or default two-lane count stay mountain roads (the Stelvio); 3: PR #471 lane counts (validated highway counts, two-lane highway default) and #686 (Swedish dual carriageways, 2.75 m lanes); 2: OSM's own surface first, "unpaved" on car roads gravel, regional gravel for untagged minor roads
+FACTS_FORMAT = 34     # 34: merge local and cross-cell neighbour/lane-section level ranges instead of overwriting with incomplete home_copy, and honor lanesections.replaced_roads in bridge/chain part queries; 33: discard facts published from fallback layers; 32: a segment Overture merged from several OSM ways takes the surface most of it has (merged_surface; Sulzburg's Herrenweg, GitHub #1506), 2026-11-24; 31: small machine-learned outlines (sheds, garages) kept where OSM maps a house within 20 m (osmml.py, 2026-11-19); 30: the street walls without the machine-learned building outlines OSM's buildings make stale (osmml.py: an ML outline where OSM maps a cell's buildings, or overlapping an OSM one, left out of the buildings layer; Fells Point's demolished rowhouses on vacant lots, the user 2026-11-18): the widths of town streets between buildings (_wall_capped, _laned_walled), 2026-11-18; 29: a mapped width (Overture's width rule, OpenStreetMap's width) wider than WIDTH_PLATFORM_X x the road's lanes and a shoulder each side is a right-of-way, not the carriageway: left out by every reader of a mapped width (width_rejected, its lanes the most any lane data gives the road, read from its home copy; MA Route 2's 100 ft on a two-lane trunk, GitHub #901), 2026-11-17; 28: a long feature's level ranges from its home copy laid on this copy's own extent (home_ranges: the copies of a segment are cut to other lengths per cell; the Main-Weser-Bahn's bridge in Treysa lay 100 m off in one; PR #1399), 2026-11-16; 27: a motorway link mapped with 3 or more lanes, with no width or turn:lanes, that its diverge gives 2 or more fewer lanes takes what it gives (_lane_overrides, tapers::ramp_lane_rule; rampoverrides' I-65 Exit 76 correction by way id deleted: the road revamp's R1, 2026-11-16); 26: a cycleway with sidewalk=both / left / right is a street closed to cars, a road with its sidewalks (STYLE "cycleway", the user's London report 2026-11-12), 2026-11-12; 25: a town street of a mapped lane count between buildings takes its sidewalks out to them and, a two-lane primary, its parking lanes (roads._laned_walled; Eastern Avenue at Fells Point, the user's reports 18 and 19), 2026-11-12; 23: deterministic maths (GitHub #1169: the same facts on Windows, Linux and every glibc / CPU), 2026-11-12; 22: the roads layer's max_height_m rule (vehicle height limits) and the rail parts of a long segment where the map puts them (pmtiles anchors, railways MIN_PART_M: short rail bridges kept), Robitnik's PR #1193; 21: a motorway's or trunk road's built-up land read 90 m out (URBAN_HIGHWAY_BESIDE_M, PR #1117: its urban flag, widths); 20: a road's measured width and wall clearance from its own copy of the road in each cell, not whichever cell's copy the process measured first (roadwidth._memo_key), 2026-11-12; 19: a road joined at a bridge's end node is not a crossing under it on any system (earthfast levelrules END_EPS_M: the bridge's reach hung on the last bit of the C library's hypot, other level ranges on Ubuntu 22.04 / Windows than on a newer glibc at Vienna's S1 Rautenweg), 2026-11-12; 18: a town street's carriageway kept clear of the walls along it where the map gives no width (roads._wall_capped, roadwidth.clearance_row: Campulung, Setagaya, Trastevere; GitHub #1184, #543), 2026-11-12; 17: a junction standing over a tunnel the DEM shows open is an underpass: its arms' crossings by the node count (gradesep.JOINED_ENDS, Vienna's S1 under Rautenweg, GitHub #1083), 2026-11-12; 16: a merged highway's ways of other lane counts as lane sections of their own (lanesections.py, PR #880 by DerEifrige-f), the default widths of roads without a mapped width measured on aerials (WIDTH_TABLE: regions, town one-way streets, no parking on top of a mapped lane count), narrow winding rural roads (WINDING_*), 2026-11-12; 15: the road centrelines rounded and curvature continuous by default (roadsmooth.py), 2026-11-12; 14: the regional gravel rule needs REGIONAL_MIN_ROADS mapped roads, not one road's segments (GitHub #834), and a residential / unclassified street with built-up land beside it stays paved (REGIONAL_BESIDE_SHARE, GitHub #824); flagstone / tiles paving cobble (PR #971); 13: a grade separation's bridge spans a skew crossing (the bridged road's half width over the tangent added: a track at 45 deg under the A4 at Glaireuse cut a trench through its carriageway past a square deck, GitHub #1020), its fractions and every bridge/tunnel reach's in sub_polyline's metric (gradesep._metric, _ring_kx: on a 15 km road the deck stood 8.7 m off its crossing); 12: a long road's copy far from its home takes the grade separations its neighbour cells found too (_home_far: the A4 at Glaireuse, GitHub #1020); 11: an underpass in a cutting the DEM shows (gradesep._underpasses: a longer road tunnel with the ground over it under TUNNEL_OPEN_COVER, SEP_M under the line over it either side: Highway 3 at Hameenlinna, GitHub #1009) bridged by the roads over it; 10: a short ground gap between a tunnel's portal and a bridge of the same road made bridge (_portal_decks: CA-1's northbound Tom Lantos bore, a 22 % drop onto its bridge); 9: underpasses: a tunnel's portal kept where its own approach road joins it (_tunnel_reach, the I-280 underpass at Millbrae), a road's home cell takes the grade separations every cell it crosses found for it (_gradesep_elsewhere: CA-1's bridge over Wilder Tunnel); 8: bridge parts retain mapped local level transitions (PR #873), a segment's tunnel ranges joined only over a gap inside one source way (PR #927, was: any gap under 30 m); 7: PR #843 (restored highway shoulders, regional merge marking profiles: Spec.state); 6: busways (PR #836) and walkway spans (PR #842) in the cells; 5: PR #505's Spec.france (French road scenery flag); 4: pass roads with a mapped or default two-lane count stay mountain roads (the Stelvio); 3: PR #471 lane counts (validated highway counts, two-lane highway default) and #686 (Swedish dual carriageways, 2.75 m lanes); 2: OSM's own surface first, "unpaved" on car roads gravel, regional gravel for untagged minor roads
 
 
 def _facts_baked(feats, kind, extra):
@@ -2375,6 +2601,25 @@ def _road_specs_local_kept(feats, urban_fn=None, widths=None, left_hand=False):
     return got
 
 
+def _merge_home_spec(local_sp, other_sp):
+    """Adopt a cross-cell home Spec without breaking a tighter local dual-carriageway pairing or gap cap."""
+    if local_sp is not None and local_sp.median is not None:
+        med = local_sp.median if other_sp.median is None else min(local_sp.median, other_sp.median)
+        cap_w = float(dual_cap(med, other_sp.width))
+        kw = {}
+        if other_sp.median is None or other_sp.median > med:
+            kw["median"] = med
+            if local_sp.oneway and not other_sp.oneway:
+                kw["oneway"] = True
+            if other_sp.median is None and local_sp.dir:
+                kw["dir"] = local_sp.dir
+        if other_sp.width > cap_w + 1e-6:
+            kw["width"] = min(other_sp.width, cap_w)
+        if kw:
+            return other_sp._replace(**kw)
+    return other_sp
+
+
 def _road_specs_kept(feats, urban_fn=None, widths=None, left_hand=False):
     """road_specs' list itself, the one remembered on feats when it was (callers must not change it)."""
     memo = feats.__dict__.setdefault("_road_specs", {})
@@ -2382,7 +2627,7 @@ def _road_specs_kept(feats, urban_fn=None, widths=None, left_hand=False):
     got = memo.get(k)
     if got is None:             # (the measured widths on the specs without them: those are asked for too, _bridge_reach)
         keep = True             # (specs made while a download failed are not remembered: asked again, PR #634)
-        extra = _specs_extra(feats, widths, left_hand) + ("home_v1",)
+        extra = _specs_extra(feats, widths, left_hand) + ("home_v2",)
         cid = _fact_cell(feats.__dict__)
         # (the land cover's too, by this process's urban_fn: its own Surface, the same all along; a city layer's
         # specs with its parking widths were ~0.37 s of each of its road tiles after every reload, 2026-11-02)
@@ -2433,7 +2678,7 @@ def _road_specs_kept(feats, urban_fn=None, widths=None, left_hand=False):
                         for i in idx:
                             j = pos.get(feats.ids[i])
                             if j is not None and j < len(other_specs) and other_specs[j] is not None:
-                                got[i] = other_specs[j]
+                                got[i] = _merge_home_spec(got[i], other_specs[j])
             towns = memo.get(tk)
             clean = (revisit.thread_faults() == f0 and revisit.thread_lidar_faults() == l0
                      and ok_near and not feats.__dict__.get("_lidar_rule"))
@@ -4867,7 +5112,7 @@ def _bridge_specs(feats, want="bridge", ground_fallback=None):
                     for i in idx:
                         j = pos.get(feats.ids[i])
                         if j is not None and j < len(other_specs) and other_specs[j] is not None:
-                            out[i] = other_specs[j]
+                            out[i] = _merge_home_spec(out[i], other_specs[j])
     return out
 
 
@@ -10305,6 +10550,7 @@ class BridgeProfiles:
         while True:
             if self.CANON_LOAD:
                 self._canon_load(pool, ground, loaded)
+            _dedupe_lanesections_pool(pool, ground, keep_fid=start[0])
             nk, by_node, crossing = self._chain_edges(pool, ground)
             comp, stack = {start}, [start]
             while stack:                        # joined at nodes, or crossing (solved together)
@@ -10438,6 +10684,7 @@ class BridgeProfiles:
             self._canon_load(pool, ground, loaded, keep=not exact)
             if start not in pool and old is not None:
                 pool[start] = old           # (a cell of it read short this time: kept, as _canon_load's keep)
+            _dedupe_lanesections_pool(pool, ground, keep_fid=start[0])
             nk, by_node, crossing = self._chain_edges(pool, ground)
 
             def settled(k):
@@ -11049,31 +11296,10 @@ class BridgeProfiles:
                     out.append((k, float(at), lo, nav + under))
         return out
 
-    def parts(self, cells_feats, box):
-        """[(fid, spec, xy, z, lon)] of the bridge parts in these cells that come near box."""
+    def _parts_todo_list(self, cells_feats, box):
+        """[(((fid, j), feats, i))] of non-replaced bridge parts in cells_feats near box."""
         x0, y0, x1, y1 = box
-        out, todo, queued = [], [], set()
-        for feats in cells_feats:
-            if feats is None or len(feats) == 0:
-                continue
-            bs = self.specs_of(feats)
-            for i in range(len(feats)):
-                if bs[i] is None:
-                    continue
-                fid = str(feats.ids[i])
-                for j, ring in _keyed(self.keys_of, self.parts_of, feats, i):
-                    if (fid, j) in queued:          # a feature in several of the cells: once (2026-10-17: every
-                        continue                    # part came once per cell it is in, decks made 2-3 times over)
-                    e, n = mapgeom.enu_xy(feats, self.frame, ring)
-                    if e.max() < x0 - NEAR_M or e.min() > x1 + NEAR_M or n.max() < y0 - NEAR_M or n.min() > y1 + NEAR_M:
-                        continue
-                    queued.add((fid, j))
-                    todo.append(((fid, j), feats, i))
-        return BridgeProfiles.parts_todo(self, todo)      # (the whole parts: TunnelProfiles splits them)
-
-    def parts_shaped(self, cells_feats, box):
-        """parts() with each part's shape (roadshape, BNE_ROADSHAPE=decks; None without one) as a sixth field."""
-        x0, y0, x1, y1 = box
+        replaced = _replaced_in(cells_feats)
         todo, queued = [], set()
         for feats in cells_feats:
             if feats is None or len(feats) == 0:
@@ -11083,14 +11309,26 @@ class BridgeProfiles:
                 if bs[i] is None:
                     continue
                 fid = str(feats.ids[i])
+                if fid in replaced:
+                    continue
                 for j, ring in _keyed(self.keys_of, self.parts_of, feats, i):
-                    if (fid, j) in queued:
-                        continue
+                    if (fid, j) in queued:          # a feature in several of the cells: once (2026-10-17: every
+                        continue                    # part came once per cell it is in, decks made 2-3 times over)
                     e, n = mapgeom.enu_xy(feats, self.frame, ring)
                     if e.max() < x0 - NEAR_M or e.min() > x1 + NEAR_M or n.max() < y0 - NEAR_M or n.min() > y1 + NEAR_M:
                         continue
                     queued.add((fid, j))
                     todo.append(((fid, j), feats, i))
+        return todo
+
+    def parts(self, cells_feats, box):
+        """[(fid, spec, xy, z, lon)] of the bridge parts in these cells that come near box."""
+        todo = self._parts_todo_list(cells_feats, box)
+        return BridgeProfiles.parts_todo(self, todo)      # (the whole parts: TunnelProfiles splits them)
+
+    def parts_shaped(self, cells_feats, box):
+        """parts() with each part's shape (roadshape, BNE_ROADSHAPE=decks; None without one) as a sixth field."""
+        todo = self._parts_todo_list(cells_feats, box)
         return [(self._part_id(k), spec, xy, z, lon, getattr(xy, "shape_rec", None))
                 for k, spec, xy, z, lon in BridgeProfiles.parts_todo(self, todo, part_ids=True)]
 
@@ -11168,9 +11406,13 @@ class BridgeProfiles:
 
     def _held_in(self, key, ring):
         """Does a cell the piece's ring (lon, lat) lies in hold piece key (its copy of the road keys it so)?"""
+        import lanesections
         cells = {str(c): c for c in mapcells.cells_of(np.asarray(ring, np.float64)[:, 1],
                                                        np.asarray(ring, np.float64)[:, 0])}
         memo = self.__dict__.setdefault("_held_keys", {})     # id(a cell's entries) -> (entries, their keys)
+        fid, _pk = key
+        base, sep, _span = fid.partition("~lanes") if lanesections.ON else (fid, "", "")
+        ring_xy = None
         for name in sorted(cells):
             parts = self._cell_entries(cells[name])[0]
             hit = memo.get(id(parts))
@@ -11180,6 +11422,20 @@ class BridgeProfiles:
                 hit = memo[id(parts)] = (parts, {k for k, _v in parts})
             if key in hit[1]:
                 return True
+            if lanesections.ON:
+                if sep and not any(kf.startswith(base + "~lanes") for kf, _ in hit[1]):
+                    cand = [v for (kf, _), v in parts if kf == base]
+                elif not sep and not any(kf == base for kf, _ in hit[1]):
+                    cand = [v for (kf, _), v in parts if kf.startswith(base + "~lanes")]
+                else:
+                    cand = ()
+                if cand:
+                    if ring_xy is None:
+                        ll = np.asarray(ring, np.float64)
+                        e, n, _ = self.frame.geodetic_to_enu(ll[:, 1], ll[:, 0], 0.0)
+                        ring_xy = np.c_[e, n]
+                    if _ring_matches_entries(ring_xy, cand):
+                        return True
         return False
 
     def _chain_of(self, key, ends, adopt=True, needed=()):
@@ -11306,8 +11562,24 @@ class BridgeProfiles:
             if str(ck) not in loaded:
                 loaded.add(str(ck))
                 self._load(ck, pool, ground)
+        if key not in pool and _lanesection_span(key[0]) is not None:
+            import lanesections
+            if lanesections.ON:
+                base = _base_road_id(key[0])
+                if any(kf == base for kf, _ in pool) or any(kf == base for kf, _ in ground):
+                    for ck_s in sorted(loaded):
+                        for nb in mapcells.parse(ck_s).neighbours():
+                            nbs = str(nb)
+                            if nbs not in loaded:
+                                loaded.add(nbs)
+                                self._load(nb, pool, ground)
+                                if key in pool:
+                                    break
+                        if key in pool:
+                            break
         if key not in pool:
             return None
+        _dedupe_lanesections_pool(pool, ground, keep_fid=key[0])
         block = None
         try:
             comp = self._resolve(key, pool, ground, loaded)
@@ -11320,6 +11592,7 @@ class BridgeProfiles:
             for _ in range(3):
                 loaded = set(self._window(block))
                 self._canon_load(pool, ground, loaded, keep=False)
+                _dedupe_lanesections_pool(pool, ground, keep_fid=key[0])
                 if key not in pool:
                     return None
                 b = self._block_of_xy(pool[key][1])
@@ -14112,6 +14385,7 @@ class ChainView:
         """{store: [((fid, j), feats, i)]} of the parts in these cells that come near box (this frame)."""
         import roadsys
         x0, y0, x1, y1 = box
+        replaced = _replaced_in(cells_feats)
         by, queued = {}, set()
         for feats in cells_feats:
             if feats is None or len(feats) == 0:
@@ -14122,6 +14396,8 @@ class ChainView:
                 if bs[i] is None:
                     continue
                 fid = str(feats.ids[i])
+                if fid in replaced:
+                    continue
                 if features is not None and roadsys.feature(fid) not in features:
                     continue
                 for j, ring in _keyed(self.keys_of, self.parts_of, feats, i):
@@ -14191,6 +14467,7 @@ class ChainView:
         viaducts' chains solved; asking every chain near each grading query cost the wide corpus +15 % CPU, railramp
         +51 %)."""
         x0, y0, x1, y1 = box
+        replaced = _replaced_in(cells_feats)
         by = {}
         for feats in cells_feats:
             if feats is None or len(feats) == 0:
@@ -14201,6 +14478,8 @@ class ChainView:
                 if bs[i] is None:
                     continue
                 fid = str(feats.ids[i])
+                if fid in replaced:
+                    continue
                 for j, ring in _keyed(self.keys_of, self.parts_of, feats, i):
                     ll = np.asarray(ring, np.float64)
                     if len(ll) < 2:
@@ -17827,7 +18106,27 @@ def _pad_overhangs_ground(hull, parts, zc, ground_fn, deck_boxes, gl_boxes):
         if lo_r[0] > d_hi[0] + pad or hi_r[0] < d_lo[0] - pad or lo_r[1] > d_hi[1] + pad or hi_r[1] < d_lo[1] - pad:
             continue
         outside &= _pad_pts_poly_dist(pts_xy, d_xy) > (d_half + 0.15)
-    return bool((outside & np.isfinite(rise) & (rise > 0.48)).any())
+    if (outside & np.isfinite(rise) & (rise > 0.48)).any():
+        return True
+    # When a ground-touching pad fans straight across convex ground approaches, shrink reach if the straight fan
+    # chord plus PAD_DROP sags > 0.08 m below the ground road profile over it.
+    ring_arr = np.asarray(hull, np.float64)
+    gz_v = np.asarray(ground_fn(ring_arr[:, :2]), np.float64)
+    if np.isfinite(gz_v).any() and float(np.nanmin(ring_arr[:, 2] - gz_v)) <= 0.35:
+        q_xy = np.mean([p[0][0] for p in parts], axis=0)
+        for frac in (0.5, 0.75):
+            mids = (1.0 - frac) * q_xy[None, :2] + frac * ring_arr[:, :2]
+            mid_z = (1.0 - frac) * float(zc) + frac * ring_arr[:, 2] - roadmesh.PAD_DROP
+            gz_m = np.asarray(ground_fn(mids), np.float64)
+            lo_m, hi_m = mids.min(0), mids.max(0)
+            for r_xy, r_half, r_lo, r_hi, _rgz in gl_boxes:
+                pad_m = r_half + 0.5
+                if lo_m[0] > r_hi[0] + pad_m or hi_m[0] < r_lo[0] - pad_m or lo_m[1] > r_hi[1] + pad_m or hi_m[1] < r_lo[1] - pad_m:
+                    continue
+                hit = (_pad_pts_poly_dist(mids, r_xy) <= pad_m) & np.isfinite(gz_m) & ((gz_m - mid_z) > 0.08)
+                if hit.any():
+                    return True
+    return False
 
 
 class _SurfaceHeights(np.ndarray):
