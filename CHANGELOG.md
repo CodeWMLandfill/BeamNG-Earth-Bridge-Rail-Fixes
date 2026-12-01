@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.5
+
+### Tunnel Portal, Ramp Headroom & Interchange Seam Fixes
+- Preserves open-mouth holes across short low-arch tunnel hoods (`tunnel_hole_mask`), equalizes lower twin motorway/trunk tunnel portals with parallel ground/bridge twins (`_twin_portal_floor`), and avoids sampling uncut hillside terrain over twin tunnel centerlines (`roads`).
+- Prevents steep lower-batter steps on tapered jersey ends (`jersey_section`), preserves inner bore linings at staggered tunnel portals across chunk borders (`_precompute_lane_envs`, `_filter_intruding_sidewall_tris`), and constrains `_ramp_to_open_abuts` within each bridge corridor (`roadmesh`).
+- Strips internal ground-connected service-bridge false flags (`_drop_internal_ground_service_bridges`, `FACTS_FORMAT = 35`, `PLANS_FORMAT = 87`), clamps measured `BridgeProfiles._observed` interior floors, inherits divided median separation into `deck_walks`, clips `par_deck_cuts` across low parallel/ramp headroom, protects joined abutment inner cores (`grading`), evaluates `_hold_upper_steps` against local terrain centroids, and clips junction pad marks inside `parapet_runs` (`roads`, `roadmesh`).
+
 ## v0.6.4
 
 ### Cross-Cell Sync, Underpass, Ramp & Abutment Fixes

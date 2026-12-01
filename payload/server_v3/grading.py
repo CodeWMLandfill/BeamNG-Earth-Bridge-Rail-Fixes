@@ -12788,11 +12788,35 @@ class _Planner:
                 la_ab, lo_ab, _ = self.frame.enu_to_geodetic(pts_ab[:, 0], pts_ab[:, 1], 0.0)
                 base_ab = np.asarray(self.elev(la_ab, lo_ab), np.float64)
                 z_ro = np.asarray(grade_points(pts_ab[:, 0], pts_ab[:, 1], base_ab, plans, lift), np.float64)
+                built_cross = [p for p in plans if len(p.xy) >= 2 and int(getattr(p, "rank", GRADE_RANK_NONE)) >= GRADE_RANK_BUILT]
                 for (p0, u, hw_eff, matched_z), z_ab in zip(cands, z_ro):
                     if not np.isfinite(z_ab):
                         continue
-                    if any(abs(zm - float(z_ab)) <= 2.0 for zm in matched_z):
-                        res.append((p0, u, hw_eff, float(z_ab)))
+                    z_use = float(z_ab)
+                    max_zm = max(matched_z)
+                    if z_use < max_zm - 0.35 and (max_zm - z_use) <= 5.0:
+                        # If grade_points at a joined abutment was dragged down laterally by a lower parallel or
+                        # diverging ramp beside it (not by a lower road crossing right through p0), hold max_zm.
+                        crossed_here = False
+                        for bp in built_cross:
+                            pxy_b = np.asarray(bp.xy[:, :2], np.float64)
+                            if min(dnp.hypot(pxy_b[0, 0] - p0[0], pxy_b[0, 1] - p0[1]),
+                                   dnp.hypot(pxy_b[-1, 0] - p0[0], pxy_b[-1, 1] - p0[1])) <= 2.2:
+                                continue
+                            pa_b, pab_b = pxy_b[:-1], np.diff(pxy_b, axis=0)
+                            pl2_b = np.maximum((pab_b * pab_b).sum(1), 1e-12)
+                            t_b = np.clip(((p0[0] - pa_b[:, 0]) * pab_b[:, 0] + (p0[1] - pa_b[:, 1]) * pab_b[:, 1]) / pl2_b, 0.0, 1.0)
+                            d2_b = dnp.sq(p0[0] - (pa_b[:, 0] + t_b * pab_b[:, 0])) + dnp.sq(p0[1] - (pa_b[:, 1] + t_b * pab_b[:, 1]))
+                            jb = int(np.argmin(d2_b))
+                            if float(d2_b[jb]) <= 1.0:
+                                qz_b = float(bp.z[jb] + t_b[jb] * (bp.z[jb + 1] - bp.z[jb])) + float(lift)
+                                if qz_b < max_zm - 0.35:
+                                    crossed_here = True
+                                    break
+                        if not crossed_here:
+                            z_use = max_zm
+                    if any(abs(zm - z_use) <= 2.0 for zm in matched_z):
+                        res.append((p0, u, hw_eff, z_use))
         with self.lock:
             self._joined_abuts_cache = (ac_sig, res)
         return res
@@ -12829,6 +12853,11 @@ class _Planner:
             built_near.append((pxy, pz, pxy[:-1], np.diff(pxy, axis=0), rh))
         for p0, u, hw_eff, z_ab in abuts:
             s_max = 2.5
+            near0 = np.flatnonzero(eligible & (dnp.hypot(e - p0[0], n - p0[1]) <= 1.5))
+            if len(near0):
+                dz_ab = max(0.0, float(z_ab - float(np.min(out[near0]))))
+                if dz_ab > 0.35:
+                    s_max = min(14.0, max(2.5, dz_ab / 0.12))
             reach = max(s_max, hw_eff + 1.5) + 0.5
             if p0[0] + reach < emin or p0[0] - reach > emax or p0[1] + reach < nmin or p0[1] - reach > nmax:
                 continue
@@ -12850,7 +12879,7 @@ class _Planner:
             if m_tail.any():
                 us = 1.0 - (s_out[m_tail] - 1.6) / (s_max - 1.6)
                 ws[m_tail] = us * us * (3.0 - 2.0 * us)
-            # Wing seats abutment corners at s_out <= 0.9 while keeping [1.4..2.5] focused on the centerline spine.
+            # Wing seats abutment corners at s_out <= 0.9 while keeping [1.4..s_max] focused on the centerline spine.
             uw = np.clip((s_out - 0.9) / 0.5, 0.0, 1.0)
             wing = 1.0 - uw * uw * (3.0 - 2.0 * uw)
             lat_in = 0.75 + max(hw_eff - 0.75, 0.0) * wing
@@ -12862,7 +12891,7 @@ class _Planner:
                 ul = 1.0 - (lat_d[m_lw] - lat_in[m_lw]) / np.maximum(lat_out[m_lw] - lat_in[m_lw], 1e-6)
                 wl[m_lw] = ul * ul * (3.0 - 2.0 * ul)
             w = ws * wl
-            act = (w > 1e-6) & (np.abs(out[cand] - z_ab) <= 2.2)
+            act = (w > 1e-6) & (np.abs(out[cand] - z_ab) <= (3.2 if s_max > 2.5 else 2.2))
             if not act.any():
                 continue
             idx = cand[act]
@@ -12896,7 +12925,8 @@ class _Planner:
                                        dnp.hypot(pxy[-1, 0] - p0[0], pxy[-1, 1] - p0[1])))
                     qz_at = pz[pj] + pt[rows, pj] * (pz[pj + 1] - pz[pj]) + lift_f
                     low_q = (pd <= rh + 0.65) & (q_ab_d > 2.2) & (qz_at < z_ab - 0.35) & \
-                            ((pd / max(rh, 1.0)) <= lat_norm + 0.20)
+                            ((pd / max(rh, 1.0)) <= lat_norm + 0.20) & \
+                            ((pd <= lat_a + 0.35) | (lat_a > 0.65 * hw_eff))
                     if low_q.any():
                         up_cap[low_q] = np.minimum(up_cap[low_q], qz_at[low_q] + 0.25)
                     hi_q = (pd <= rh + 0.35) & (q_ab_d > 2.2) & (qz_at > z_ab + 0.10) & \

@@ -1356,7 +1356,9 @@ def _hold_upper_steps(fP, fT, src, P, T_sub, tl_sub, grid, i0, j0, cell=GRID_M):
     has_step = np.isfinite(t_min) & np.isfinite(t_max) & ((t_max - t_min) > FOLLOW_STEP_M)
     if not has_step.any():
         return
-    upper_shelf = has_step & np.isfinite(z0_src) & (z0_src > t_min + FOLLOW_STEP_M)
+    z_up_src = np.where(np.isfinite(z_rib_ctr) & np.isfinite(z_lat_ctr),
+                        np.maximum(z0_src, np.minimum(z_rib_ctr, z_lat_ctr)), z0_src)
+    upper_shelf = has_step & np.isfinite(z_up_src) & (z_up_src > t_min + FOLLOW_STEP_M)
     banked_road = has_step & ~upper_shelf & np.isfinite(z_rib_ctr) & np.isfinite(z_lat_ctr) & (
         ((t_max - t_min) <= max(1.25, 2.5 * FOLLOW_STEP_M)) & (z_lat_ctr <= z_rib_ctr + 0.25)
     )
@@ -1367,7 +1369,7 @@ def _hold_upper_steps(fP, fT, src, P, T_sub, tl_sub, grid, i0, j0, cell=GRID_M):
     v_ceil = np.full(len(fP), np.inf)
     v_rib_cap = np.full(len(fP), -np.inf)
     if upper_shelf.any():
-        t_floor = np.minimum(t_max[upper_shelf], z0_src[upper_shelf]) - FOLLOW_MAX_UP
+        t_floor = np.minimum(t_max[upper_shelf], z_up_src[upper_shelf]) - FOLLOW_MAX_UP
         t_ceil = t_max[upper_shelf]
         u_verts = fT[upper_shelf]
         np.maximum.at(v_floor, u_verts, t_floor[:, None])
@@ -3965,9 +3967,24 @@ def _ramp_to_open_abuts(fP, open_abuts, z_floor=None, lift=0.0, z_lat=None):
     best_up = np.zeros(len(fP), np.float64)
     best_dn = np.zeros(len(fP), np.float64)
     in_dn_collar = np.zeros(len(fP), dtype=bool)
+    in_own_corridor = np.zeros(len(fP), dtype=bool)
+    for pa, ua, _za, wa in open_abuts:
+        dx = xy[:, 0] - float(pa[0])
+        dy = xy[:, 1] - float(pa[1])
+        half_own = 0.5 * float(wa) + 0.35
+        near = (np.abs(dx) <= ABUT_RAMP_M + half_own) & (np.abs(dy) <= ABUT_RAMP_M + half_own)
+        if not near.any():
+            continue
+        idx = np.flatnonzero(near)
+        s_o = dx[idx] * float(ua[0]) + dy[idx] * float(ua[1])
+        l_d = np.abs(-dx[idx] * float(ua[1]) + dy[idx] * float(ua[0]))
+        own_hit = (s_o >= -2.0) & (s_o <= ABUT_RAMP_M) & (l_d <= half_own)
+        if own_hit.any():
+            in_own_corridor[idx[own_hit]] = True
     for pa, ua, za, wa in open_abuts:
         z_tgt_scalar = float(za) - float(lift)
-        half_lat = 0.5 * float(wa) + 5.5
+        half_own = 0.5 * float(wa) + 0.35
+        half_lat = 0.5 * float(wa) + 2.0
         reach = max(ABUT_RAMP_M, half_lat) + 2.0
         dx = xy[:, 0] - float(pa[0])
         dy = xy[:, 1] - float(pa[1])
@@ -3979,18 +3996,20 @@ def _ramp_to_open_abuts(fP, open_abuts, z_floor=None, lift=0.0, z_lat=None):
         s_out = dx_n * float(ua[0]) + dy_n * float(ua[1])
         lat_d = np.abs(-dx_n * float(ua[1]) + dy_n * float(ua[0]))
         dz = z_tgt_scalar - z_base[idx]
-        ok_up = (s_out >= -2.0) & (s_out <= ABUT_RAMP_M) & (lat_d <= half_lat) & (dz > 0.005) & (dz <= ABUT_MAX_UP)
+        s_min = np.where(lat_d <= half_own, -2.0, -0.25)
+        other_owned = in_own_corridor[idx] & (lat_d > half_own)
+        ok_up = (s_out >= s_min) & (s_out <= ABUT_RAMP_M) & (lat_d <= half_lat) & (~other_owned) & (dz > 0.005) & (dz <= ABUT_MAX_UP)
         if ok_up.any():
             hit = idx[ok_up]
             t0 = np.clip(1.0 - np.maximum(s_out[ok_up], 0.0) / ABUT_RAMP_M, 0.0, 1.0)
             t_s = t0 * t0 * (3.0 - 2.0 * t0)
-            lat_t = np.clip(1.0 - np.maximum(lat_d[ok_up] - (0.5 * float(wa) + 2.5), 0.0) / 3.0, 0.0, 1.0)
+            lat_t = np.clip(1.0 - np.maximum(lat_d[ok_up] - (0.5 * float(wa) + 0.5), 0.0) / 1.5, 0.0, 1.0)
             best_up[hit] = np.maximum(best_up[hit], dz[ok_up] * t_s * lat_t)
         if z_floor is not None:
-            tight_cand = (s_out <= 4.5) & (lat_d <= 0.5 * float(wa) + 2.5)
+            tight_cand = (s_out <= 4.5) & (lat_d <= 0.5 * float(wa) + 1.5)
             dz_dn_chk = (z_tgt_scalar - z_lat[idx]) if z_lat is not None else dz
             ok_dn = (
-                (s_out >= -2.0) & (s_out <= ABUT_DOWN_M) & (lat_d <= half_lat) & (dz < -0.005)
+                (s_out >= s_min) & (s_out <= ABUT_DOWN_M) & (lat_d <= half_lat) & (~other_owned) & (dz < -0.005)
                 & ((dz >= -ABUT_MAX_DN) | (tight_cand & (dz_dn_chk >= -ABUT_MAX_DN)))
             )
             if ok_dn.any():
@@ -4004,7 +4023,7 @@ def _ramp_to_open_abuts(fP, open_abuts, z_floor=None, lift=0.0, z_lat=None):
                 avail_dn = np.maximum(0.0, z_base[hit_d] - z_safe)
                 t0 = np.clip(1.0 - np.maximum(s_out[ok_dn], 0.0) / ABUT_DOWN_M, 0.0, 1.0)
                 t_s = t0 * t0 * (3.0 - 2.0 * t0)
-                lat_t = np.clip(1.0 - np.maximum(lat_d[ok_dn] - (0.5 * float(wa) + 2.5), 0.0) / 3.0, 0.0, 1.0)
+                lat_t = np.clip(1.0 - np.maximum(lat_d[ok_dn] - (0.5 * float(wa) + 0.5), 0.0) / 1.5, 0.0, 1.0)
                 step_dn = avail_dn * t_s * lat_t
                 best_dn[hit_d] = np.maximum(best_dn[hit_d], step_dn)
                 in_dn_collar[hit_d[tight & (step_dn > 0.0)]] = True
@@ -4798,8 +4817,11 @@ def jersey_section(h):
     """The half jersey section [(m in, m up)] of a barrier h high: full (JERSEY) at JERSEY_H; lower, the toe kept and
     the faces above it squeezed into what is left, so the shape narrows into a low plinth at an end. Pure."""
     toe = min(JERSEY_TOE, h)
-    k = (h - toe) / (JERSEY_H - JERSEY_TOE)
-    return [(x, y if y <= JERSEY_TOE else toe + (y - JERSEY_TOE) * k) for x, y in JERSEY]
+    span = JERSEY_H - JERSEY_TOE
+    k = (h - toe) / span if span > 1e-9 else 0.0
+    p = 0.35 + 0.65 * max(0.0, min(1.0, k))
+    return [(x, y if y <= JERSEY_TOE else toe + (h - toe) * (((y - JERSEY_TOE) / span) ** p))
+            for x, y in JERSEY]
 
 
 def parapet_heights(line, ends):
@@ -7052,6 +7074,9 @@ def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=()):
     _rb lets deck() share its already-computed ribbons. Returned dictionaries are ordered by deck
     chunk and edge, and include the points deck() uses verbatim.
     """
+    if _rb is None and pads and isinstance(chunks, list) and not any(c.get("rs_face") for c in chunks):
+        import roads
+        chunks[:] = roads.clip_marks_outside_pads(chunks, pads)
     chunks, context = _slab_chunks(_shown(chunks)), _slab_chunks(_shown(context))
     junctions = _junction_surfaces(chunks, context, ground=ground)
     if _rb is None:
@@ -7763,9 +7788,11 @@ def _precompute_lane_envs(chunks, rb, origin):
         ab = p1 - p0
         l2 = np.maximum((ab * ab).sum(1), 1e-12)
         th = float(c.get("tunnel_h") or TUNNEL_H)
+        portal = tuple(bool(x) for x in (c.get("portal") or (False, False)))
         lanes.append({
             "p0": p0, "ab": ab, "l2": l2, "z": z_loc, "hw_p": hw_p, "th": th,
             "road_key": _tunnel_road_key(c.get("fid")),
+            "portal": portal,
             "x_min": float(mid_loc[:, 0].min()) - hw_p - 1.0,
             "x_max": float(mid_loc[:, 0].max()) + hw_p + 1.0,
             "y_min": float(mid_loc[:, 1].min()) - hw_p - 1.0,
@@ -7787,9 +7814,11 @@ def _precompute_lane_envs(chunks, rb, origin):
             ab = p1 - p0
             l2 = np.maximum((ab * ab).sum(1), 1e-12)
             th = float(c.get("tunnel_h") or TUNNEL_H)
+            portal = tuple(bool(x) for x in (c.get("portal") or (False, False)))
             lanes.append({
                 "p0": p0, "ab": ab, "l2": l2, "z": z_loc, "hw_p": hw_p, "th": th,
                 "road_key": _tunnel_road_key(c.get("fid")),
+                "portal": portal,
                 "x_min": float(mid_loc[:, 0].min()) - hw_p - 1.0,
                 "x_max": float(mid_loc[:, 0].max()) + hw_p + 1.0,
                 "y_min": float(mid_loc[:, 1].min()) - hw_p - 1.0,
@@ -7958,28 +7987,38 @@ def _filter_intruding_sidewall_tris(tri, pts, cen, nrm, bi, bore_envs, lane_envs
                 keep[c_idx[ii]] = False
     if len(lane_envs) >= 2:
         flat4 = samp_k.reshape(-1, 3)
+        self_rk = bore_envs[bi].get("road_key") if bi < len(bore_envs) else None
+        near_seen = [None] * len(flat4)
         near_counts = np.zeros(len(flat4), np.int32)
         bad_lane = np.zeros(len(flat4), dtype=bool)
-        for ln in lane_envs:
+        for ln_idx, ln in enumerate(lane_envs):
             if cx_max < ln["x_min"] - 2.5 or cx_min > ln["x_max"] + 2.5 or cy_max < ln["y_min"] - 2.5 or cy_min > ln["y_max"] + 2.5:
                 continue
             seg_l_ln = np.sqrt(ln["l2"])
             dx = flat4[:, 0:1] - ln["p0"][None, :, 0]
             dy = flat4[:, 1:2] - ln["p0"][None, :, 1]
             t0 = (dx * ln["ab"][None, :, 0] + dy * ln["ab"][None, :, 1]) / ln["l2"][None, :]
+            ln_portal = ln.get("portal") or (False, False)
             t_lo = np.zeros(len(seg_l_ln), np.float64)
             t_hi = np.ones(len(seg_l_ln), np.float64)
-            t_lo[0] = -2.5 / max(float(seg_l_ln[0]), 1e-6)
-            t_hi[-1] = 1.0 + 2.5 / max(float(seg_l_ln[-1]), 1e-6)
+            t_lo[0] = 0.0 if ln_portal[0] else (-2.5 / max(float(seg_l_ln[0]), 1e-6))
+            t_hi[-1] = 1.0 if ln_portal[1] else (1.0 + 2.5 / max(float(seg_l_ln[-1]), 1e-6))
             tc_ext = np.clip(t0, t_lo[None, :], t_hi[None, :])
             px = ln["p0"][None, :, 0] + tc_ext * ln["ab"][None, :, 0]
             py = ln["p0"][None, :, 1] + tc_ext * ln["ab"][None, :, 1]
             dd = dnp.hypot(flat4[:, 0:1] - px, flat4[:, 1:2] - py)
             ks = np.argmin(dd, axis=1)
+            ln_rk = ln.get("road_key")
+            same_road = (self_rk is not None and ln_rk == self_rk)
+            rk_tag = ln_rk if ln_rk is not None else ("_idx", ln_idx)
             for pi in range(len(flat4)):
                 if bad_lane[pi]:
                     continue
                 kk = int(ks[pi])
+                if (kk == 0 and ln_portal[0] and float(t0[pi, kk]) < 0.0) or (
+                    kk == len(seg_l_ln) - 1 and ln_portal[1] and float(t0[pi, kk]) > 1.0
+                ):
+                    continue
                 d_xy = float(dd[pi, kk])
                 tcl = float(np.clip(t0[pi, kk], 0.0, 1.0))
                 z_ln = float(ln["z"][kk] + tcl * (ln["z"][kk + 1] - ln["z"][kk]))
@@ -7988,8 +8027,18 @@ def _filter_intruding_sidewall_tris(tri, pts, cen, nrm, bi, bore_envs, lane_envs
                     continue
                 if d_xy < ln["hw_p"] - 0.08:
                     bad_lane[pi] = True
-                elif d_xy < ln["hw_p"] + 0.38:
-                    near_counts[pi] += 1
+                elif not same_road and d_xy < ln["hw_p"] + 0.38:
+                    prev = near_seen[pi]
+                    if prev is None:
+                        near_seen[pi] = rk_tag
+                        near_counts[pi] = 1
+                    elif isinstance(prev, set):
+                        if rk_tag not in prev:
+                            prev.add(rk_tag)
+                            near_counts[pi] += 1
+                    elif rk_tag != prev:
+                        near_seen[pi] = {prev, rk_tag}
+                        near_counts[pi] = 2
         bad_lane |= (near_counts >= 2)
         drop_tri = bad_lane.reshape(nc, nk_s).any(axis=1)
         keep[c_idx[drop_tri]] = False
