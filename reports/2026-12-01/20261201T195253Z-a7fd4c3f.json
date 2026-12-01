@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "20261201T195253Z-a7fd4c3f",
+  "createdAt": "2026-12-01T19:52:53.148Z",
+  "lat": 55.926403,
+  "lon": -3.269762,
+  "kind": "bridge",
+  "summary": "In-game bridge report @ 55.92640, -3.26976",
+  "note": "Captured with Ctrl+Shift+B silent 1-hotkey reporter.",
+  "earthVersion": "1.10.1-beta",
+  "addonVersion": "0.5.0",
+  "headingDeg": 233.53,
+  "altM": 65.19,
+  "speedMs": 14.73,
+  "camera": {
+    "forward": [
+      -0.66022050360323,
+      0.43859652444142,
+      -0.60970646656387
+    ],
+    "pos": [
+      -4979.4004690086,
+      -2635.7141359259,
+      71.050441505482
+    ]
+  },
+  "nearest": {
+    "experimentalFlags": [
+      "roadSigns",
+      "expNlRoadSigns",
+      "expEuScenery",
+      "expDropRails",
+      "expEntranceFlares",
+      "expGradeGuard"
+    ]
+  },
+  "experimentalFlags": [
+    "roadSigns",
+    "expNlRoadSigns",
+    "expEuScenery",
+    "expDropRails",
+    "expEntranceFlares",
+    "expGradeGuard"
+  ],
+  "screenshotPath": "screenshots/2026-12-01/20261201T195253Z-a7fd4c3f.jpg"
+}
