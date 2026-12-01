@@ -6133,6 +6133,13 @@ def deck_profile_once(lines, ground_fn, crossings=(), clear=None, grade=None, li
             cap_s = np.maximum(cap[k], np.maximum(z, np.maximum(steep[k], env_g)))
             base_z = np.maximum(z, np.minimum(req[k], cap_s))
             base_z[0], base_z[-1] = z[0], z[-1]
+            # Ground standing over what the pinned ends can reach at that grade (a ridge or bank beside an abutment
+            # set far lower) clamped the first vertices into a step of 100 %+: take the taut line over it instead.
+            hull = _steep_hull(s, env_g, req[k], z[0], z[-1], deg[a] == 1, deg[b] == 1,
+                               max(DECK_MAX_GRADE, chord_g + 0.05))
+            if hull is not None:
+                out.append(hull)
+                continue
             zz = _lift_smooth(s, base_z, g)
             if deg[a] == 1:
                 zz[0] = z[0]
@@ -6312,6 +6319,11 @@ def curve_profile(s, g, req, z0, zL, g0=0.0, gL=0.0, max_grade=None, lift=None, 
         ease = max(min(12.0, 0.25 * L), 1e-6)
         blend = np.minimum(np.minimum(s, L - s) / ease, 1.0)
         base_f = np.maximum(line, np.maximum(g_arr + lift * blend, req_in))
+        hull = _steep_hull(s, g_arr + lift * blend, req_in, z0, zL, True, True,
+                           max(max_grade, abs(zL - z0) / max(L, 1e-9) + 0.05))
+        if hull is not None and (cap_in is None or not np.isfinite(np.asarray(cap_in, np.float64)).any()):
+            hull[0], hull[-1] = z0, zL
+            return hull
         if cap_in is not None:
             cap_arr = np.asarray(cap_in, np.float64)
             base_f = np.where(np.isfinite(cap_arr) & (cap_arr >= line), np.minimum(base_f, cap_arr), base_f)
@@ -6677,6 +6689,46 @@ def _ease(lines, zs, ground_fn, lift=None):
             cand = _lift_smooth(s, z, gz)
         out.append(cand)
     return out
+
+
+DECK_RIDGE_GRADE_CAP = 0.40     # a steep-chord deck climbs no steeper than this to clear ground the abutments cannot reach
+
+
+def _steep_hull(s, ground, req, z0, zL, pin0, pin1, grade, cap_grade=None):
+    """The taut profile from z0 to zL over the ground or its envelope (m, per arc s; req: the clearance requirements, held to what
+    DECK_STEEP_GRADE out of a pinned end reaches) for a deck whose abutment chord is steep: the least concave
+    majorant of that floor and the chord line (never steeper than cap_grade out of a pinned end). None unless the
+    ground stands where the landing tent (grade from each pinned end) cannot reach: a ridge a few metres in, higher
+    than a pinned end plus grade * distance, which a fixed-grade envelope clamps into a step at the first vertex.
+    Spreading that climb over the whole run keeps every segment at the least grade the ridge allows. Pure."""
+    s = np.asarray(s, np.float64)
+    f = np.asarray(ground, np.float64)
+    n = len(s)
+    L = float(s[-1])
+    if n < 4 or L <= 0.0 or not np.isfinite(f).all():
+        return None
+    inf = np.full(n, np.inf)
+    land = np.minimum(z0 + grade * s if pin0 else inf, zL + grade * (L - s) if pin1 else inf)
+    if not (f[1:-1] > land[1:-1] + 0.02).any():
+        return None
+    gc = max(grade, DECK_RIDGE_GRADE_CAP if cap_grade is None else cap_grade)
+    capt = np.minimum(z0 + gc * s if pin0 else inf, zL + gc * (L - s) if pin1 else inf)
+    line = z0 + (zL - z0) * s / L
+    reach = np.minimum(z0 + DECK_STEEP_GRADE * s if pin0 else inf, zL + DECK_STEEP_GRADE * (L - s) if pin1 else inf)
+    f = np.maximum(f, np.minimum(np.asarray(req, np.float64), np.maximum(line, reach)))
+    pts = np.maximum(np.minimum(f, capt), line)
+    pts[0], pts[-1] = z0, zL
+    keep = []
+    for i in range(n):
+        while len(keep) >= 2:
+            a, b = keep[-2], keep[-1]
+            if (pts[b] - pts[a]) * (s[i] - s[a]) <= (pts[i] - pts[a]) * (s[b] - s[a]) + 1e-12:
+                keep.pop()
+            else:
+                break
+        keep.append(i)
+    return np.interp(s, s[keep], pts[keep])
+
 
 
 LIFT_GRADE = 0.03       # _lift_smooth: a lift over the ground is run out along the deck at this grade ...
@@ -17452,6 +17504,43 @@ PAD_FORK_OPEN_M = 0.1       # ... its rim open only where a carriageway crosses 
 PAD_FORK_COS = 0.85         # two parts leaving a joint this close in direction run on side by side (a fork) ...
 PAD_FORK_STRAIGHT_COS = -0.9    # ... or this straight on from each other
 
+# A pad is a fan from its joint's centre to the hull of the arms' edge points, each rim vertex at its own arm's height.
+# Two ramps parting at a shallow angle, one climbing and one dropping steeply, overlap in plan near the joint at
+# heights that differ more with every metre, so the hull alternated high and low rim vertices a metre or two apart:
+# a zig-zag of folds (30+ degrees between its triangles, 25+ degrees tilted ones) in the deck's asphalt. Such a pad
+# reaches only as far along its arms as keeps the fan's folds under the deck audit's limits (11 deg between welded
+# triangles, 17.3 deg of tilt): PAD_FOLD_DEG / PAD_TILT_DEG, tried at PAD_FOLD_REACH_M. A fan within them is as before.
+PAD_FOLD_DEG = 10.0
+PAD_TILT_DEG = 16.0
+PAD_FOLD_REACH_M = (6.0, 3.0, 1.5, 0.75, 0.25, 0.1)
+PAD_FOLD_MIN_AREA_M2 = 0.20     # the audit's smallest triangle and edge it weighs (m2, m)
+PAD_FOLD_MIN_EDGE_M = 0.6
+
+
+def _pad_fan_folds(ring, centre):
+    """(the largest dihedral angle between adjacent triangles of the pad's fan, its largest triangle tilt) in degrees,
+    for ring (k, 3) counter-clockwise round centre (3,): the folds the deck audit counts (only its triangles of at
+    least PAD_FOLD_MIN_AREA_M2 on spokes of at least PAD_FOLD_MIN_EDGE_M). Pure."""
+    ring = np.asarray(ring, np.float64)
+    k = len(ring)
+    if k < 3:
+        return 0.0, 0.0
+    c = np.asarray(centre, np.float64)
+    a = ring - c
+    b = np.roll(ring, -1, axis=0) - c
+    cr = np.cross(a, b)
+    ln = np.maximum(np.linalg.norm(cr, axis=1), 1e-12)
+    nrm = cr / ln[:, None]
+    area = ln / 2.0
+    spoke = np.linalg.norm(a, axis=1)           # (spoke i joins triangles i - 1 and i)
+    prev = np.roll(np.arange(k), 1)
+    dot = np.clip((nrm * nrm[prev]).sum(axis=1), -1.0, 1.0)
+    ok = (area >= PAD_FOLD_MIN_AREA_M2) & (area[prev] >= PAD_FOLD_MIN_AREA_M2) & (spoke >= PAD_FOLD_MIN_EDGE_M)
+    fold = float(np.degrees(np.arccos(dot[ok])).max()) if ok.any() else 0.0
+    up = (area >= 0.25) & (nrm[:, 2] > 0.0)
+    tilt = float(np.degrees(np.arccos(np.clip(nrm[up, 2], -1.0, 1.0))).max()) if up.any() else 0.0
+    return fold, tilt
+
 
 def _fork(parts):
     """Whether the parts at a joint ([(line from the joint (k, 2), z, half width)]) make a fork or merge: every pair
@@ -17972,7 +18061,7 @@ def deck_pads(decks, ground_roads, box, ground_fn, own=True, skip=(), walks=None
         hull, pts, off, halves = _build_hull(hull_parts, is_deck_arm, PAD_REACH_M, PAD_REACH_M, margin, margin)
         if len(hull) < 3:
             continue
-        eff_margin = margin
+        eff_margin, gm_cur = margin, margin
         dr_rim, gr_rim = PAD_REACH_M, PAD_REACH_M
         rim_parts, rim_dk = slab_parts, is_deck_arm
         if _pad_overhangs_ground(hull, hull_parts, zc, ground_fn, hull_boxes, gl_boxes):
@@ -17992,6 +18081,7 @@ def deck_pads(decks, ground_roads, box, ground_fn, own=True, skip=(), walks=None
                 if len(cand_h) < 3:
                     continue
                 hull, pts, off, halves, eff_margin, dr_rim, gr_rim = cand_h, c_pts, c_off, c_halves, dm, dr, gr_r
+                gm_cur = gm
                 if not _pad_overhangs_ground(hull, hull_parts, zc, ground_fn, hull_boxes, gl_boxes):
                     resolved = True
                     break
@@ -18003,6 +18093,7 @@ def deck_pads(decks, ground_roads, box, ground_fn, own=True, skip=(), walks=None
                     if len(cand_h) >= 3 and not _pad_overhangs_ground(cand_h, dk_parts, zc, ground_fn,
                                                                       hull_boxes, gl_boxes):
                         hull, pts, off, halves, eff_margin = cand_h, c_pts, c_off, c_halves, 0.0
+                        gm_cur = 0.0
                         dr_rim, gr_rim = PAD_ABUT_REACH_M, 0.0
                         rim_parts = [p for p, dk in zip(slab_parts, is_deck_arm) if dk]
                         rim_dk = [True] * len(rim_parts)
@@ -18011,6 +18102,22 @@ def deck_pads(decks, ground_roads, box, ground_fn, own=True, skip=(), walks=None
                 # Even minimal tightening still overhangs terrain (e.g. narrow deck beside wider embankment); omit
                 # the flat slab rather than emitting a floating overhang.
                 continue
+        zc_fan = np.array([q[0], q[1], zc])
+        fold, tilt = _pad_fan_folds(hull, zc_fan)
+        if fold > PAD_FOLD_DEG or tilt > PAD_TILT_DEG:
+            # (arms at unequal grades: a fan across them folds; the same arms to a shorter reach differ less in height.
+            # A shorter reach is a subset of the hull's own points, so it overhangs the ground no more than it did)
+            for dr_f in PAD_FOLD_REACH_M:
+                if dr_f >= dr_rim:
+                    continue
+                gr_f = min(gr_rim, dr_f)
+                cand_h, c_pts, c_off, c_halves = _build_hull(hull_parts, is_deck_arm, dr_f, gr_f, eff_margin, gm_cur)
+                if len(cand_h) < 3:
+                    continue
+                hull, pts, off, halves, dr_rim, gr_rim = cand_h, c_pts, c_off, c_halves, dr_f, gr_f
+                fold, tilt = _pad_fan_folds(hull, zc_fan)
+                if fold <= PAD_FOLD_DEG and tilt <= PAD_TILT_DEG:
+                    break
         if has_slab and hull_parts is parts:
             r_pts, _, r_off, r_halves = _pack_arms(rim_parts, rim_dk, dr_rim, gr_rim)
         else:

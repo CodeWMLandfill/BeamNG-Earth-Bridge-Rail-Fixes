@@ -9265,6 +9265,9 @@ class _Planner:
                 continue
             pxy = np.asarray(p.xy, f64)[:, :2]
             pz = np.asarray(p.z, f64)
+            L_p = float(np.sum(dnp.hypot(*np.diff(pxy, axis=0).T)))
+            if L_p <= 1e-6:
+                continue
             rh = float(getattr(p, "road_half", p.half))
             rid = int(getattr(p, "rid", -1) or -1)
             for end_idx, flag in ((0, ab[0]), (-1, ab[1])):
@@ -9276,43 +9279,46 @@ class _Planner:
                 vn = float(dnp.hypot(v[0], v[1]))
                 if vn <= 1e-6:
                     continue
-                cands.append((n, end_idx, pt, v / vn, float(pz[end_idx]), rh, cls_n, rid))
+                opp_idx = -1 if end_idx == 0 else 0
+                cands.append((n, end_idx, pt, v / vn, float(pz[end_idx]), rh, cls_n, rid,
+                              bool(ab[opp_idx]), pxy[opp_idx], float(pz[opp_idx]), L_p))
         if len(cands) < 2:
             return False
 
         # Find highest compatible upper twin partner within narrow median separation for each lower abutment end.
         low_moves = {}
-        for i, (ni, ei, pi, ui, zi, rhi, clsi, ridi) in enumerate(cands):
+        for i, (ni, ei, pi, ui, zi, rhi, clsi, ridi, opp_abi, _opp_pi, opp_zi, L_pi) in enumerate(cands):
             best_hi = None
-            for j, (nj, ej, pj, uj, zj, rhj, clsj, ridj) in enumerate(cands):
+            for j, (nj, ej, pj, uj, zj, rhj, clsj, ridj, _opp_abj, _opp_pj, _opp_zj, _L_pj) in enumerate(cands):
                 if ni == nj or clsi != clsj:
                     continue
                 if ridi >= 0 and ridj >= 0 and ridi == ridj:
                     continue
-                if float(ui[0] * uj[0] + ui[1] * uj[1]) < 0.92:
-                    continue
+                dot = float(ui[0] * uj[0] + ui[1] * uj[1])
                 delta = pj - pi
                 along = float(delta[0] * ui[0] + delta[1] * ui[1])
-                if abs(along) > 12.0:
-                    continue
                 perp_x = float(delta[0]) - along * float(ui[0])
                 perp_y = float(delta[1]) - along * float(ui[1])
                 sep = math.hypot(perp_x, perp_y)
-                if not (4.0 <= sep <= 30.0):
-                    continue
-                if sep - (rhi + rhj) > 8.0:
-                    continue
                 dz = zj - zi
-                if not (0.60 < dz <= 2.20):
+                is_par = (dot >= 0.92 and abs(along) <= 12.0 and 4.0 <= sep <= 30.0
+                          and sep - (rhi + rhj) <= 8.0 and 0.60 < dz <= 2.20)
+                is_vfork = False
+                if not is_par:
+                    is_vfork = (not opp_abi and 6.0 <= L_pi <= 35.0
+                                and opp_zi >= zi + 0.60 and abs(opp_zi - zj) <= 1.0
+                                and dot >= 0.60 and abs(along) <= 15.0 and 3.0 <= sep <= 30.0
+                                and sep - (rhi + rhj) <= 10.0 and 0.60 < dz <= APPROACH_MAX_LIFT)
+                if not (is_par or is_vfork):
                     continue
                 if best_hi is None or zj > best_hi[1]:
-                    best_hi = (pj, zj, ridj)
+                    best_hi = (pj, zj, ridj, is_vfork, opp_zi)
             if best_hi is None:
                 continue
             d = min(APPROACH_MAX_LIFT, best_hi[1] - zi)
             if d <= 0.05:
                 continue
-            low_moves.setdefault(ni, []).append((ei, d, pi, zi, best_hi[0], ridi, best_hi[2]))
+            low_moves.setdefault(ni, []).append((ei, d, pi, zi, best_hi[0], ridi, best_hi[2], best_hi[3], best_hi[4]))
         if not low_moves:
             return False
 
@@ -9324,26 +9330,32 @@ class _Planner:
             pz = np.asarray(p.z, f64)
             s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(pxy, axis=0).T))]
             L_p = float(s[-1])
-            if L_p < 20.0:
+            has_vfork = any(spec[7] for spec in end_specs)
+            if L_p < (6.0 if has_vfork else 20.0):
                 continue
             moves = []
-            for ei, d, pi, zi, pj, ridi, ridj in end_specs:
-                run = max(1.5 * d / 0.025, math.sqrt(600.0 * STRUCT_SEAM_K * d), STRUCT_SEAM_RUN_M[0])
-                if run > STRUCT_SEAM_RUN_M[1]:
-                    continue
-                if run > L_p:
-                    if (1.5 * d / L_p) <= 0.06:
-                        run = L_p
-                    else:
+            for ei, d, pi, zi, pj, ridi, ridj, is_vfork, opp_zi in end_specs:
+                if is_vfork:
+                    if abs((opp_zi - (zi + d)) / max(L_p, 1e-6)) > 0.08:
                         continue
-                moves.append((ei, d, run, pi, zi, pj, ridi, ridj))
+                    run = L_p
+                else:
+                    run = max(1.5 * d / 0.025, math.sqrt(600.0 * STRUCT_SEAM_K * d), STRUCT_SEAM_RUN_M[0])
+                    if run > STRUCT_SEAM_RUN_M[1]:
+                        continue
+                    if run > L_p:
+                        if (1.5 * d / L_p) <= 0.06:
+                            run = L_p
+                        else:
+                            continue
+                moves.append((ei, d, run, pi, zi, pj, ridi, ridj, is_vfork))
             if not moves or sum(m[2] for m in moves) > L_p + 1e-6:
                 continue
             out = pz.copy()
-            for ei, d, run, pi, zi, pj, ridi, ridj in moves:
+            for ei, d, run, pi, zi, pj, ridi, ridj, is_vfork in moves:
                 a = s if ei == 0 else L_p - s
                 t = np.clip(1.0 - a / run, 0.0, 1.0)
-                add = d * (t * t * (3.0 - 2.0 * t))
+                add = d * t if is_vfork else d * (t * t * (3.0 - 2.0 * t))
                 others = []
                 for idx_o, (_fo, po) in enumerate(plans):
                     if idx_o == n or len(po.xy) < 2:
@@ -12614,7 +12626,8 @@ class _Planner:
                     if dn <= 1e-6:
                         continue
                     u = dv / dn
-                    hw_eff = float(hw)
+                    hw_slab = max(1.5, float(hw) - 6.0)
+                    matched_rh = 0.0
                     matched_z = []
                     for p in plans:
                         if len(p.xy) < 2:
@@ -12634,7 +12647,7 @@ class _Planner:
                         pz = np.asarray(p.z, np.float64)
                         if min(d_e0, d_e1) <= 0.25:
                             matched_z.append(float(pz[0] if d_e0 <= d_e1 else pz[-1]))
-                            hw_eff = max(hw_eff, min(rh, float(hw) + 3.0))
+                            matched_rh = max(matched_rh, min(rh, hw_slab + 3.0))
                             continue
                         if int(getattr(p, "rank", GRADE_RANK_NONE)) < GRADE_RANK_BUILT:
                             continue
@@ -12647,8 +12660,9 @@ class _Planner:
                         pj = int(np.argmin(pd2))
                         if float(pd2[pj]) <= 0.0625:
                             matched_z.append(float(pz[pj] + pt[pj] * (pz[pj + 1] - pz[pj])))
-                            hw_eff = max(hw_eff, min(rh, float(hw) + 3.0))
+                            matched_rh = max(matched_rh, min(rh, hw_slab + 3.0))
                     if matched_z:
+                        hw_eff = matched_rh if matched_rh > 0.0 else hw_slab
                         cands.append((p0, u, hw_eff, matched_z))
             res = []
             if cands:
@@ -12767,10 +12781,10 @@ class _Planner:
                             ((pd / max(rh, 1.0)) <= lat_norm + 0.20)
                     if low_q.any():
                         up_cap[low_q] = np.minimum(up_cap[low_q], qz_at[low_q] + 0.25)
-                    hi_q = (pd <= rh + 0.1) & (qz_at > z_ab + 0.65) & \
-                           ((pd / max(rh, 1.0)) + 0.15 < lat_norm)
+                    hi_q = (pd <= rh + 0.35) & (q_ab_d > 2.2) & (qz_at > z_ab + 0.10) & \
+                           ((pd / max(rh, 1.0)) + 0.05 < lat_norm)
                     if hi_q.any():
-                        dn_floor[hi_q] = np.maximum(dn_floor[hi_q], qz_at[hi_q] - 0.25)
+                        dn_floor[hi_q] = np.maximum(dn_floor[hi_q], qz_at[hi_q] - 0.04)
                 tgt = np.where(tgt > out[idx], np.minimum(tgt, np.maximum(out[idx], up_cap)), tgt)
                 tgt = np.where(tgt < out[idx], np.maximum(tgt, np.minimum(out[idx], dn_floor)), tgt)
             out[idx] = out[idx] * (1.0 - w_a) + tgt * w_a

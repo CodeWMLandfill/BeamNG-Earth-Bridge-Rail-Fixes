@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.6.3
+
+### Solver & Abutment Fixes
+- Strips residual fill cover margin from joined abutment envelopes, tightens abutment approach seating and minimum down-slope bounds, and equalizes short flared twin-bridge V-forks (`grading`).
+- Adds reach fallback around steep junction pad fans so acute bridge forks do not crease into triangular road-skin folds when exit ramps part at unequal grades (`roads`).
+- Smooths bridge decks crossing ground ridges above abutment reach by taking a taut linear profile capped at safe climbing grade without inducing deck twist kinks (`roads`).
+
+## v0.6.2
+
+### Solver & Deck Surface Fixes
+- Refines grading and road-mesh transitions around low bridge abutments and approach slabs (`grading`, `roadmesh`).
+
 ## v0.6.1
 
 ### Solver, Twin-Bridge, Portal & Deck Fixes
