@@ -10728,6 +10728,7 @@ class _Planner:
             if race is not None:            # (the terrain is a racetrack's surface: GitHub #143, smoothed: #833)
                 out[race] = self._raceway_ground(e[race], n[race], base.ravel()[race], keys=keys)
         under_br = self._under_bridge_spans(e, n)
+        under_br_raw = under_br
         if under_br is not None:
             base_flat = base.ravel()
             idx = np.flatnonzero(under_br)
@@ -10863,7 +10864,7 @@ class _Planner:
                 out = out + d
         if not roads_only:
             self._feather_open_abut_approaches(e, n, out, plans, lift, keep=keep)
-            self._guard_lower_built_road_burial(e, n, out, plans, lift, keep=keep)
+            self._guard_lower_built_road_burial(e, n, out, plans, lift, keep=keep, under_br=under_br_raw)
             self._seat_joined_abut_approaches(e, n, out, plans, lift, keep=keep, under_br=under_br)
         return out.reshape(shape)
 
@@ -12937,7 +12938,7 @@ class _Planner:
                 tgt = np.where(tgt < out[idx], np.maximum(tgt, np.minimum(out[idx], dn_floor)), tgt)
             out[idx] = out[idx] * (1.0 - w_a) + tgt * w_a
 
-    def _guard_lower_built_road_burial(self, e, n, out, plans, lift, keep=None):
+    def _guard_lower_built_road_burial(self, e, n, out, plans, lift, keep=None, under_br=None):
         """Prevent neighboring higher road slopes from burying a lower built road's carriageway under terrain."""
         if not plans or not len(e):
             return
@@ -12946,7 +12947,8 @@ class _Planner:
         lift_f = float(lift)
         built = []
         for p in plans:
-            if len(p.xy) < 2 or int(getattr(p, "rank", GRADE_RANK_NONE)) < GRADE_RANK_BUILT:
+            if len(p.xy) < 2 or not (bool(getattr(p, "_built", False)) or
+                                     int(getattr(p, "rank", GRADE_RANK_NONE)) >= GRADE_RANK_BUILT):
                 continue
             rh = float(getattr(p, "road_half", p.half))
             if rh <= 0.0:
@@ -12993,14 +12995,14 @@ class _Planner:
                     dy0 = n[sl] - pxy[0, 1]
                     s0 = (dx0 * pab[0, 0] + dy0 * pab[0, 1]) / l0
                     lat0 = np.abs(-dx0 * pab[0, 1] + dy0 * pab[0, 0]) / l0
-                    hit &= ~((pj == 0) & (s0 < -0.35) & (lat0 <= rh))
+                    hit &= ~((pj == 0) & (s0 < -0.35) & (lat0 <= rh + 0.10))
                 if a1:
                     le = max(float(dnp.hypot(*pab[-1])), 1e-6)
                     dxe = e[sl] - pxy[-1, 0]
                     dye = n[sl] - pxy[-1, 1]
                     se = (dxe * pab[-1, 0] + dye * pab[-1, 1]) / le
                     late = np.abs(-dxe * pab[-1, 1] + dye * pab[-1, 0]) / le
-                    hit &= ~((pj == len(pa) - 1) & (se > 0.35) & (late <= rh))
+                    hit &= ~((pj == len(pa) - 1) & (se > 0.35) & (late <= rh + 0.10))
                 if not hit.any():
                     continue
                 ih = sl[hit]
@@ -13020,6 +13022,7 @@ class _Planner:
         if not per_plan:
             return
         keep_mask = np.asarray(keep, bool).ravel() if keep is not None else None
+        under_mask = np.asarray(under_br, bool).ravel() if under_br is not None else None
         best_z = out.copy()
         for ih, dh, zh, rh, reach_full, reach_out, has_bank in per_plan:
             ok = max_owner_z[ih] <= (zh + 0.35)
@@ -13031,6 +13034,12 @@ class _Planner:
             d_ok = dh[ok]
             z_ok = zh[ok]
             margin = 0.28 + (0.08 * rh if has_bank else 0.0)
+            if under_mask is not None:
+                # Preserve bridge headroom inside underpasses over lower built carriageways.
+                in_ub_core = under_mask[idx] & (d_ok <= rh + 0.10)
+                if in_ub_core.any():
+                    ub_margin = 0.02 + (0.08 * rh if has_bank else 0.0)
+                    margin = np.where(in_ub_core, ub_margin, margin)
             cap = z_ok + margin
             need = out[idx] > cap
             if not need.any():

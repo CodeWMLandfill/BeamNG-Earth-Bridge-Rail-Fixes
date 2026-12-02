@@ -5495,10 +5495,10 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
     nv = 0
     active_field = None
 
-    def quads(a, b, ua, ub, va, vb, mi, up):
-        """A strip between point rows a and b (k, 3); `up`: the side its faces look to (3,) or (k, 3)."""
+    def quads(a, b, ua, ub, va, vb, mi, up, cols=None):
+        """A strip (or shared-vertex strip grid) between point rows a and b (k, 3); `up`: face normal hint."""
         nonlocal nv
-        if active_field is not None and mi != top and np.array_equal(a[:, :2], b[:, :2]):
+        if cols is None and active_field is not None and mi != top and np.array_equal(a[:, :2], b[:, :2]):
             # A straight top edge between old profile samples can stick through the new top's triangles.
             # Cut vertical sides at every grid boundary and preserve their thickness below the common surface.
             xy, j, f = active_field.edge(a[:, :2] + origin[:2])
@@ -5510,15 +5510,24 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
             vb = vb[j] + f * (vb[j + 1] - vb[j])
             if np.ndim(up) == 2:
                 up = up[j] + f[:, None] * (up[j + 1] - up[j])
-        k = len(a)
-        P.append(np.concatenate([a, b]))
-        UV.append(np.column_stack((np.concatenate((np.full(k, ua), np.full(k, ub))), np.concatenate((va, vb)))))
+        cols_p = [a, b] if cols is None else cols
+        k = len(cols_p[0])
+        n_s = len(cols_p) - 1
+        P.append(np.concatenate(cols_p))
+        u_col = np.concatenate([np.full(k, ua + (j_s / n_s) * (ub - ua)) for j_s in range(n_s + 1)])
+        v_col = np.concatenate([va + (j_s / n_s) * (vb - va) for j_s in range(n_s + 1)])
+        UV.append(np.column_stack((u_col, v_col)))
         i = np.arange(k - 1)
-        A, A1, B, B1 = nv + i, nv + i + 1, nv + k + i, nv + k + i + 1
-        tri = np.concatenate([np.stack([A, B, B1], 1), np.stack([A, B1, A1], 1)])
+        tris_s = []
+        for j_s in range(n_s):
+            A = nv + j_s * k + i
+            B = A + k
+            tris_s.append(np.stack([A, B, B + 1], 1))
+            tris_s.append(np.stack([A, B + 1, A + 1], 1))
+        tri = np.concatenate(tris_s)
         pts = np.concatenate(P)
         nrm = np.cross(pts[tri[:, 1]] - pts[tri[:, 0]], pts[tri[:, 2]] - pts[tri[:, 0]])
-        want = np.broadcast_to(np.concatenate([up[:-1], up[:-1]]) if np.ndim(up) == 2 else up, nrm.shape)
+        want = np.broadcast_to(np.tile(up[:-1], (2 * n_s, 1)) if np.ndim(up) == 2 else up, nrm.shape)
         flip = (nrm * want).sum(1) < 0
         tri[flip] = tri[flip][:, ::-1]
         if active_field is not None and mi == top:
@@ -5578,11 +5587,26 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
         out_l = np.c_[u, np.zeros(k)]
         # (the top plain asphalt, under the road's own surface: where that does not cover it, between decks side by
         # side, a median, a gore, the slab showed as pale concrete wedges, US-101 over the Los Angeles River)
+        w_med = float(np.median(dnp.hypot(*(el[:, :2] - er[:, :2]).T)))
         across = float(np.median(dnp.hypot(*(el - er).T))) / DECK_TOP_TILE_M
         if not c.get("surface_ref"):
             i0, nv0 = len(P), nv
+            # Subdivide wide bridge decks into narrow transverse strips so skewed abutments
+            # do not inflate triangle AABBs outside the physical deck footprint.
+            n_w = max(1, int(math.ceil(w_med / 4.5)))
+            if n_w > 1:
+                cols_top = [L]
+                for j_w in range(1, n_w):
+                    ej = el + (j_w / n_w) * (er - el)
+                    zj = active_field.at(ej) if active_field is not None else (
+                        tilted(left, right, z, bk, ej) if bk is not None else z
+                    )
+                    cols_top.append(np.c_[ej, zj] - origin)
+                cols_top.append(R)
+            else:
+                cols_top = None
             quads(L, R, 0.0, across, v * DECK_TOP_V, v * DECK_TOP_V, top if not c.get("tunnel") else side,
-                  np.array([0.0, 0.0, 1.0]))
+                  np.array([0.0, 0.0, 1.0]), cols=cols_top)
             # the slab a closed solid from its top's own outline (the user, 2026-11-07: watertight): sides straight down
             # `slab` from every edge of the top as drawn (a junction field retriangulates the top: sides built from the
             # chunk's edge rows left 13 cm slivers between them, Pittsburgh <lat,lon>), the underside under them
@@ -5591,7 +5615,8 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
             else:               # (BNE_WATERTIGHT off: the slab's sides and underside from the chunk's edge rows, as before)
                 quads(L, Lb, 0.0, 0.1, v, v, side, out_l)
                 quads(R, Rb, 0.0, 0.1, v, v, side, -out_l)
-                quads(Lb, Rb, 0.0, 1.0, v, v, side, np.array([0.0, 0.0, -1.0]))
+                cols_bot = [c_top - [0.0, 0.0, slab] for c_top in cols_top] if cols_top is not None else None
+                quads(Lb, Rb, 0.0, 1.0, v, v, side, np.array([0.0, 0.0, -1.0]), cols=cols_bot)
         if c.get("tunnel"):                     # a tunnel's floor: the slab alone
             continue
         # girders under the slab

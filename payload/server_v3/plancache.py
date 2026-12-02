@@ -80,6 +80,7 @@ def _plans_meta(plans):
              "bank": getattr(p, "bank", None) is not None, "steep": bool(getattr(p, "steep", False)),
              "open_tunnel": bool(getattr(p, "open_tunnel", False)),
              **({"surface_width": True} if getattr(p, "surface_width", False) else {}),
+             **({"built": True} if getattr(p, "_built", False) else {}),
              "widen": getattr(p, "widen", None) is not None}
             for fid, p in plans]
 
@@ -107,6 +108,7 @@ def _plans_from(meta, f, pre=""):
         pl.steep = bool(m.get("steep", False))
         pl.surface_width = bool(m.get("surface_width", False))
         pl.open_tunnel = bool(m.get("open_tunnel", False))
+        pl._built = bool(m.get("built", False))
         pl.bank = next(banks) if m.get("bank") else None
         if m.get("widen"):
             set_widen(pl, next(widens))
@@ -127,7 +129,7 @@ def start_run(cache_dir):
 # The plans' output format: their key in the revisit cache (kept across updates) and in baked packs (bakepack.py), in
 # place of the code hash. Bump it whenever a change makes other plans (grading, its inputs' rules), or players keep the
 # old ones; tests/test_bake_formats.py fails until it is bumped (its fixture's digest is stored with the number).
-PLANS_FORMAT = 87  # v0.6.5: tunnel/portal hole masks, service bridges, ramp headroom, abutment cores
+PLANS_FORMAT = 88  # v0.6.6: _level_twins floor clamp, demoted built burial guard, wide deck strip AABBs
                       # crossing angle) keeps its own level: the approach fill is not taken down to the road under
                       # the deck and the two sides meet the deck; 27: FACTS_FORMAT 11 (an underpass in a cutting bridged by the roads over it, GitHub #1009); PR #1014's one-way carriageways drawn and graded where OpenStreetMap's placement puts their lanes (PR #1014); 26: CA-1's Tom Lantos tunnels: a bridge starts at a tunnel's portal over a short ground gap (roads._portal_decks, FACTS_FORMAT 10), no portal low arch shorter than SECTION_MIN_M before a full tube (roads.portal_cover), and a tunnel's own sections (a low arch at its portal, the full tube) and a part going on from another's end never twin tunnels (roads.twin_tunnels: grading._twin_trimmed cut them, CA-1's Tom Lantos bore lost its tube); 25: underpasses: no open-road trench through the roads over them, a tunnel's portal kept where its own approach road joins it (roads._tunnel_reach) and a road's bridge over one found in any cell it crosses (roads._gradesep_elsewhere; FACTS_FORMAT 9); 24: a segment's tunnel ranges joined only where one source way spans the gap (PR #927); a rail bed's band past its ballast gives way to an approach's carriageway, no claim past an abutment end (PR #920, #909); bridge pieces keep their mapped local levels across merged interchange roads (PR #873, #866); 23: bridge seams without steps: a deck end meets its road, a street off an abutment held level, a single span shared between its approaches, a stream crossed at the road's level, a track beside a road with room for the ground between (grading._pin_cw_ends, _hold_mouth, _grade_match, railroadseam.py, roads.water_clear); 22: overpasses mapped in parts are one span and road ends within 2 m one dip node (#973, #983; still the same release as 21); 21: one bump for the 2026-11-08 PR batch: abandoned railways not graded (#953, #706), dirt roads on the coarse global elevation smoothed over DIRT_SIGMA_COARSE_M (#951, #835), rail viaduct decks' heights capped (#949), worn railway lines cut at motorways (#946, #918); 18: cutting probes located through grading.enu_to_ll_dense (heights moved < 0.1 mm); 17: PR #843 (restored highway and ramp shoulder widths); 16: walkway bridge spans cap the road under them (PR #842) and OSM busways graded (PR #836); 15: continuous subsea tunnel profiles and their approaches (PR #822, #792); 14: past an abutment end the ground falls away under a still-climbing deck (ABUT_UNDER_GRADE)
                       # 13: centimetre-scale dirt wear and bounded edge displacement from random banking
@@ -685,6 +687,7 @@ class PlanCache:
                            "max_wall": float(p.max_wall), "cut": p.cut is not None,
                            "bank": getattr(p, "bank", None) is not None, "steep": bool(getattr(p, "steep", False)),
                            **({"surface_width": True} if getattr(p, "surface_width", False) else {}),
+                           **({"built": True} if getattr(p, "_built", False) else {}),
                            "widen": getattr(p, "widen", None) is not None}
                           for fid, p in plans],
                 "keeps": [float(hw) for _xy, hw in keeps], "short": bool(short), "decks": decks}
@@ -729,6 +732,7 @@ class PlanCache:
                 pl.rank = int(m.get("rank", -1))
                 pl.steep = bool(m.get("steep", False))
                 pl.surface_width = bool(m.get("surface_width", False))
+                pl._built = bool(m.get("built", False))
                 pl.bank = next(banks) if m.get("bank") else None
                 if m.get("widen"):
                     set_widen(pl, next(widens))

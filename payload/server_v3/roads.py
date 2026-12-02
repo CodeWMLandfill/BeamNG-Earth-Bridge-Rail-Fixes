@@ -5767,7 +5767,7 @@ def _level_twins(lines, zs, ground_fn, widths, levels=None, specs=None, pins=Non
             gp = float(seg_g[p_s])
             is_end = (p_s == 0 or p_s == len(ds) - 1)
             base_cap = 0.138 if is_end else 0.1495
-            lim_thresh = 0.138 if is_end else 0.148
+            lim_thresh = 0.1385 if is_end else 0.150
             if gp <= lim_thresh:
                 lim_arr[p_s] = base_cap
             elif gp <= 0.165:
@@ -5954,19 +5954,31 @@ def _level_twins(lines, zs, ground_fn, widths, levels=None, specs=None, pins=Non
             floor_eff = np.minimum(req_floors[i], hi_e)
             if (cand < floor_eff).any():
                 need_up = np.maximum(0.0, floor_eff - cand)
+                floor_lift = np.maximum(0.0, floor_eff - z_orig[i])
                 if pin_a:
                     need_up[0] = 0.0
+                    floor_lift[0] = 0.0
                 if pin_b:
                     need_up[-1] = 0.0
+                    floor_lift[-1] = 0.0
                 for p in range(len(need_up) - 1):
-                    need_up[p + 1] = max(need_up[p + 1], need_up[p] - 0.05 * float(s[p + 1] - s[p]))
+                    d5 = 0.05 * float(s[p + 1] - s[p])
+                    need_up[p + 1] = max(need_up[p + 1], need_up[p] - d5)
+                    floor_lift[p + 1] = max(floor_lift[p + 1], floor_lift[p] - d5)
                 for p in range(len(need_up) - 2, -1, -1):
-                    need_up[p] = max(need_up[p], need_up[p + 1] - 0.05 * float(s[p + 1] - s[p]))
+                    d5 = 0.05 * float(s[p + 1] - s[p])
+                    need_up[p] = max(need_up[p], need_up[p + 1] - d5)
+                    floor_lift[p] = max(floor_lift[p], floor_lift[p + 1] - d5)
                 if pin_a:
                     need_up[0] = 0.0
+                    floor_lift[0] = 0.0
                 if pin_b:
                     need_up[-1] = 0.0
-                cand = np.maximum(cand + need_up, floors[i])
+                    floor_lift[-1] = 0.0
+                # Cap floor-restoration lifts so negative twin deltas do not push uncoupled
+                # vertices above z_orig when z_orig already clears floors.
+                max_up = np.maximum(cand, z_orig[i] + floor_lift)
+                cand = np.maximum(np.minimum(cand + need_up, max_up), floors[i])
             cand = np.clip(cand, lo_e, hi_e)
             if (np.abs(np.diff(cand)) / ds > max_g_orig[i] + 1e-6).any():
                 c = cand.copy()

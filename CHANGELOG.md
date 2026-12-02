@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.6
+
+### Twin Ramp Continuity, Underpass Burial Guard & Deck Subdivision Fixes
+- Bounds `_level_twins` floor-restoration lifts to `z_orig + floor_lift` so negative twin deltas never push uncoupled ramp vertices above existing terrain clearance, and keeps `lim_thresh` strictly above `base_cap` so repeat passes after `_observed` do not cascade borderline end grades (`roads`).
+- Preserves raw `under_br_raw` across core protection in `_guard_lower_built_road_burial` so `_built=True` lower carriageways retain headroom even when `_dip` demoted their grading rank (`grading`, `PLANS_FORMAT = 88`).
+- Subdivides wide bridge deck slabs into shared-vertex transverse strips (`<= 4.5 m` wide) while keeping watertight perimeter edges intact so skewed abutments do not inflate triangle AABBs outside the physical deck footprint (`roadmesh`).
+
 ## v0.6.5
 
 ### Tunnel Portal, Ramp Headroom & Interchange Seam Fixes
