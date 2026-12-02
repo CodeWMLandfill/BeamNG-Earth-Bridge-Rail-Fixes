@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.7
+
+### Gradesep, Steep Overpasses, Cross-Cell Dual Sync & Skewed Markings
+- Preserves sea-level road tunnels beneath unraisable trunk/motorway crossings when ground geometry cannot reach full headroom above sea floor, and suppresses spurious collinear portal-continuation bridge spans (`gradesep`).
+- Adds steep-chord vertical profile handling and single-peak short-span steep clearance envelopes (`curve_profile`), avoids false at-grade junction capping below abutment ground height (`_path_curve`), widens unmapped minor bridges bounded by side streets (`_widen_unmapped_minor_bridges`), samples off-centerline skewed underpass corridors in `BridgeProfiles`, unifies cross-cell dual carriageway `Spec` synchronization across cell boundaries (`_sync_cross_cell_dual_specs`, `FACTS_FORMAT = 37`), and keeps skewed tile-clipped deck markings inside deck end rows (`_deck_chunks`, `roads`).
+- Adds bounded `_steep_climb_cap` for low approaches on steep bridges, hillside/short-stub guards in `fill_abutment`, downward `_grade_match_calc` clamping, off-centerline overhang dipping in `_lower_solved_underpasses` with ground-fork abutment pinning (`_ground_pins`), unprofiled chord soffit guards, and joined-abutment clamping safety (`grading`, `PLANS_FORMAT = 91`), plus upward-facing coplanar parapet cap deduplication (`roadmesh`).
+
 ## v0.6.6
 
 ### Twin Ramp Continuity, Underpass Burial Guard & Deck Subdivision Fixes

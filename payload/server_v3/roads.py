@@ -1007,7 +1007,7 @@ def _facts_load(feats, kind, extra):
 # (bakepack.py), in place of the code hash; the plans' key holds it too (plancache.plans_format). Bump it whenever a
 # change makes other facts (level ranges, specs, lane flow, grade separations or their inputs' rules), or players keep
 # the old ones; tests/test_bake_formats.py fails until it is bumped.
-FACTS_FORMAT = 35     # 35: drop unflagged service-road bridges whose interiors connect directly to ground ways (at-grade elevated parking networks); 34: merge local and cross-cell neighbour/lane-section level ranges instead of overwriting with incomplete home_copy, and honor lanesections.replaced_roads in bridge/chain part queries; 33: discard facts published from fallback layers; 32: a segment Overture merged from several OSM ways takes the surface most of it has (merged_surface; Sulzburg's Herrenweg, GitHub #1506), 2026-11-24; 31: small machine-learned outlines (sheds, garages) kept where OSM maps a house within 20 m (osmml.py, 2026-11-19); 30: the street walls without the machine-learned building outlines OSM's buildings make stale (osmml.py: an ML outline where OSM maps a cell's buildings, or overlapping an OSM one, left out of the buildings layer; Fells Point's demolished rowhouses on vacant lots, the user 2026-11-18): the widths of town streets between buildings (_wall_capped, _laned_walled), 2026-11-18; 29: a mapped width (Overture's width rule, OpenStreetMap's width) wider than WIDTH_PLATFORM_X x the road's lanes and a shoulder each side is a right-of-way, not the carriageway: left out by every reader of a mapped width (width_rejected, its lanes the most any lane data gives the road, read from its home copy; MA Route 2's 100 ft on a two-lane trunk, GitHub #901), 2026-11-17; 28: a long feature's level ranges from its home copy laid on this copy's own extent (home_ranges: the copies of a segment are cut to other lengths per cell; the Main-Weser-Bahn's bridge in Treysa lay 100 m off in one; PR #1399), 2026-11-16; 27: a motorway link mapped with 3 or more lanes, with no width or turn:lanes, that its diverge gives 2 or more fewer lanes takes what it gives (_lane_overrides, tapers::ramp_lane_rule; rampoverrides' I-65 Exit 76 correction by way id deleted: the road revamp's R1, 2026-11-16); 26: a cycleway with sidewalk=both / left / right is a street closed to cars, a road with its sidewalks (STYLE "cycleway", the user's London report 2026-11-12), 2026-11-12; 25: a town street of a mapped lane count between buildings takes its sidewalks out to them and, a two-lane primary, its parking lanes (roads._laned_walled; Eastern Avenue at Fells Point, the user's reports 18 and 19), 2026-11-12; 23: deterministic maths (GitHub #1169: the same facts on Windows, Linux and every glibc / CPU), 2026-11-12; 22: the roads layer's max_height_m rule (vehicle height limits) and the rail parts of a long segment where the map puts them (pmtiles anchors, railways MIN_PART_M: short rail bridges kept), Robitnik's PR #1193; 21: a motorway's or trunk road's built-up land read 90 m out (URBAN_HIGHWAY_BESIDE_M, PR #1117: its urban flag, widths); 20: a road's measured width and wall clearance from its own copy of the road in each cell, not whichever cell's copy the process measured first (roadwidth._memo_key), 2026-11-12; 19: a road joined at a bridge's end node is not a crossing under it on any system (earthfast levelrules END_EPS_M: the bridge's reach hung on the last bit of the C library's hypot, other level ranges on Ubuntu 22.04 / Windows than on a newer glibc at Vienna's S1 Rautenweg), 2026-11-12; 18: a town street's carriageway kept clear of the walls along it where the map gives no width (roads._wall_capped, roadwidth.clearance_row: Campulung, Setagaya, Trastevere; GitHub #1184, #543), 2026-11-12; 17: a junction standing over a tunnel the DEM shows open is an underpass: its arms' crossings by the node count (gradesep.JOINED_ENDS, Vienna's S1 under Rautenweg, GitHub #1083), 2026-11-12; 16: a merged highway's ways of other lane counts as lane sections of their own (lanesections.py, PR #880 by DerEifrige-f), the default widths of roads without a mapped width measured on aerials (WIDTH_TABLE: regions, town one-way streets, no parking on top of a mapped lane count), narrow winding rural roads (WINDING_*), 2026-11-12; 15: the road centrelines rounded and curvature continuous by default (roadsmooth.py), 2026-11-12; 14: the regional gravel rule needs REGIONAL_MIN_ROADS mapped roads, not one road's segments (GitHub #834), and a residential / unclassified street with built-up land beside it stays paved (REGIONAL_BESIDE_SHARE, GitHub #824); flagstone / tiles paving cobble (PR #971); 13: a grade separation's bridge spans a skew crossing (the bridged road's half width over the tangent added: a track at 45 deg under the A4 at Glaireuse cut a trench through its carriageway past a square deck, GitHub #1020), its fractions and every bridge/tunnel reach's in sub_polyline's metric (gradesep._metric, _ring_kx: on a 15 km road the deck stood 8.7 m off its crossing); 12: a long road's copy far from its home takes the grade separations its neighbour cells found too (_home_far: the A4 at Glaireuse, GitHub #1020); 11: an underpass in a cutting the DEM shows (gradesep._underpasses: a longer road tunnel with the ground over it under TUNNEL_OPEN_COVER, SEP_M under the line over it either side: Highway 3 at Hameenlinna, GitHub #1009) bridged by the roads over it; 10: a short ground gap between a tunnel's portal and a bridge of the same road made bridge (_portal_decks: CA-1's northbound Tom Lantos bore, a 22 % drop onto its bridge); 9: underpasses: a tunnel's portal kept where its own approach road joins it (_tunnel_reach, the I-280 underpass at Millbrae), a road's home cell takes the grade separations every cell it crosses found for it (_gradesep_elsewhere: CA-1's bridge over Wilder Tunnel); 8: bridge parts retain mapped local level transitions (PR #873), a segment's tunnel ranges joined only over a gap inside one source way (PR #927, was: any gap under 30 m); 7: PR #843 (restored highway shoulders, regional merge marking profiles: Spec.state); 6: busways (PR #836) and walkway spans (PR #842) in the cells; 5: PR #505's Spec.france (French road scenery flag); 4: pass roads with a mapped or default two-lane count stay mountain roads (the Stelvio); 3: PR #471 lane counts (validated highway counts, two-lane highway default) and #686 (Swedish dual carriageways, 2.75 m lanes); 2: OSM's own surface first, "unpaved" on car roads gravel, regional gravel for untagged minor roads
+FACTS_FORMAT = 37     # 36: cross-cell home dual cap sync, unmapped minor bridge approach width, gradesep portal/sea-level fixes; 35: drop unflagged service-road bridges whose interiors connect directly to ground ways (at-grade elevated parking networks); 34: merge local and cross-cell neighbour/lane-section level ranges instead of overwriting with incomplete home_copy, and honor lanesections.replaced_roads in bridge/chain part queries; 33: discard facts published from fallback layers; 32: a segment Overture merged from several OSM ways takes the surface most of it has (merged_surface; Sulzburg's Herrenweg, GitHub #1506), 2026-11-24; 31: small machine-learned outlines (sheds, garages) kept where OSM maps a house within 20 m (osmml.py, 2026-11-19); 30: the street walls without the machine-learned building outlines OSM's buildings make stale (osmml.py: an ML outline where OSM maps a cell's buildings, or overlapping an OSM one, left out of the buildings layer; Fells Point's demolished rowhouses on vacant lots, the user 2026-11-18): the widths of town streets between buildings (_wall_capped, _laned_walled), 2026-11-18; 29: a mapped width (Overture's width rule, OpenStreetMap's width) wider than WIDTH_PLATFORM_X x the road's lanes and a shoulder each side is a right-of-way, not the carriageway: left out by every reader of a mapped width (width_rejected, its lanes the most any lane data gives the road, read from its home copy; MA Route 2's 100 ft on a two-lane trunk, GitHub #901), 2026-11-17; 28: a long feature's level ranges from its home copy laid on this copy's own extent (home_ranges: the copies of a segment are cut to other lengths per cell; the Main-Weser-Bahn's bridge in Treysa lay 100 m off in one; PR #1399), 2026-11-16; 27: a motorway link mapped with 3 or more lanes, with no width or turn:lanes, that its diverge gives 2 or more fewer lanes takes what it gives (_lane_overrides, tapers::ramp_lane_rule; rampoverrides' I-65 Exit 76 correction by way id deleted: the road revamp's R1, 2026-11-16); 26: a cycleway with sidewalk=both / left / right is a street closed to cars, a road with its sidewalks (STYLE "cycleway", the user's London report 2026-11-12), 2026-11-12; 25: a town street of a mapped lane count between buildings takes its sidewalks out to them and, a two-lane primary, its parking lanes (roads._laned_walled; Eastern Avenue at Fells Point, the user's reports 18 and 19), 2026-11-12; 23: deterministic maths (GitHub #1169: the same facts on Windows, Linux and every glibc / CPU), 2026-11-12; 22: the roads layer's max_height_m rule (vehicle height limits) and the rail parts of a long segment where the map puts them (pmtiles anchors, railways MIN_PART_M: short rail bridges kept), Robitnik's PR #1193; 21: a motorway's or trunk road's built-up land read 90 m out (URBAN_HIGHWAY_BESIDE_M, PR #1117: its urban flag, widths); 20: a road's measured width and wall clearance from its own copy of the road in each cell, not whichever cell's copy the process measured first (roadwidth._memo_key), 2026-11-12; 19: a road joined at a bridge's end node is not a crossing under it on any system (earthfast levelrules END_EPS_M: the bridge's reach hung on the last bit of the C library's hypot, other level ranges on Ubuntu 22.04 / Windows than on a newer glibc at Vienna's S1 Rautenweg), 2026-11-12; 18: a town street's carriageway kept clear of the walls along it where the map gives no width (roads._wall_capped, roadwidth.clearance_row: Campulung, Setagaya, Trastevere; GitHub #1184, #543), 2026-11-12; 17: a junction standing over a tunnel the DEM shows open is an underpass: its arms' crossings by the node count (gradesep.JOINED_ENDS, Vienna's S1 under Rautenweg, GitHub #1083), 2026-11-12; 16: a merged highway's ways of other lane counts as lane sections of their own (lanesections.py, PR #880 by DerEifrige-f), the default widths of roads without a mapped width measured on aerials (WIDTH_TABLE: regions, town one-way streets, no parking on top of a mapped lane count), narrow winding rural roads (WINDING_*), 2026-11-12; 15: the road centrelines rounded and curvature continuous by default (roadsmooth.py), 2026-11-12; 14: the regional gravel rule needs REGIONAL_MIN_ROADS mapped roads, not one road's segments (GitHub #834), and a residential / unclassified street with built-up land beside it stays paved (REGIONAL_BESIDE_SHARE, GitHub #824); flagstone / tiles paving cobble (PR #971); 13: a grade separation's bridge spans a skew crossing (the bridged road's half width over the tangent added: a track at 45 deg under the A4 at Glaireuse cut a trench through its carriageway past a square deck, GitHub #1020), its fractions and every bridge/tunnel reach's in sub_polyline's metric (gradesep._metric, _ring_kx: on a 15 km road the deck stood 8.7 m off its crossing); 12: a long road's copy far from its home takes the grade separations its neighbour cells found too (_home_far: the A4 at Glaireuse, GitHub #1020); 11: an underpass in a cutting the DEM shows (gradesep._underpasses: a longer road tunnel with the ground over it under TUNNEL_OPEN_COVER, SEP_M under the line over it either side: Highway 3 at Hameenlinna, GitHub #1009) bridged by the roads over it; 10: a short ground gap between a tunnel's portal and a bridge of the same road made bridge (_portal_decks: CA-1's northbound Tom Lantos bore, a 22 % drop onto its bridge); 9: underpasses: a tunnel's portal kept where its own approach road joins it (_tunnel_reach, the I-280 underpass at Millbrae), a road's home cell takes the grade separations every cell it crosses found for it (_gradesep_elsewhere: CA-1's bridge over Wilder Tunnel); 8: bridge parts retain mapped local level transitions (PR #873), a segment's tunnel ranges joined only over a gap inside one source way (PR #927, was: any gap under 30 m); 7: PR #843 (restored highway shoulders, regional merge marking profiles: Spec.state); 6: busways (PR #836) and walkway spans (PR #842) in the cells; 5: PR #505's Spec.france (French road scenery flag); 4: pass roads with a mapped or default two-lane count stay mountain roads (the Stelvio); 3: PR #471 lane counts (validated highway counts, two-lane highway default) and #686 (Swedish dual carriageways, 2.75 m lanes); 2: OSM's own surface first, "unpaved" on car roads gravel, regional gravel for untagged minor roads
 
 
 def _facts_baked(feats, kind, extra):
@@ -2550,7 +2550,103 @@ def dual_carriageways(feats, specs, left_hand=False):
     cols = fast._ef.dual_cols(list(specs), pos)
     d = _road_rules().dual_carriageways(inp["geo"], inp["cols"], inp["built"], cols, _spec_prm(),
                                         europewalks.enabled(), bool(left_hand))
-    return fast._ef.dual_apply(list(specs), d)
+    return _cap_nameless_parallel_oneways(feats, fast._ef.dual_apply(list(specs), d))
+
+
+def _cap_nameless_parallel_oneways(feats, specs):
+    """Cap overlapping parallel nameless oneway dual carriageways (e.g. nameless motorways) without setting median."""
+    if not specs:
+        return specs
+    cand = [i for i, sp in enumerate(specs)
+            if sp is not None and sp.oneway and sp.median is None and sp.cls in DUAL_CLASSES and sp.width > DUAL_MIN_W + 1e-6]
+    if len(cand) < 2:
+        return specs
+    ll = np.asarray(feats.lonlat, np.float64)
+    if not len(ll):
+        return specs
+    po = np.asarray(feats.part_off, np.int64)
+    ro = np.asarray(feats.ring_off, np.int64)
+    co = np.asarray(feats.coord_off, np.int64)
+    lat0 = float(np.mean(ll[:, 1]))
+    kx = 111319.49 * max(dmath.cos(dmath.radians(lat0)), 1e-4)
+    ky = 111319.49
+    geoms = {}
+    for i in cand:
+        a, b = int(co[ro[po[i]]]), int(co[ro[po[i + 1]]])
+        if b - a < 2:
+            continue
+        pts = ll[a:b]
+        xy = np.column_stack(((pts[:, 0] - float(ll[0, 0])) * kx, (pts[:, 1] - float(ll[0, 1])) * ky))
+        seg = np.diff(xy, axis=0)
+        sl = np.hypot(seg[:, 0], seg[:, 1])
+        keep_s = sl > 1e-6
+        if not keep_s.any():
+            continue
+        xy_box = (float(xy[:, 0].min()), float(xy[:, 1].min()), float(xy[:, 0].max()), float(xy[:, 1].max()))
+        s_cum = np.r_[0.0, np.cumsum(sl)]
+        if s_cum[-1] < 1e-3:
+            continue
+        u = seg[keep_s] / sl[keep_s, None]
+        geoms[i] = (xy, xy[:-1][keep_s], seg[keep_s], (sl[keep_s] ** 2), u, s_cum, xy_box)
+    if len(geoms) < 2:
+        return specs
+    out = list(specs)
+    keys_g = sorted(geoms)
+    ts = np.array([0.2, 0.35, 0.5, 0.65, 0.8], np.float64)
+    for idx_i, i in enumerate(keys_g):
+        xy_i, _, _, _, _, s_i, box_i = geoms[i]
+        sp_i = out[i]
+        pad_i = sp_i.width + 20.0
+        samp_s = ts * float(s_i[-1])
+        qx = np.interp(samp_s, s_i, xy_i[:, 0])
+        qy = np.interp(samp_s, s_i, xy_i[:, 1])
+        # Tangent vectors of sample points along i
+        dx_i = np.interp(np.minimum(samp_s + 0.5, s_i[-1]), s_i, xy_i[:, 0]) - np.interp(np.maximum(samp_s - 0.5, 0.0), s_i, xy_i[:, 0])
+        dy_i = np.interp(np.minimum(samp_s + 0.5, s_i[-1]), s_i, xy_i[:, 1]) - np.interp(np.maximum(samp_s - 0.5, 0.0), s_i, xy_i[:, 1])
+        dl_i = np.maximum(np.hypot(dx_i, dy_i), 1e-9)
+        uxi, uyi = dx_i / dl_i, dy_i / dl_i
+        best_w = sp_i.width
+        for j in keys_g:
+            if j == i:
+                continue
+            sp_j = specs[j]
+            if sp_j.cls != sp_i.cls:
+                continue
+            xy_j, pax_j, pseg_j, pl2_j, uj, _, box_j = geoms[j]
+            if box_i[2] + pad_i < box_j[0] or box_i[0] - pad_i > box_j[2] or box_i[3] + pad_i < box_j[1] or box_i[1] - pad_i > box_j[3]:
+                continue
+            # Reject segments connected at shared endpoints unless they overlap side-by-side along their interior
+            end_d2 = min(
+                float((xy_i[0, 0] - xy_j[0, 0]) ** 2 + (xy_i[0, 1] - xy_j[0, 1]) ** 2),
+                float((xy_i[0, 0] - xy_j[-1, 0]) ** 2 + (xy_i[0, 1] - xy_j[-1, 1]) ** 2),
+                float((xy_i[-1, 0] - xy_j[0, 0]) ** 2 + (xy_i[-1, 1] - xy_j[0, 1]) ** 2),
+                float((xy_i[-1, 0] - xy_j[-1, 0]) ** 2 + (xy_i[-1, 1] - xy_j[-1, 1]) ** 2),
+            )
+            t_q = ((qx[:, None] - pax_j[None, :, 0]) * pseg_j[None, :, 0]
+                   + (qy[:, None] - pax_j[None, :, 1]) * pseg_j[None, :, 1]) / pl2_j[None, :]
+            t_c = np.clip(t_q, 0.0, 1.0)
+            d2_q = (qx[:, None] - (pax_j[None, :, 0] + t_c * pseg_j[None, :, 0])) ** 2 + \
+                (qy[:, None] - (pax_j[None, :, 1] + t_c * pseg_j[None, :, 1])) ** 2
+            rows_q = np.arange(len(ts))
+            jj = np.argmin(d2_q, axis=1)
+            ds = np.sqrt(d2_q[rows_q, jj])
+            dots = np.abs(uxi * uj[jj, 0] + uyi * uj[jj, 1])
+            if end_d2 <= 4.0:
+                t_sel = t_q[rows_q, jj]
+                in_j = ((jj > 0) | (t_sel > 0.02)) & ((jj < len(pseg_j) - 1) | (t_sel < 0.98))
+                if int((in_j & (dots >= 0.88)).sum()) < 3 or float(np.median(ds)) < 2.0:
+                    continue
+            elif int((dots >= 0.70).sum()) < 3:
+                continue
+            gap = float(np.median(ds))
+            if gap < 1.0 or gap >= (sp_i.width + sp_j.width) * 0.5 + DUAL_MIN_MEDIAN_M:
+                continue
+            w_cap = float(dual_cap(gap, best_w, sp_i.lanes, sp_j.lanes))
+            if w_cap < best_w - 1e-6:
+                best_w = w_cap
+        if best_w < sp_i.width - 1e-6:
+            out[i] = sp_i._replace(width=best_w)
+    return out
 
 
 URBAN_MEDIAN_M = 1.5    # m: a city's divided road (centre lines within URBAN_MEDIAN_GAP_M): a narrow concrete median,
@@ -2610,7 +2706,7 @@ def _road_specs_local_kept(feats, urban_fn=None, widths=None, left_hand=False):
     if got is None:
         keep = True
         extra = _specs_extra(feats, widths, left_hand)
-        mk = _specs_mem_key(_fact_cell(feats.__dict__), "specs_local", extra, urban_fn)
+        mk = _specs_mem_key(_fact_cell(feats.__dict__), "specs_local_v3", extra, urban_fn)
         towns = None
         tk = ("towns", urban_fn, bool(left_hand))
         if mk is not None:
@@ -2639,6 +2735,92 @@ def _road_specs_local_kept(feats, urban_fn=None, widths=None, left_hand=False):
     return got
 
 
+def _sync_cross_cell_dual_specs(feats, got, fetch_local, *, require_named_home=False):
+    """Sync Spec across cell borders: non-home features adopt their home cell Spec, and home-cell dual
+    carriageway candidates adopt any tighter median/dual_cap seen in reached adjacent cells."""
+    me = _fact_cell(feats.__dict__) if require_named_home else feats.__dict__.get("_bnge_cell")
+    hook = feats.__dict__.get("_bnge_neighbours")
+    if me is None or hook is None or not got:
+        return True
+    homes = _home_cells(feats)
+    names = feats.attrs.get("name")
+
+    def _is_dual_cand(i, sp):
+        if sp.oneway:
+            return True
+        if not require_named_home:
+            return sp.cls in DUAL_CLASSES and names is not None and i < len(names) and names[i] is not None and str(names[i]).strip() != ""
+        return sp.cls in DUAL_CLASSES and names is not None and i < len(names) and names[i] is not None and str(names[i]).strip() != ""
+
+    need_home = [
+        i for i, sp in enumerate(got)
+        if sp is not None and homes[i] != me[0] and (not require_named_home or _is_dual_cand(i, sp))
+    ]
+    home_dual = [i for i, sp in enumerate(got) if sp is not None and homes[i] == me[0] and _is_dual_cand(i, sp)]
+    away = {homes[i] for i in need_home}
+    reached_cells = None
+    if home_dual:
+        boxes = _feature_boxes(feats)[np.asarray(home_dual, np.int64)]
+        reached = _cells_reached(hook, boxes)
+        if reached is None:
+            reached_cells = None
+            away = set() if not need_home else set(away)
+        else:
+            reached_cells = set(reached) - {me[0]}
+            away |= reached_cells
+    if not need_home and not (home_dual and (reached_cells is None or reached_cells)):
+        return True
+    try:
+        ask = None if (home_dual and reached_cells is None) else away
+        near_list = _near_layers(hook, ask)
+        near = {f.__dict__["_bnge_cell"][0]: f for f in near_list
+                if f is not None and f.__dict__.get("_bnge_cell") and f.__dict__["_bnge_cell"][0] != me[0]}
+    except Exception as e:
+        log.debug("specs: neighbours: %s: %s", type(e).__name__, e)
+        return False
+
+    other_cache = {}
+
+    def _get_other(cell_name):
+        if cell_name not in other_cache:
+            other = near[cell_name]
+            other_specs = fetch_local(other)
+            pos = other.__dict__.get("_id_pos")
+            if pos is None:
+                pos = other.__dict__["_id_pos"] = {fid: j for j, fid in enumerate(other.ids.tolist())}
+            other_cache[cell_name] = (other_specs, pos)
+        return other_cache[cell_name]
+
+    for i in need_home:
+        home = homes[i]
+        if home in near:
+            other_specs, pos = _get_other(home)
+            j = pos.get(feats.ids[i])
+            if j is not None and j < len(other_specs) and other_specs[j] is not None:
+                merged = _merge_home_spec(got[i], other_specs[j])
+                if (got[i].median is None and other_specs[j].median is None
+                        and got[i].oneway and other_specs[j].oneway and got[i].cls == other_specs[j].cls
+                        and got[i].cls in DUAL_CLASSES and got[i].width < merged.width - 1e-6):
+                    merged = merged._replace(width=got[i].width)
+                got[i] = merged
+
+    if home_dual and near:
+        nb_names = sorted(near) if reached_cells is None else sorted(c for c in reached_cells if c in near)
+        for i in home_dual:
+            fid_i = feats.ids[i]
+            for cname in nb_names:
+                other_specs, pos = _get_other(cname)
+                j = pos.get(fid_i)
+                if j is None or j >= len(other_specs) or other_specs[j] is None:
+                    continue
+                if other_specs[j].median is not None:
+                    got[i] = _merge_home_spec(other_specs[j], got[i])
+                elif (other_specs[j].oneway and got[i].oneway and other_specs[j].cls == got[i].cls
+                      and other_specs[j].cls in DUAL_CLASSES and other_specs[j].width < got[i].width - 1e-6):
+                    got[i] = got[i]._replace(width=other_specs[j].width)
+    return True
+
+
 def _merge_home_spec(local_sp, other_sp):
     """Adopt a cross-cell home Spec without breaking a tighter local dual-carriageway pairing or gap cap."""
     if local_sp is not None and local_sp.median is not None:
@@ -2665,7 +2847,7 @@ def _road_specs_kept(feats, urban_fn=None, widths=None, left_hand=False):
     got = memo.get(k)
     if got is None:             # (the measured widths on the specs without them: those are asked for too, _bridge_reach)
         keep = True             # (specs made while a download failed are not remembered: asked again, PR #634)
-        extra = _specs_extra(feats, widths, left_hand) + ("home_v2",)
+        extra = _specs_extra(feats, widths, left_hand) + ("home_v4",)
         cid = _fact_cell(feats.__dict__)
         # (the land cover's too, by this process's urban_fn: its own Surface, the same all along; a city layer's
         # specs with its parking widths were ~0.37 s of each of its road tiles after every reload, 2026-11-02)
@@ -2683,40 +2865,9 @@ def _road_specs_kept(feats, urban_fn=None, widths=None, left_hand=False):
             import revisit
             f0, l0 = revisit.thread_faults(), revisit.thread_lidar_faults()
             got = list(_road_specs_local_kept(feats, urban_fn, widths, left_hand))
-            ok_near = True
-            me = _fact_cell(feats.__dict__)
-            hook = feats.__dict__.get("_bnge_neighbours")
-            if me is not None and hook is not None and len(got):
-                homes = _home_cells(feats)
-                names = feats.attrs.get("name")
-                need = [i for i, sp in enumerate(got)
-                        if sp is not None and homes[i] != me[0]
-                        and (sp.oneway or (sp.cls in DUAL_CLASSES and names is not None and i < len(names)
-                                           and names[i] is not None and str(names[i]).strip() != ""))]
-                away = {homes[i] for i in need}
-                if away:
-                    try:
-                        near = {f.__dict__["_bnge_cell"][0]: f for f in _near_layers(hook, away)
-                                if f is not None and f.__dict__.get("_bnge_cell")}
-                    except Exception as e:
-                        log.debug("road specs: neighbours: %s: %s", type(e).__name__, e)
-                        near = {}
-                        ok_near = False
-                    rows = {}
-                    for i in need:
-                        home = homes[i]
-                        if home in near:
-                            rows.setdefault(home, []).append(i)
-                    for home, idx in rows.items():
-                        other = near[home]
-                        other_specs = _road_specs_local_kept(other, urban_fn, widths, left_hand)
-                        pos = other.__dict__.get("_id_pos")
-                        if pos is None:
-                            pos = other.__dict__["_id_pos"] = {fid: j for j, fid in enumerate(other.ids.tolist())}
-                        for i in idx:
-                            j = pos.get(feats.ids[i])
-                            if j is not None and j < len(other_specs) and other_specs[j] is not None:
-                                got[i] = _merge_home_spec(got[i], other_specs[j])
+            ok_near = _sync_cross_cell_dual_specs(
+                feats, got, lambda other: _road_specs_local_kept(other, urban_fn, widths, left_hand),
+                require_named_home=True)
             towns = memo.get(tk)
             clean = (revisit.thread_faults() == f0 and revisit.thread_lidar_faults() == l0
                      and ok_near and not feats.__dict__.get("_lidar_rule"))
@@ -3843,7 +3994,7 @@ def _road_specs(feats, urban_fn, left_hand, towns=None):
     d = _road_rules().road_specs(inp["geo"], inp["cols"], inp["built"], off, rng, _flow_fn(feats, inp),
                                  lambda: sorted(regional_unpaved(feats)), uf, _spec_prm(), european, bool(left_hand),
                                  _width_table() if WIDTH_MODEL_ON else None)
-    out = _specs_of(d, inp, _marking_states(feats))
+    out = _cap_nameless_parallel_oneways(feats, _specs_of(d, inp, _marking_states(feats)))
     if towns is not None:
         towns[:] = d["towns"].tolist()
     import germanroads          # (Germany's surveyed widths, lanes and surfaces where the map has none)
@@ -5052,6 +5203,87 @@ def tunnel_specs(feats):
     return list(_cell_memo(feats, "_tunnel_specs", lambda: _walkway_tunnel_specs(feats, _bridge_specs(feats, "tunnel"))))
 
 
+def _widen_unmapped_minor_bridges(feats, out, ground):
+    """Align unmapped minor whole-feature bridges (e.g. service) with collinear wider ground approaches."""
+    cand_idx = [i for i, sp in enumerate(out) if sp is not None and ground[i] is None and sp.cls == "service" and not sp.oneway]
+    if not cand_idx:
+        return
+    osm_lanes = _osm_values(feats, "lanes", *OSM_LANES)
+    cand_idx = [i for i in cand_idx if mapped_rule_width(feats, i) is None and mapped_osm_width(feats, i) is None and not np.isfinite(osm_lanes[i])]
+    if not cand_idx:
+        return
+    ll = np.asarray(feats.lonlat, np.float64)
+    if not len(ll):
+        return
+    lat0 = float(ll[:, 1].mean())
+    lon0 = float(ll[:, 0].mean())
+    kx = 111320.0 * max(0.05, dmath.cos(math.radians(lat0)))
+    ky = 111320.0
+
+    def _xy(i):
+        p = np.asarray(feats.lonlat[feats.coord_off[i]:feats.coord_off[i + 1]], np.float64)
+        return np.c_[(p[:, 0] - lon0) * kx, (p[:, 1] - lat0) * ky]
+
+    g_info = []
+    for j, gsp in enumerate(ground):
+        if gsp is None:
+            continue
+        gj = _xy(j)
+        if len(gj) < 2:
+            continue
+        g_info.append((j, gsp, gj, gj.min(0) - 12.0, gj.max(0) + 12.0))
+    if not g_info:
+        return
+
+    for i in cand_idx:
+        bxy = _xy(i)
+        if len(bxy) < 2:
+            continue
+        app_ws = []
+        for at in (0, -1):
+            p = bxy[at]
+            q = bxy[1] if at == 0 else bxy[-2]
+            bv = p - q
+            bn = float(dnp.hypot(*bv))
+            if bn < 1e-6:
+                continue
+            bout = bv / bn
+            hits = []
+            blocked = False
+            for j, gsp, gj, glo, ghi in g_info:
+                if (p < glo).any() or (p > ghi).any():
+                    continue
+                d0 = float(dnp.hypot(*(gj[0] - p)))
+                d1 = float(dnp.hypot(*(gj[-1] - p)))
+                if d0 <= 3.0 or d1 <= 3.0:
+                    if d0 <= 2.0 and float(dnp.hypot(*(gj[1] - gj[0]))) > 1e-6:
+                        gt = (gj[0] - gj[1]) / float(dnp.hypot(*(gj[1] - gj[0])))
+                        hits.append((gsp, gt))
+                    elif d1 <= 2.0 and float(dnp.hypot(*(gj[-2] - gj[-1]))) > 1e-6:
+                        gt = (gj[-1] - gj[-2]) / float(dnp.hypot(*(gj[-2] - gj[-1])))
+                        hits.append((gsp, gt))
+                    else:
+                        blocked = True
+                        break
+                else:
+                    ab = np.diff(gj, axis=0)
+                    t = np.clip(((p - gj[:-1]) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-12), 0.0, 1.0)
+                    if float(dnp.hypot(*(gj[:-1] + t[:, None] * ab - p).T).min()) <= 3.0:
+                        blocked = True
+                        break
+            if blocked or len(hits) != 1:
+                continue
+            gsp, gt = hits[0]
+            if float(gt @ bout) <= -0.7:
+                app_ws.append(float(gsp.width))
+        if not app_ws:
+            continue
+        cur_w = float(out[i].width)
+        max_w = max(app_ws)
+        if max_w - cur_w >= 1.5 and cur_w <= 0.75 * max_w:
+            out[i] = out[i]._replace(width=round(float(min(app_ws)), 2))
+
+
 def _bridge_specs_local(feats, want="bridge", ground_fallback=None, use_cache=True):
     """Local-cell bridge/tunnel Spec list before cross-cell home synchronisation."""
     rev = getattr(feats, "_road_revision", 0)
@@ -5085,18 +5317,21 @@ def _bridge_specs_local(feats, want="bridge", ground_fallback=None, use_cache=Tr
     import germanroads          # (Germany's surveyed widths on decks and in tunnels too: a 6.5 m Kreisstra?e's
     out = germanroads.adjust_specs(feats, out)     # bridge stayed at its class's 8 m, stepping at both ends)
     if want == "bridge" and ground_fallback is None and feats.attrs.get("name") is not None and any(
-            sp is not None and ground[i] is None for i, sp in enumerate(out)):
+            sp is not None for sp in out):
         rlv = feats.rules.get("level")
         by_lv = {}
         for i, sp in enumerate(out):
-            if sp is not None and ground[i] is None:
+            if sp is not None:
                 v = _rule_value(rlv, i) if rlv is not None else None
                 try:
                     lvk = round(float(v), 1) if v is not None else 1.0
                 except (TypeError, ValueError):
                     lvk = 1.0
+                if abs(lvk) <= 1.0 and ground[i] is not None and sp.oneway and ground[i].width < sp.width - 1e-6:
+                    sp = sp._replace(width=ground[i].width)
+                    out[i] = sp
                 by_lv.setdefault(lvk, []).append(i)
-        # Pair divided whole-feature bridges only within the same vertical level so upper ramps
+        # Pair divided bridges only within the same vertical level so upper ramps
         # are never narrowed against crossing lower decks or ground roadways.
         for idxs in by_lv.values():
             if len(idxs) < 2:
@@ -5108,6 +5343,7 @@ def _bridge_specs_local(feats, want="bridge", ground_fallback=None, use_cache=Tr
                 if dc[i] is not None and (dc[i].width < out[i].width or dc[i].oneway != out[i].oneway):
                     out[i] = dc[i]
     if want == "bridge" and ground_fallback is None:
+        _widen_unmapped_minor_bridges(feats, out, ground)
         feats.__dict__["_bridge_specs_local"] = (rev, feats.__dict__.get("_road_specs"), out)
     return out
 
@@ -5123,34 +5359,8 @@ def _bridge_specs(feats, want="bridge", ground_fallback=None):
     decks on 12 m roads, the user 2026-10-31: "bridge widths dont always match the road widths")."""
     out = list(_bridge_specs_local(feats, want=want, ground_fallback=ground_fallback, use_cache=False))
     if want in ("bridge", "tunnel") and ground_fallback is None and out:
-        me = feats.__dict__.get("_bnge_cell")
-        hook = feats.__dict__.get("_bnge_neighbours")
-        if me is not None and hook is not None:
-            homes = _home_cells(feats)
-            need = [i for i, sp in enumerate(out) if sp is not None and homes[i] != me[0]]
-            away = {homes[i] for i in need}
-            if away:
-                try:
-                    near = {f.__dict__["_bnge_cell"][0]: f for f in _near_layers(hook, away)
-                            if f is not None and f.__dict__.get("_bnge_cell")}
-                except Exception as e:
-                    log.debug("bridge specs: neighbours: %s: %s", type(e).__name__, e)
-                    near = {}
-                rows = {}
-                for i in need:
-                    home = homes[i]
-                    if home in near:
-                        rows.setdefault(home, []).append(i)
-                for home, idx in rows.items():
-                    other = near[home]
-                    other_specs = _bridge_specs_local(other, want=want)
-                    pos = other.__dict__.get("_id_pos")
-                    if pos is None:
-                        pos = other.__dict__["_id_pos"] = {fid: j for j, fid in enumerate(other.ids.tolist())}
-                    for i in idx:
-                        j = pos.get(feats.ids[i])
-                        if j is not None and j < len(other_specs) and other_specs[j] is not None:
-                            out[i] = _merge_home_spec(out[i], other_specs[j])
+        _sync_cross_cell_dual_specs(feats, out, lambda other: _bridge_specs_local(other, want=want),
+                                    require_named_home=False)
     return out
 
 
@@ -6605,7 +6815,10 @@ def curve_profile(s, g, req, z0, zL, g0=0.0, gL=0.0, max_grade=None, lift=None, 
     floor = g_arr + lift
     req = np.maximum(req_in, floor)
     cap_in = cap
-    cap = np.minimum(np.minimum(z0 + max_grade * s, zL + max_grade * (L - s)),
+    chord_g = abs(zL - z0) / L if L > 0 else 0.0
+    use_steep_chord = max_grade < chord_g <= DECK_STEEP_GRADE
+    cap_g = chord_g if use_steep_chord else max_grade
+    cap = np.minimum(np.minimum(z0 + cap_g * s, zL + cap_g * (L - s)),
                      np.inf if cap_in is None else cap_in)  # (and under a junction at grade's own cap)
     line = z0 + (zL - z0) * s / max(L, 1e-9)    # never under the straight line between the abutments
     if L > 0 and abs(zL - z0) / L > DECK_STEEP_GRADE:
@@ -6630,28 +6843,52 @@ def curve_profile(s, g, req, z0, zL, g0=0.0, gL=0.0, max_grade=None, lift=None, 
             out = np.where(np.isfinite(cap_arr) & (cap_arr >= line), np.minimum(out, cap_arr), out)
         out[0], out[-1] = z0, zL
         return out
+    # When an interior crossing requirement exceeds max_grade (0.06) but is reachable within DECK_STEEP_GRADE,
+    # raise the curve cap just enough to clear the obstacle without exceeding DECK_STEEP_GRADE + smoothing margin.
+    m_req = (req_in > floor + 0.1) & (req_in > cap + 0.05) & (s >= 10.0) & (L - s >= 10.0)
+    use_steep_req = False
+    if m_req.any() and L <= 150.0:
+        req_slope = np.maximum((req_in - z0) / np.maximum(s, 1e-6), (req_in - zL) / np.maximum(L - s, 1e-6))
+        idx_r = np.flatnonzero(m_req)
+        splits = np.flatnonzero(np.diff(idx_r) > 1) + 1
+        block_mins = [float(req_slope[blk].min()) for blk in np.split(idx_r, splits)]
+        max_blk_min = max(block_mins)
+        if len(block_mins) == 1 and max_grade + 0.01 < max_blk_min <= DECK_STEEP_GRADE + 0.015:
+            cap_g = max(cap_g, DECK_STEEP_GRADE, min(DECK_STEEP_GRADE + 0.028, max_blk_min + 0.028))
+            cap = np.minimum(np.minimum(z0 + cap_g * s, zL + cap_g * (L - s)),
+                             np.inf if cap_in is None else cap_in)
+            use_steep_req = True
     # the straight line between the abutments, or one parabola over it rising at most CHORD_KINK more steeply out of
     # each abutment, when that clears everything (the requirements within CHORD_TOL: they carry 0.21 m of margin;
     # the ground itself, which it may rest on) and meets both approaches within CHORD_KINK. The curve's floor stood
     # DECK_CLEAR over the approach ground beside each abutment and its smoothing crowned a 24 m overpass by 0.2-0.3 m
     # (I-275 by the Sunshine Skyway, 2026-10-27: "it just has a HUMP in the middle that's not necessary")
-    chord = _chord(s, g_arr, req - lift, z0, zL, g0, gL, max_grade, cap)
+    chord = _chord(s, g_arr, req - lift, z0, zL, g0, gL, cap_g, cap)
     if chord is not None:
         return chord
     want = np.minimum(np.maximum(req, line), cap)
     want[0], want[-1] = z0, zL
     step = L / max(len(s) - 1, 1)
+    dg = max(DECK_DESIGN_GRADE, cap_g) if (use_steep_chord or use_steep_req) else DECK_DESIGN_GRADE
     # every curve length from long to the shortest allowed: of those holding the clearance (within 5 cm)
     # the one that rises least above what is needed (a long curve over a short clearance stretch had to
     # be lifted 14 m over the Fremont Bridge's 58 m), else the one falling least short
     best = None
     for kf in (1.0, 0.5, 0.25, 0.12, 0.067):
-        z = _curve_try(s, want, cap, z0, zL, g0, gL, step, L, DECK_CURVE_K * kf, iters)
+        z = _curve_try(s, want, cap, z0, zL, g0, gL, step, L, DECK_CURVE_K * kf, iters, dg)
         short = float(np.max(want - z))
         over = float(np.max(z) - np.max(want))
         key = (0, over) if short <= 0.005 else ((1, short, over) if short <= 0.05 else (2, short))
         if best is None or key < best[0]:
             best = (key, z)
+    if use_steep_req and best[0][0] > 1:
+        for kw in (80.0, 40.0, 20.0):
+            z = _curve_try(s, want, cap, z0, zL, g0, gL, step, L, kw, iters, dg, kmin=0.0, wmin=6.0)
+            short = float(np.max(want - z))
+            over = float(np.max(z) - np.max(want))
+            key = (0, over) if short <= 0.005 else ((1, short, over) if short <= 0.05 else (2, short))
+            if key < best[0]:
+                best = (key, z)
     if DECK_K_SPEED and crest_r is not None and np.isfinite(crest_r):
         # (the design speed's longer curves first: the first holding what today's best holds, no more than
         # DECK_K_OVER_M higher nor DECK_K_GRADE steeper; today's best when none does)
@@ -6659,7 +6896,7 @@ def curve_profile(s, g, req, z0, zL, g0=0.0, gL=0.0, max_grade=None, lift=None, 
         ds = np.maximum(np.diff(s), 1e-9)
         steep = float(np.max(np.abs(np.diff(best[1]) / ds))) if len(s) > 1 else 0.0
         for r in [crest_r * f for f in DECK_K_RUNGS if crest_r * f > DECK_CURVE_K]:
-            z = _curve_try(s, want, cap, z0, zL, g0, gL, step, L, r, iters)
+            z = _curve_try(s, want, cap, z0, zL, g0, gL, step, L, r, iters, dg)
             short = float(np.max(want - z))
             if (short <= 0.005 or (best[0][0] > 0 and short <= best[0][1])) and float(np.max(z)) <= top + DECK_K_OVER_M \
                     and float(np.max(np.abs(np.diff(z) / ds))) <= steep + DECK_K_GRADE:
@@ -6678,17 +6915,19 @@ def _tents(s, z, grade):
     return fast._ef.deck_tents(np.ascontiguousarray(s, np.float64), np.ascontiguousarray(z, np.float64), float(grade))
 
 
-def _curve_try(s, want, cap, z0, zL, g0, gL, step, L, K, iters):
+def _curve_try(s, want, cap, z0, zL, g0, gL, step, L, K, iters, design_grade=None,
+               kmin=DECK_CURVE_KMIN, wmin=DECK_CURVE_MIN):
+    dg = DECK_DESIGN_GRADE if design_grade is None else design_grade
     raise_ = np.zeros(len(s))
     z = want
     for _ in range(iters):
         pts = want + raise_
         pts[0], pts[-1] = z0, zL
-        hull = np.minimum(_tents(s, pts, DECK_DESIGN_GRADE), cap)
+        hull = np.minimum(_tents(s, pts, dg), cap)
         gr = np.diff(hull) / np.maximum(np.diff(s), 1e-9)
         # the whole crest's change (close hull corners act as one curve), or an end's
         A = max(float(np.max(gr) - np.min(gr)), abs(gr[0] - g0), abs(gr[-1] - gL))
-        W = float(np.clip(K * A, max(DECK_CURVE_MIN, DECK_CURVE_KMIN * A), max(DECK_CURVE_MIN, 0.8 * L)))
+        W = float(np.clip(K * A, max(wmin, kmin * A), max(wmin, 0.8 * L)))
         n = max(int(round(W / step)) | 1, 1)
         r = n // 2
         ext = np.r_[z0 - g0 * step * np.arange(r, 0, -1), hull, zL + gL * step * np.arange(1, r + 1)]
@@ -6756,8 +6995,10 @@ def _path_curve(lines, order, ground_fn, crossings, spans, clear, lift, max_grad
             # a road by an abutment the deck cannot get AT_GRADE_M over is a junction at grade (the intersection a
             # ramp climbs from: deck_profile_once's rule): no requirement, the deck leaves the road's height
             d_end = min(sc if ends[0] is None else np.inf, L - sc if ends[1] is None else np.inf)
-            if not own and d_end <= AT_GRADE_REACH_M and                     min(z0, zL) + DECK_MAX_GRADE * d_end < zc + AT_GRADE_M:
-                junction = np.minimum(junction, zc + DECK_MAX_GRADE * np.abs(s - sc))
+            if not own and d_end <= AT_GRADE_REACH_M and zc >= min(z0, zL) - 0.5 and \
+                    min(z0, zL) + DECK_MAX_GRADE * d_end < zc + AT_GRADE_M:
+                if d_end > 1.5:
+                    junction = np.minimum(junction, zc + DECK_MAX_GRADE * np.abs(s - sc))
                 continue
             # (upstream's full-headroom corridor, DECK_CLEAR_REACH_M either side, and the curve's 5 cm acceptance
             # taken up front: the corridor came out 4 cm short, test_bridge_clearance)
@@ -11002,12 +11243,12 @@ class BridgeProfiles:
         # (a road under with a height limit: that limit under the girders, its own clearance: road_sign_at)
         lims = self._limits_near(lines, ground) if ROAD_SIGNED_ON and cr else []
         signs = [road_sign_at(lims, c[2]) for c in cr] if lims else [None] * len(cr)
+        gi = fast_crossing_ground(lines, gl) if cr else []
         if LEVEL_SPACING:
             # (each road crossing under the chain its own class's clearance, the one grading's dip under it and its
             # approach fills ask: crossing_clear; a height limit first as before)
             gcls = self.__dict__.get("_gcls", {})
             gk = [gcls.get(k) for k, v in ground.items() if k[1] == "g" for _g in v]
-            gi = fast_crossing_ground(lines, gl) if cr else []
             required = [(c[0], c[1], z, crossing_clear(depth, gk[g] if g < len(gk) else None) if h is None
                          else signed_road_clear(h, depth)) for c, z, h, g in zip(cr, road_z, signs, gi)]
         else:
@@ -11029,8 +11270,76 @@ class BridgeProfiles:
                 cr = [c for c, ok in zip(cr, keep) if ok]
                 road_z = [z for z, ok in zip(road_z, keep) if ok]
                 required = [r for r, ok in zip(required, keep) if ok]
-                if LEVEL_SPACING:
-                    gi = [g for g, ok in zip(gi, keep) if ok]
+                gi = [g for g, ok in zip(gi, keep) if ok]
+        if cr and gi:
+            # Diagonal or skewed crossings over sloping ground roads can climb within the deck's width
+            # past the centerline intersection; sample the overlap corridor so full-width headroom holds.
+            valid_ln, end_nodes, node_deg = self._free_end_nodes(lines)
+            free_pts = [np.asarray(ln, np.float64)[at, :2]
+                        for ln, (na, nb) in zip(valid_ln, end_nodes)
+                        for nd, at in ((na, 0), (nb, -1)) if node_deg[nd] == 1]
+            line_arcs = [np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(np.asarray(ln, np.float64)[:, :2], axis=0).T))]
+                         for ln in lines]
+            part_boxes = [(np.asarray(ln, np.float64)[:, :2].min(0) - 24.0,
+                           np.asarray(ln, np.float64)[:, :2].max(0) + 24.0) if len(ln) >= 2 else None
+                          for ln in lines]
+            extra_pts, extra_meta = [], []
+            for c, r_req, g_idx in zip(cr, required, gi):
+                ci, sc, pt = int(c[0]), float(c[1]), np.asarray(c[2], np.float64)[:2]
+                g_ln = np.asarray(gl[g_idx], np.float64)[:, :2] if g_idx < len(gl) else None
+                if g_ln is None or len(g_ln) < 2:
+                    continue
+                if free_pts and min(float(dnp.hypot(*(pt - fp))) for fp in free_pts) <= AT_GRADE_REACH_M:
+                    continue
+                ab = np.diff(g_ln, axis=0)
+                ab2 = np.maximum((ab * ab).sum(1), 1e-12)
+                for j, ln_j in enumerate(lines):
+                    box = part_boxes[j]
+                    if box is None or (pt < box[0]).any() or (pt > box[1]).any():
+                        continue
+                    ln_xy = np.asarray(ln_j, np.float64)[:, :2]
+                    L_j = float(line_arcs[j][-1])
+                    if L_j < 1.0:
+                        continue
+                    s_lo = max(AT_GRADE_REACH_M if (free_pts and min(float(dnp.hypot(*(ln_xy[0] - fp))) for fp in free_pts) <= 0.5) else 0.0,
+                               sc - 16.0 if j == ci else 0.0)
+                    s_hi = min((L_j - AT_GRADE_REACH_M) if (free_pts and min(float(dnp.hypot(*(ln_xy[-1] - fp))) for fp in free_pts) <= 0.5) else L_j,
+                               sc + 16.0 if j == ci else L_j)
+                    if s_hi <= s_lo:
+                        continue
+                    s_grid = np.arange(s_lo, s_hi + 0.5, 2.0)
+                    d_pts = np.c_[dnp.interp(s_grid, line_arcs[j], ln_xy[:, 0]),
+                                  dnp.interp(s_grid, line_arcs[j], ln_xy[:, 1])]
+                    d_inter = dnp.hypot(*(d_pts - pt).T)
+                    near_m = d_inter <= 20.0
+                    if not near_m.any():
+                        continue
+                    d_pts = d_pts[near_m]
+                    s_sub = s_grid[near_m]
+                    reach_w = 0.5 * float(pool[comp[j]][0].width) + 3.0
+                    t_seg = np.clip(((d_pts[:, None, 0] - g_ln[None, :-1, 0]) * ab[None, :, 0]
+                                     + (d_pts[:, None, 1] - g_ln[None, :-1, 1]) * ab[None, :, 1]) / ab2[None],
+                                    0.0, 1.0)
+                    nx = g_ln[None, :-1, 0] + t_seg * ab[None, :, 0]
+                    ny = g_ln[None, :-1, 1] + t_seg * ab[None, :, 1]
+                    dd = dnp.hypot(d_pts[:, None, 0] - nx, d_pts[:, None, 1] - ny)
+                    best_k = np.argmin(dd, axis=1)
+                    row_i = np.arange(len(s_sub))
+                    hit_m = dd[row_i, best_k] <= reach_w
+                    for hi in np.flatnonzero(hit_m):
+                        nr = np.array([nx[hi, best_k[hi]], ny[hi, best_k[hi]]], np.float64)
+                        if not free_pts or min(float(dnp.hypot(*(d_pts[hi] - fp))) for fp in free_pts) > AT_GRADE_REACH_M:
+                            extra_pts.append(nr)
+                            extra_meta.append((j, float(s_sub[hi]), r_req[3] if len(r_req) > 3 else None, float(r_req[2])))
+            if extra_pts:
+                ezs = self._ground(np.asarray(extra_pts, np.float64))
+                best_by_s = {}
+                for (ci, s_pos, clr, z_base), z_e in zip(extra_meta, ezs):
+                    if float(z_e) > z_base + 0.2:
+                        prev = best_by_s.get((ci, s_pos))
+                        if prev is None or float(z_e) > prev[2]:
+                            best_by_s[(ci, s_pos)] = (ci, s_pos, float(z_e), clr)
+                required.extend(best_by_s.values())
         levels = [pool[k][3] for k in comp]
         # (LEVEL_SPACING: a part of a stack under a higher one asks its own road's clearance, as a road under it would)
         level_clear = [crossing_clear(depth, pool[k][0].cls) for k in comp] if LEVEL_SPACING else None
@@ -19558,9 +19867,65 @@ def _deck_chunks(decks, exact, ground_fn=None, depths=None, walks=None, shift_of
                     line[:, 2] += b_ * off
                 tilted.append((look, w, line))
             lines = tilted
+        frame_line = lines[0][2]
+        deck_end_planes = []
+        if len(frame_line) >= 2:
+            for dp_d in clip_polyline(frame_line, *exact):
+                if len(dp_d) < 2:
+                    continue
+                if float(dnp.hypot(*(dp_d[0, :2] - frame_line[0, :2]))) > 1e-2:
+                    dv = dp_d[1, :2] - dp_d[0, :2]
+                    dn = float(dnp.hypot(dv[0], dv[1]))
+                    if dn > 1e-6:
+                        deck_end_planes.append((dp_d[0, :2].copy(), dv / dn))
+                if float(dnp.hypot(*(dp_d[-1, :2] - frame_line[-1, :2]))) > 1e-2:
+                    dv = dp_d[-2, :2] - dp_d[-1, :2]
+                    dn = float(dnp.hypot(dv[0], dv[1]))
+                    if dn > 1e-6:
+                        deck_end_planes.append((dp_d[-1, :2].copy(), dv / dn))
+
+        def _trim_to_deck_ends(poly):
+            out_ps = [np.asarray(poly, np.float64)]
+            lim_d = float(dw) + 4.0
+            for pe_xy, u_in in deck_end_planes:
+                nxt_ps = []
+                for pl_q in out_ps:
+                    if len(pl_q) < 2 or float(dnp.hypot(*(pl_q[:, :2] - pe_xy).T).min()) > lim_d:
+                        nxt_ps.append(pl_q)
+                        continue
+                    sd = (pl_q[:, :2] - pe_xy) @ u_in
+                    if (sd >= -1e-6).all():
+                        nxt_ps.append(pl_q)
+                        continue
+                    cur = []
+                    for j_q in range(len(pl_q) - 1):
+                        d0, d1 = float(sd[j_q]), float(sd[j_q + 1])
+                        p0_q, p1_q = pl_q[j_q], pl_q[j_q + 1]
+                        if d0 >= -1e-6:
+                            if not cur:
+                                cur.append(p0_q)
+                            if d1 >= -1e-6:
+                                cur.append(p1_q)
+                            else:
+                                t_cut = max(0.0, min(1.0, d0 / max(d0 - d1, 1e-12)))
+                                cur.append(p0_q + t_cut * (p1_q - p0_q))
+                                if len(cur) >= 2:
+                                    nxt_ps.append(np.asarray(cur, np.float64))
+                                cur = []
+                        elif d1 > 1e-6:
+                            t_cut = max(0.0, min(1.0, -d0 / max(d1 - d0, 1e-12)))
+                            cur = [p0_q + t_cut * (p1_q - p0_q), p1_q]
+                    if len(cur) >= 2:
+                        nxt_ps.append(np.asarray(cur, np.float64))
+                out_ps = nxt_ps
+                if not out_ps:
+                    break
+            return out_ps
+
         for look, w, line in lines:
             for piece in [q for p0 in clip_polyline(line, *exact)
-                          for q in (_sheet_pieces(p0, line, sheet.get(i)) if look.get("deck") else (p0,))]:
+                          for q in (_sheet_pieces(p0, line, sheet.get(i)) if look.get("deck")
+                                    else (_trim_to_deck_ends(p0) if deck_end_planes and look.get("m") != DECK_WALK["m"] else (p0,)))]:
                 for c in split((densify(piece) if i in unioned else _deck_rows(piece, shp))
                                if look.get("deck") else densify(simplify(piece, ztol=SIMPLIFY_Z_M))):
                     if len(c) >= 2:

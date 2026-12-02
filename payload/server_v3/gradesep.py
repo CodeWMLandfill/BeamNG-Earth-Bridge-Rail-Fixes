@@ -247,6 +247,135 @@ def _rows(frame, lays):
                                    for f in lays], NEAR_M)
 
 
+def _sea_floor_blocked_tunnels(md, frame, pts, starts, kinds, halves, groups, lays, row_layer, row, keep):
+    """Keep short mapped road tunnels as tunnels when every crossing road over them is an unraisable
+    highway near sea level whose deck cannot reach 6 m headroom above the sea-level underpass floor."""
+    import math
+    import seatiles
+    tun_idx = np.flatnonzero((kinds == 3) & keep)
+    if not len(tun_idx):
+        return keep
+    road_idx = np.flatnonzero(kinds == 0)
+    if not len(road_idx):
+        return keep
+    floor_m = seatiles.SEA_E + 0.5
+    min_clear_m = 6.0
+    deck_depth_m = 1.5
+    fixed_cls = {"motorway", "trunk"}
+    fixed_mask = np.zeros(len(road_idx), bool)
+    for k_i, r_i in enumerate(road_idx):
+        gi = int(groups[r_i])
+        f_r = lays[int(row_layer[gi])]
+        i_r = int(row[gi])
+        cls_col = f_r.attrs.get("class")
+        if cls_col is None or str(cls_col[i_r]) not in fixed_cls:
+            continue
+        sub_r = f_r.rules.get("subclass") if hasattr(f_r, "rules") else None
+        if sub_r is not None and len(sub_r.feature):
+            vals = sub_r.value[sub_r.feature == i_r]
+            if any(str(v) == "link" for v in vals):
+                continue
+        fixed_mask[k_i] = True
+    fixed_roads = road_idx[fixed_mask]
+    if not len(fixed_roads):
+        return keep
+    cand_pairs = []
+    for t_i in tun_idx:
+        tp = pts[starts[t_i]:starts[t_i + 1]]
+        if len(tp) < 2:
+            continue
+        tlo, thi = tp.min(0) - 2.0, tp.max(0) + 2.0
+        for r_i in fixed_roads:
+            rp = pts[starts[r_i]:starts[r_i + 1]]
+            if len(rp) < 2:
+                continue
+            rlo, rhi = rp.min(0), rp.max(0)
+            if rhi[0] < tlo[0] or rlo[0] > thi[0] or rhi[1] < tlo[1] or rlo[1] > thi[1]:
+                continue
+            a1, a2 = tp[:-1, None, :], tp[1:, None, :]
+            b1, b2 = rp[None, :-1, :], rp[None, 1:, :]
+            da = a2 - a1
+            db = b2 - b1
+            denom = da[..., 0] * db[..., 1] - da[..., 1] * db[..., 0]
+            ab = b1 - a1
+            good = np.abs(denom) > 1e-9
+            safe_d = np.where(good, denom, 1.0)
+            u = (ab[..., 0] * db[..., 1] - ab[..., 1] * db[..., 0]) / safe_d
+            v = (ab[..., 0] * da[..., 1] - ab[..., 1] * da[..., 0]) / safe_d
+            hit = good & (u >= 0.0) & (u <= 1.0) & (v >= 0.0) & (v <= 1.0)
+            if hit.any():
+                ti_s, ri_s = np.argwhere(hit)[0]
+                pt = tp[ti_s] + float(u[ti_s, ri_s]) * (tp[ti_s + 1] - tp[ti_s])
+                la_t = rp[ri_s + 1] - rp[ri_s]
+                tb_v = tp[ti_s + 1] - tp[ti_s]
+                sn = abs(float(tb_v[0] * la_t[1] - tb_v[1] * la_t[0])) / max(
+                    float(np.hypot(*tb_v) * np.hypot(*la_t)), 1e-9)
+                cand_pairs.append((t_i, r_i, pt, max(sn, MIN_SIN)))
+    if not cand_pairs:
+        return keep
+    qpts = []
+    spans = []
+    for t_i, r_i, pt, sn in cand_pairs:
+        h_ot = float(halves[t_i]) + CLEAR_M
+        h_ln = float(halves[r_i])
+        half_span = (h_ot / sn) + (h_ln * abs(math.sqrt(max(0.0, 1.0 - sn * sn)) / sn))
+        half_span = max(half_span, 8.0)
+        rp = pts[starts[r_i]:starts[r_i + 1]]
+        s_r = np.r_[0.0, np.cumsum(np.hypot(*np.diff(rp, axis=0).T))]
+        d_p = np.hypot(*(rp - pt).T)
+        sc = float(s_r[int(np.argmin(d_p))])
+        e0 = np.array([np.interp(max(0.0, sc - half_span), s_r, rp[:, 0]),
+                       np.interp(max(0.0, sc - half_span), s_r, rp[:, 1])])
+        e1 = np.array([np.interp(min(s_r[-1], sc + half_span), s_r, rp[:, 0]),
+                       np.interp(min(s_r[-1], sc + half_span), s_r, rp[:, 1])])
+        spans.append((t_i, half_span, len(qpts)))
+        qpts.extend([pt, e0, e1])
+    qarr = np.asarray(qpts, np.float64)
+    try:
+        la_q, lo_q, _ = frame.enu_to_geodetic(qarr[:, 0], qarr[:, 1], 0.0)
+        z_q = np.asarray(_dem(md).sample(np.asarray(la_q), np.asarray(lo_q), DEM_ZOOM), np.float64).reshape(-1)
+    except Exception:
+        return keep
+    by_t = {}
+    for t_i, half_span, q0 in spans:
+        zu, z0, z1 = float(z_q[q0]), float(z_q[q0 + 1]), float(z_q[q0 + 2])
+        if not (np.isfinite(zu) and np.isfinite(z0) and np.isfinite(z1)):
+            by_t[t_i] = False
+            continue
+        max_deck = 0.5 * (z0 + z1) + 0.06 * min(half_span, 20.0)
+        blocked = (zu >= floor_m) and ((max_deck - deck_depth_m) < (floor_m + min_clear_m - 0.5))
+        by_t[t_i] = by_t.get(t_i, True) and blocked
+    out_keep = keep.copy()
+    for t_i, is_blk in by_t.items():
+        if is_blk:
+            out_keep[t_i] = False
+    return out_keep
+
+
+def _drop_collinear_portal_bridges(cand, smp, pts, starts, kinds):
+    """Drop how==1 candidates where a ground road meets a short tunnel's portal end-to-end colinearly."""
+    if not len(cand):
+        return cand, smp
+    drop = np.zeros(len(cand), bool)
+    for k in range(len(cand)):
+        if float(cand[k, 5]) != 1.0:
+            continue
+        if float(cand[k, 4]) >= MIN_SIN:
+            continue
+        ln, ot = int(cand[k, 0]), int(cand[k, 1])
+        s_ln, s_ot = float(cand[k, 2]), float(cand[k, 3])
+        p_ln = pts[starts[ln]:starts[ln + 1]]
+        p_ot = pts[starts[ot]:starts[ot + 1]]
+        l_ln = float(np.sum(np.hypot(*np.diff(p_ln, axis=0).T))) if len(p_ln) >= 2 else 0.0
+        l_ot = float(np.sum(np.hypot(*np.diff(p_ot, axis=0).T))) if len(p_ot) >= 2 else 0.0
+        if min(s_ln, max(0.0, l_ln - s_ln)) <= END_M and min(s_ot, max(0.0, l_ot - s_ot)) <= END_M:
+            drop[k] = True
+    if not drop.any():
+        return cand, smp
+    keep = ~drop
+    return cand[keep], smp.reshape(-1, 8, 2)[keep].reshape(-1, 2)
+
+
 def _spans(md, key, feats):
     if feats is None or not len(feats) or "subtype" not in feats.attrs:
         return {}
@@ -287,6 +416,8 @@ def _spans(md, key, feats):
             return {}
         if racedig.ON:
             keep &= ~_under_raceways(frame, lays, pts, starts, kinds)
+        if keep.any():
+            keep = _sea_floor_blocked_tunnels(md, frame, pts, starts, kinds, halves, groups, lays, row_layer, row, keep)
         if not keep.all():
             pts = pts[np.repeat(keep, np.diff(starts))]
             starts = np.r_[0, np.cumsum(np.diff(starts)[keep])].astype(np.int64)
@@ -300,6 +431,7 @@ def _spans(md, key, feats):
     if not ON and len(cand):        # (tunnels only: the lines over a short tunnel, how 1; only those were tried)
         one = cand[:, 5] == 1.0
         cand, smp = cand[one], smp.reshape(-1, 8, 2)[one].reshape(-1, 2)
+    cand, smp = _drop_collinear_portal_bridges(cand, smp, pts, starts, kinds)
     oi_l, oa_l, ob_l = oi.tolist(), oa.tolist(), ob.tolist()
     out, why = {}, []                   # (why: (row, from, to, how) for probes, feats._gradesep_why)
 

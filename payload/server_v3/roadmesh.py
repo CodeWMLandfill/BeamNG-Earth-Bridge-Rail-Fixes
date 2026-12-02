@@ -5768,6 +5768,9 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
             if all((int(qt_all[ti_p, vi_p, 0]), int(qt_all[ti_p, vi_p, 1]), int(qt_all[ti_p, vi_p, 2])) in pier_v_keys for vi_p in range(3)):
                 pier_mask[ti_p] = True
     pp, tt, uu, mm = _weld_parapets_to_tops(pp, tt, uu, mm, top, side, pier_mask=pier_mask)
+    if not shells.ON:
+        tt, mm = _dedup_coplanar_upward_tris(pp, tt, mm, top)
+        tt, mm = _dedup_coplanar_upward_tris(pp, tt, mm, side)
     return pp, tt, uu, mats, mm
 
 
