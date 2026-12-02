@@ -782,9 +782,9 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                         q_pts.append(q)
                         q_rows.append(si)
             if oth_p is not None:
-                if (port_c[0] and sv_i < 10.0) or (port_c[1] and (tot_len - sv_i) < 10.0):
+                if (port_c[0] and sv_i < 8.0) or (port_c[1] and (tot_len - sv_i) < 8.0):
                     continue
-                for off in (-0.72 * hr_i, 0.0, 0.72 * hl_i):
+                for off in (-hr_i, -0.5 * hr_i, 0.0, 0.5 * hl_i, hl_i):
                     q = xy_s[si] + left[si] * off
                     if not oth_p.clear(q, None, 0.0):
                         q_pts.append(q)
@@ -792,7 +792,11 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
         if not q_pts:
             continue
         try:
-            g_q = np.asarray(tunnels._ground(np.vstack(q_pts)), np.float64)
+            pts_q = np.vstack(q_pts)
+            g_q = np.asarray(tunnels._ground(pts_q), np.float64)
+            if getattr(tunnels, "stage", None) is not None and getattr(tunnels, "_stage_ground", None) is not None:
+                gs_q = np.asarray(tunnels._stage_ground(pts_q), np.float64)
+                g_q = np.where(np.isfinite(gs_q), np.minimum(g_q, gs_q), g_q)
         except Exception:
             continue
         samp_gmin = np.full(nsamp, np.inf, np.float64)
@@ -847,7 +851,7 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
             continue
         cap_s = s_q[capped_mask]
         near_cap = np.array([float(np.min(np.abs(cap_s - float(sv)))) <= 8.0 for sv in s_c], dtype=bool)
-        min_port_len = max(12.0, 2.35 * (2.0 * max_lat))
+        min_port_len = 8.0
         if port_c[0]:
             near_cap[s_c < min_port_len] = False
             near_cap[0] = False

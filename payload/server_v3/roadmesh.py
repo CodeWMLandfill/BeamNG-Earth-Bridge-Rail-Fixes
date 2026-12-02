@@ -904,7 +904,7 @@ def _pad_without_ground(p, t, uv, material, origin, ground, centre):
     return p[used], inverse.reshape(-1, 3), uv[used], material
 
 
-def trim_overlaps(rb, context=(), shared=None, coplanar=False):
+def trim_overlaps(rb, context=(), shared=None, coplanar=False, min_dz=None):
     """The deck ribbons rb ([(ribbon, chunk)]: ribbons()' (left, right, v, m, layer, z) of "fixed" decks) with each
     edge pulled in where another deck (rb's or the context's, the decks around the tile: the same trim in every tile)
     overlaps it in plan at a height TRIM_DZ apart: both end halfway between their centre lines (a gore; a parapet on the
@@ -952,8 +952,9 @@ def trim_overlaps(rb, context=(), shared=None, coplanar=False):
     args = (np.ascontiguousarray(np.concatenate(lefts)), np.ascontiguousarray(np.concatenate(rights)),
             np.ascontiguousarray(np.concatenate(zs)), np.r_[0, np.cumsum(lens)].astype(np.int64),
             np.array(oid, np.int64), np.array(gid, np.int64), np.array(sh, bool), np.array(targets, np.int64))
+    dz_lo = float(TRIM_DZ[0]) if min_dz is None else float(min_dz)
     tl_all, tr_all = fast._ef.deck_trim_overlaps(*args, np.array(
-        [TRIM_DZ[0], TRIM_DZ[1], TRIM_GAP_M, 1.0 if shared else 0.0, TRIM_ALONG_COS], np.float64))
+        [dz_lo, TRIM_DZ[1], TRIM_GAP_M, 1.0 if shared else 0.0, TRIM_ALONG_COS], np.float64))
     # (keep_edges: a tunnel's floor inside its own tube, roads._tunnel_chunks, is not pulled in under another deck
     # over it: its tube is built at the floor's whole width, and the pulled-in edge stood 0.25-0.5 m off its own tube's
     # shoulder under a floor 3.3 m over it at Bergen's Lovstakk junctions, a crack along the lanes; t1k)
@@ -2060,145 +2061,415 @@ def _subdivide_marks_on_deck_kinks(P, UV, T, M, RI, fixed, mats, cell=2.0):
     return P_out, UV_out, T, M, RI, fixed
 
 
-def _marks_on_decks(P, T, M, mats, fixed, cell=2.0):
+def _ctx_deck_tris(ctx, junctions=None):
+    """Extract upward fixed base-deck triangles (A, B, C) from roadmesh context ribbons."""
+    if not ctx:
+        return None
+    jfs = junctions or {}
+    As, Bs, Cs = [], [], []
+    for r_c, c_c in ctx:
+        l_d, r_d, _vd, m_d, ly_d, fz_d = r_c
+        if fz_d is None or ly_d != "base" or c_c.get("tunnel") or len(l_d) < 2:
+            continue
+        if overlay_material(m_d) or ("sidewalk" in str(m_d).lower()):
+            continue
+        skin_c = DECK_SKIN + (NOSLAB_LIFT if c_c.get("noslab") else 0.0)
+        af = jfs.get(c_c.get("fid"))
+        has_at = af is not None and callable(getattr(af, "at", None))
+        bk = _bank_rows(c_c, len(l_d)) if not has_at else None
+        if has_at:
+            zl = af.at(l_d) + LIFT["base"] + skin_c
+            zr = af.at(r_d) + LIFT["base"] + skin_c
+        elif bk is not None:
+            z_d = np.asarray(fz_d, np.float64)
+            zl = tilted(l_d, r_d, z_d, bk, l_d) + LIFT["base"] + skin_c
+            zr = tilted(l_d, r_d, z_d, bk, r_d) + LIFT["base"] + skin_c
+        else:
+            zl = zr = np.asarray(fz_d, np.float64) + LIFT["base"] + skin_c
+        p_l = np.c_[np.asarray(l_d, np.float64)[:, :2], zl]
+        p_r = np.c_[np.asarray(r_d, np.float64)[:, :2], zr]
+        for a0, b0, c0 in ((p_l[:-1], p_l[1:], p_r[1:]), (p_l[:-1], p_r[1:], p_r[:-1])):
+            nrm = np.cross(b0 - a0, c0 - a0)
+            flip = nrm[:, 2] < 0.0
+            a_u, b_u, c_u = a0.copy(), b0.copy(), c0.copy()
+            if flip.any():
+                b_u[flip], c_u[flip] = c0[flip], b0[flip]
+            As.append(a_u)
+            Bs.append(b_u)
+            Cs.append(c_u)
+    if not As:
+        return None
+    return np.concatenate(As), np.concatenate(Bs), np.concatenate(Cs)
+
+
+def _build_deck_grid(A, Bv, C, cell=2.0, pad=1.45):
+    """Build spatial hash grid mapping 2D cells to padded upward deck triangles."""
+    lo = np.floor((np.minimum(np.minimum(A, Bv), C)[:, :2] - pad) / cell).astype(np.int64)
+    hi = np.floor((np.maximum(np.maximum(A, Bv), C)[:, :2] + pad) / cell).astype(np.int64)
+    grid = {}
+    for t in range(len(A)):
+        for gx in range(lo[t, 0], hi[t, 0] + 1):
+            for gy in range(lo[t, 1], hi[t, 1] + 1):
+                grid.setdefault((gx, gy), []).append(t)
+    return grid
+
+
+def _pts_conflict_with_decks(pts, A, Bv, C, grid, cell=2.0, strict_v=True):
+    """True if any 3D query point lies inside a deck slab with conflicting z or stepped within 1.45 m of a deck edge."""
+    for qpt in pts:
+        vx, vy, vz = float(qpt[0]), float(qpt[1]), float(qpt[2])
+        qcand = grid.get((int(np.floor(vx / cell)), int(np.floor(vy / cell))))
+        if not qcand:
+            continue
+        qc = np.asarray(qcand)
+        qa, qb, qcc = A[qc], Bv[qc], C[qc]
+        vd = (qb[:, 1] - qcc[:, 1]) * (qa[:, 0] - qcc[:, 0]) + (qcc[:, 0] - qb[:, 0]) * (qa[:, 1] - qcc[:, 1])
+        vok = np.abs(vd) > 1e-12
+        vdd = np.where(vok, vd, 1.0)
+        vl1 = ((qb[:, 1] - qcc[:, 1]) * (vx - qcc[:, 0]) + (qcc[:, 0] - qb[:, 0]) * (vy - qcc[:, 1])) / vdd
+        vl2 = ((qcc[:, 1] - qa[:, 1]) * (vx - qcc[:, 0]) + (qa[:, 0] - qcc[:, 0]) * (vy - qcc[:, 1])) / vdd
+        vl3 = 1.0 - vl1 - vl2
+        vin = vok & (vl1 >= -0.01) & (vl2 >= -0.01) & (vl3 >= -0.01)
+        if vin.any():
+            vdz = vz - (vl1 * qa[:, 2] + vl2 * qb[:, 2] + vl3 * qcc[:, 2])[vin]
+            hit_v = ((vdz >= -0.35) & (vdz <= 0.55)) if strict_v else ((vdz >= -0.35) & (vdz <= 0.55) & ((vdz < -0.015) | (vdz > 0.045)))
+            if hit_v.any():
+                return True
+        e0 = np.stack([qa, qb, qcc], axis=1)
+        e1 = np.stack([qb, qcc, qa], axis=1)
+        eab = e1[:, :, :2] - e0[:, :, :2]
+        el2 = np.maximum((eab * eab).sum(axis=2), 1e-12)
+        et = np.clip(((qpt[:2] - e0[:, :, :2]) * eab).sum(axis=2) / el2, 0.0, 1.0)
+        ep = e0[:, :, :2] + et[:, :, None] * eab
+        d_seg = dnp.hypot(ep[:, :, 0] - vx, ep[:, :, 1] - vy)
+        ez = e0[:, :, 2] + et * (e1[:, :, 2] - e0[:, :, 2])
+        near_e = d_seg <= 1.45
+        if near_e.any():
+            dz_e = vz - ez[near_e]
+            d_hit = d_seg[near_e]
+            if ((dz_e > 0.17) & (dz_e <= 0.55) & (d_hit <= 1.15)).any() or ((dz_e < -0.015) & (dz_e >= -0.35)).any():
+                return True
+    return False
+
+
+def _deck_slab_tris(P, T, M, FX, mats, rbc, ctx=(), junctions=None, wing_skin=False):
+    """Collect upward deck slab top triangles (including MEDIAN_JOIN_M and PARAPET_W shelves) in frame ENU."""
+    m_arr = np.asarray(M, np.int64)
+    mark = np.array([LAYERS_OF_MAT.get(m) == {"mark"} or layer_of({"m": m}) == "mark" for m in mats], bool)[m_arr]
+    no_bt = np.array([overlay_material(m) or ("sidewalk" in str(m).lower()) for m in mats], bool)[m_arr]
+    bt = ~mark & ~no_bt & FX
+    parts_a, parts_b, parts_c = [], [], []
+    if bt.any():
+        B, _ = _dedup_coplanar_upward_tris(P, T[bt], np.zeros(int(bt.sum()), np.int64), 0)
+        if len(B):
+            parts_a.append(P[B[:, 0]])
+            parts_b.append(P[B[:, 1]])
+            parts_c.append(P[B[:, 2]])
+    ctx_abc = _ctx_deck_tris(ctx, junctions=junctions) if ctx else None
+    if ctx_abc is not None:
+        parts_a.append(ctx_abc[0])
+        parts_b.append(ctx_abc[1])
+        parts_c.append(ctx_abc[2])
+    rb_dk = [
+        (r, c) for r, c in rbc
+        if r[5] is not None and r[4] == "base" and not c.get("tunnel") and not c.get("surface_ref") and len(r[0]) >= 2
+    ]
+    ctx_dk = [
+        (r, c) for r, c in ctx
+        if r[5] is not None and r[4] == "base" and not c.get("tunnel") and not c.get("surface_ref") and len(r[0]) >= 2
+    ]
+    dk_rb = rb_dk + ctx_dk
+    if dk_rb:
+        rb_meds = (
+            _median_gaps(rb_dk, dk_rb, skip={n for n, (_r, c) in enumerate(rb_dk) if c.get("rch")})
+            if rb_dk
+            else []
+        )
+        meds = list(rb_meds) + [None] * len(ctx_dk)
+        jfs = junctions or {}
+        for n, ((l_d, r_d, v_d, _m_d, _ly_d, fz_d), c_d) in enumerate(dk_rb):
+            k = len(l_d)
+            lat = l_d - r_d
+            u = lat / np.maximum(dnp.hypot(lat[:, 0], lat[:, 1]), 1e-9)[:, None]
+            sl, sr = _sheet_reach(c_d, l_d, r_d)
+            rl, rr, _cl, _cr, _nl, _nr = _slab_reach(c_d, v_d, meds[n], sl, sr, PARAPET_W, l_d, r_d)
+            rl, rr, _cl, _cr = _cop_reach(c_d, rl, rr, _cl, _cr)
+            el = l_d + u * np.maximum(0.0, _sheet_max(rl, sl))[:, None]
+            er = r_d - u * np.maximum(0.0, _sheet_max(rr, sr))[:, None]
+            z_d = np.asarray(fz_d, np.float64)
+            af = jfs.get(c_d.get("fid"))
+            has_at = af is not None and callable(getattr(af, "at", None))
+            bk = _bank_rows(c_d, k) if not has_at else None
+            if has_at:
+                zl, zr, z_lc, z_rc = af.at(el), af.at(er), af.at(l_d), af.at(r_d)
+            elif bk is not None:
+                zl, zr, z_lc, z_rc = (
+                    tilted(l_d, r_d, z_d, bk, el), tilted(l_d, r_d, z_d, bk, er),
+                    tilted(l_d, r_d, z_d, bk, l_d), tilted(l_d, r_d, z_d, bk, r_d),
+                )
+            else:
+                zl = zr = z_lc = z_rc = z_d
+            if wing_skin:
+                w_off = LIFT["base"] + DECK_SKIN + (NOSLAB_LIFT if c_d.get("noslab") else 0.0)
+                zl, zr, z_lc, z_rc = zl + w_off, zr + w_off, z_lc + w_off, z_rc + w_off
+            El3, Er3, L3, R3 = np.c_[el, zl], np.c_[er, zr], np.c_[l_d, z_lc], np.c_[r_d, z_rc]
+            for outer, inner in ((El3, L3), (R3, Er3)):
+                parts_a.extend((outer[:-1], outer[:-1]))
+                parts_b.extend((inner[:-1], inner[1:]))
+                parts_c.extend((inner[1:], outer[1:]))
+    if not parts_a:
+        return None
+    return np.concatenate(parts_a), np.concatenate(parts_b), np.concatenate(parts_c)
+
+
+def _clip_tris_under_slabs(P, UV, T, M, cand_mask, A_sl, B_sl, C_sl, aux_tri=(), uvs2=None):
+    """Subdivide and drop candidate triangles whose centroid lies 0.018..0.35 m below any upward deck slab."""
+    if not len(T) or not np.any(cand_mask):
+        return P, UV, T, M, aux_tri, uvs2
+    grid_sl = _build_deck_grid(A_sl, B_sl, C_sl, cell=2.0, pad=0.05)
+
+    def _buried_mask(pts3):
+        hit = np.zeros(len(pts3), dtype=bool)
+        for pi in range(len(pts3)):
+            vx, vy, vz = float(pts3[pi, 0]), float(pts3[pi, 1]), float(pts3[pi, 2])
+            cand = grid_sl.get((int(math.floor(vx / 2.0)), int(math.floor(vy / 2.0))))
+            if not cand:
+                continue
+            c = np.asarray(cand, np.int64)
+            a, b, cc = A_sl[c], B_sl[c], C_sl[c]
+            d = (b[:, 1] - cc[:, 1]) * (a[:, 0] - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (a[:, 1] - cc[:, 1])
+            ok = np.abs(d) > 1e-12
+            dd = np.where(ok, d, 1.0)
+            l1 = ((b[:, 1] - cc[:, 1]) * (vx - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (vy - cc[:, 1])) / dd
+            l2 = ((cc[:, 1] - a[:, 1]) * (vx - cc[:, 0]) + (a[:, 0] - cc[:, 0]) * (vy - cc[:, 1])) / dd
+            l3 = 1.0 - l1 - l2
+            inside = ok & (l1 >= -1e-4) & (l2 >= -1e-4) & (l3 >= -1e-4)
+            if not inside.any():
+                continue
+            dz = (l1 * a[:, 2] + l2 * b[:, 2] + l3 * cc[:, 2])[inside] - vz
+            if ((dz > 0.018) & (dz <= 0.35)).any():
+                hit[pi] = True
+        return hit
+
+    tv0 = P[T]
+    x_lo = np.floor(tv0[:, :, 0].min(axis=1) / 2.0).astype(np.int64)
+    x_hi = np.floor(tv0[:, :, 0].max(axis=1) / 2.0).astype(np.int64)
+    y_lo = np.floor(tv0[:, :, 1].min(axis=1) / 2.0).astype(np.int64)
+    y_hi = np.floor(tv0[:, :, 1].max(axis=1) / 2.0).astype(np.int64)
+    touch = np.zeros(len(T), dtype=bool)
+    for ti in np.flatnonzero(cand_mask).tolist():
+        if (x_hi[ti] - x_lo[ti]) > 32 or (y_hi[ti] - y_lo[ti]) > 32:
+            touch[ti] = True
+            continue
+        for gx in range(int(x_lo[ti]), int(x_hi[ti]) + 1):
+            for gy in range(int(y_lo[ti]), int(y_hi[ti]) + 1):
+                if (gx, gy) in grid_sl:
+                    touch[ti] = True
+                    break
+            if touch[ti]:
+                break
+    if not touch.any():
+        return P, UV, T, M, aux_tri, uvs2
+    safe_idx = np.flatnonzero(~touch)
+    cand_T, cand_M = T[touch], M[touch]
+    cand_aux = [arr[touch] for arr in aux_tri]
+    fP, fUV = P.copy(), UV.copy()
+    fUV2 = uvs2.copy() if uvs2 is not None else None
+    for _pass in range(2):
+        if not len(cand_T):
+            break
+        uverts = np.unique(cand_T.ravel())
+        vhit = np.zeros(len(fP), dtype=bool)
+        vhit[uverts] = _buried_mask(fP[uverts])
+        tv_c = fP[cand_T]
+        chit = _buried_mask(tv_c.mean(axis=1))
+        nh = vhit[cand_T].sum(axis=1) + chit.astype(np.int64)
+        straddle = (nh > 0) & (nh < 4)
+        if not straddle.any():
+            break
+        d01 = tv_c[:, 0, :2] - tv_c[:, 1, :2]
+        d12 = tv_c[:, 1, :2] - tv_c[:, 2, :2]
+        d20 = tv_c[:, 2, :2] - tv_c[:, 0, :2]
+        e01, e12, e20 = (d01 * d01).sum(1), (d12 * d12).sum(1), (d20 * d20).sum(1)
+        need = straddle & (np.maximum(e01, np.maximum(e12, e20)) > 0.40)
+        if not need.any():
+            break
+        sub, m_sub = cand_T[need], cand_M[need]
+        which = np.argmax(np.c_[e01[need], e12[need], e20[need]], axis=1)
+        rr = np.arange(len(sub))
+        a, b, c_v = sub[rr, which], sub[rr, (which + 1) % 3], sub[rr, (which + 2) % 3]
+        m_idx = len(fP) + rr
+        fP = np.vstack([fP, 0.5 * (fP[a] + fP[b])])
+        fUV = np.vstack([fUV, 0.5 * (fUV[a] + fUV[b])])
+        if fUV2 is not None:
+            fUV2 = np.vstack([fUV2, 0.5 * (fUV2[a] + fUV2[b])])
+        cand_T = np.vstack([cand_T[~need], np.c_[a, m_idx, c_v], np.c_[m_idx, b, c_v]])
+        cand_M = np.concatenate([cand_M[~need], m_sub, m_sub])
+        cand_aux = [np.concatenate([arr[~need], arr[need], arr[need]]) for arr in cand_aux]
+    if len(cand_T):
+        keep_c = ~_buried_mask(fP[cand_T].mean(axis=1))
+        cand_T, cand_M = cand_T[keep_c], cand_M[keep_c]
+        cand_aux = [arr[keep_c] for arr in cand_aux]
+    T_out = np.vstack([T[safe_idx], cand_T]) if len(cand_T) else T[safe_idx]
+    M_out = np.concatenate([M[safe_idx], cand_M]) if len(cand_T) else M[safe_idx]
+    aux_out = [
+        (np.concatenate([arr[safe_idx], carr]) if len(cand_T) else arr[safe_idx])
+        for arr, carr in zip(aux_tri, cand_aux)
+    ]
+    return fP, fUV, T_out, M_out, aux_out, fUV2
+
+
+def _trim_ground_under_deck_slabs(P, UV, T, M, RI, FX, mats, rbc, ctx=(), junctions=None, slab_tris=None):
+    """Clip and drop road/mark sub-triangles buried 0.018..0.35 m below any higher non-tunnel deck slab."""
+    if not len(T):
+        return P, UV, T, M, RI, FX
+    if slab_tris is None:
+        slab_tris = _deck_slab_tris(P, T, M, FX, mats, rbc, ctx=ctx, junctions=junctions)
+    if slab_tris is None:
+        return P, UV, T, M, RI, FX
+    m_arr = np.asarray(M, np.int64)
+    no_bt = np.array([overlay_material(m) or ("sidewalk" in str(m).lower()) for m in mats], bool)[m_arr]
+    cand_mask = ~no_bt
+    if not cand_mask.any():
+        return P, UV, T, M, RI, FX
+    P, UV, T, M, (RI, FX), _uv2 = _clip_tris_under_slabs(
+        P, UV, T, M, cand_mask, slab_tris[0], slab_tris[1], slab_tris[2], aux_tri=(RI, FX)
+    )
+    return P, UV, T, M, RI, FX
+
+
+def _marks_on_decks(P, T, M, mats, fixed, cell=2.0, ctx=(), junctions=None, ot_abc=None):
     """The markings on decks (triangles on fixed heights in a material only ever drawn in the "mark" layer) put on the
     deck surface drawn under them (fixed base triangles: the deck asphalt, retriangulated over a junction by
     _junction_surfaces), its height there + LIFT["mark"]; a marking triangle with a point off the deck surface (a line
-    past a deck's end) left out, and draped ground markings conflicting within [-0.32, +0.55] m of a deck edge suppressed.
+    past a deck's end) left out, and draped ground markings conflicting within [-0.35, +0.55] m of a deck edge suppressed.
     (P, T, M, the triangles kept or None)."""
-    if not len(T) or not fixed.any():
+    ctx_abc = _ctx_deck_tris(ctx, junctions=junctions) if ctx else None
+    if not len(T) or (not fixed.any() and ctx_abc is None and ot_abc is None):
         return P, T, M, None
     mark = np.array([LAYERS_OF_MAT.get(m) == {"mark"} or layer_of({"m": m}) == "mark" for m in mats], bool)[np.asarray(M, np.int64)]
     ot = mark & fixed
     dr_m = mark & ~fixed
     no_bt = np.array([overlay_material(m) or ("sidewalk" in str(m).lower()) for m in mats], bool)[np.asarray(M, np.int64)]
     bt = ~mark & ~no_bt & fixed
-    if not (ot.any() or dr_m.any()) or not bt.any():
+    if not (ot.any() or dr_m.any()) or (not bt.any() and ctx_abc is None and ot_abc is None):
         return P, T, M, None
-    B, _ = _dedup_coplanar_upward_tris(P, T[bt], np.zeros(int(bt.sum()), np.int64), 0)
-    if not len(B):
+    parts_a, parts_b, parts_c = [], [], []
+    if bt.any():
+        B, _ = _dedup_coplanar_upward_tris(P, T[bt], np.zeros(int(bt.sum()), np.int64), 0)
+        if len(B):
+            parts_a.append(P[B[:, 0]])
+            parts_b.append(P[B[:, 1]])
+            parts_c.append(P[B[:, 2]])
+    if ctx_abc is not None:
+        parts_a.append(ctx_abc[0])
+        parts_b.append(ctx_abc[1])
+        parts_c.append(ctx_abc[2])
+    if not parts_a and ot_abc is None:
         return P, T, M, None
-    A, Bv, C = P[B[:, 0]], P[B[:, 1]], P[B[:, 2]]
-    lo = np.floor((np.minimum(np.minimum(A, Bv), C)[:, :2] - 1.15) / cell).astype(np.int64)
-    hi = np.floor((np.maximum(np.maximum(A, Bv), C)[:, :2] + 1.15) / cell).astype(np.int64)
-    grid = {}
-    for t in range(len(B)):
-        for gx in range(lo[t, 0], hi[t, 0] + 1):
-            for gy in range(lo[t, 1], hi[t, 1] + 1):
-                grid.setdefault((gx, gy), []).append(t)
+    A = Bv = C = grid = None
+    if parts_a:
+        A, Bv, C = np.concatenate(parts_a), np.concatenate(parts_b), np.concatenate(parts_c)
+        grid = _build_deck_grid(A, Bv, C, cell=cell, pad=1.45)
     P = P.copy()
     keep = np.ones(len(T), bool)
     if ot.any():
-        hit = np.zeros(len(P), bool)
-        for v in np.unique(T[ot].ravel()).tolist():
-            x, y = float(P[v, 0]), float(P[v, 1])
-            cand = grid.get((int(np.floor(x / cell)), int(np.floor(y / cell))))
-            if not cand:
-                continue
-            c = np.asarray(cand)
-            a, b, cc = A[c], Bv[c], C[c]
-            d = (b[:, 1] - cc[:, 1]) * (a[:, 0] - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (a[:, 1] - cc[:, 1])
-            ok = np.abs(d) > 1e-12
-            dd = np.where(ok, d, 1.0)
-            l1 = ((b[:, 1] - cc[:, 1]) * (x - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (y - cc[:, 1])) / dd
-            l2 = ((cc[:, 1] - a[:, 1]) * (x - cc[:, 0]) + (a[:, 0] - cc[:, 0]) * (y - cc[:, 1])) / dd
-            l3 = 1.0 - l1 - l2
-            inside = ok & (l1 >= -1e-6) & (l2 >= -1e-6) & (l3 >= -1e-6)
-            if not inside.any():
-                continue
-            z = (l1 * a[:, 2] + l2 * b[:, 2] + l3 * cc[:, 2])[inside]
-            P[v, 2] = z[np.argmin(np.abs(z - P[v, 2]))] + LIFT["mark"]     # (the deck nearest its own height)
-            hit[v] = True
-        keep &= ~ot | hit[T].all(1)     # (a triangle reaching past the deck's edge or end left out whole)
-        for ti in np.flatnonzero(ot & keep).tolist():
-            mc = P[T[ti]].mean(axis=0)
-            cand = grid.get((int(np.floor(mc[0] / cell)), int(np.floor(mc[1] / cell))))
-            if not cand:
-                keep[ti] = False
-                continue
-            c = np.asarray(cand)
-            a, b, cc = A[c], Bv[c], C[c]
-            d = (b[:, 1] - cc[:, 1]) * (a[:, 0] - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (a[:, 1] - cc[:, 1])
-            ok = np.abs(d) > 1e-12
-            dd = np.where(ok, d, 1.0)
-            l1 = ((b[:, 1] - cc[:, 1]) * (mc[0] - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (mc[1] - cc[:, 1])) / dd
-            l2 = ((cc[:, 1] - a[:, 1]) * (mc[0] - cc[:, 0]) + (a[:, 0] - cc[:, 0]) * (mc[1] - cc[:, 1])) / dd
-            l3 = 1.0 - l1 - l2
-            inside = ok & (l1 >= -1e-5) & (l2 >= -1e-5) & (l3 >= -1e-5)
-            if not inside.any():
-                keep[ti] = False
-                continue
-            zc_bt = (l1 * a[:, 2] + l2 * b[:, 2] + l3 * cc[:, 2])[inside]
-            dz_c = float(mc[2]) - float(zc_bt[np.argmin(np.abs(zc_bt - mc[2]))])
-            if dz_c < -0.012 or dz_c > 0.048:
-                keep[ti] = False
-    if dr_m.any():
-        B_cens = (A + Bv + C) / 3.0
+        if ot_abc is not None:
+            A_ot, B_ot, C_ot = ot_abc
+            ot_grid = _build_deck_grid(A_ot, B_ot, C_ot, cell=cell, pad=1.45)
+        elif A is not None:
+            A_ot, B_ot, C_ot, ot_grid = A, Bv, C, grid
+        else:
+            A_ot = B_ot = C_ot = ot_grid = None
+        if ot_grid is None:
+            keep &= ~ot
+        else:
+            hit = np.zeros(len(P), bool)
+            for v in np.unique(T[ot].ravel()).tolist():
+                x, y = float(P[v, 0]), float(P[v, 1])
+                cand = ot_grid.get((int(np.floor(x / cell)), int(np.floor(y / cell))))
+                if not cand:
+                    continue
+                c = np.asarray(cand)
+                a, b, cc = A_ot[c], B_ot[c], C_ot[c]
+                d = (b[:, 1] - cc[:, 1]) * (a[:, 0] - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (a[:, 1] - cc[:, 1])
+                ok = np.abs(d) > 1e-12
+                dd = np.where(ok, d, 1.0)
+                l1 = ((b[:, 1] - cc[:, 1]) * (x - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (y - cc[:, 1])) / dd
+                l2 = ((cc[:, 1] - a[:, 1]) * (x - cc[:, 0]) + (a[:, 0] - cc[:, 0]) * (y - cc[:, 1])) / dd
+                l3 = 1.0 - l1 - l2
+                inside = ok & (l1 >= -1e-6) & (l2 >= -1e-6) & (l3 >= -1e-6)
+                if not inside.any():
+                    continue
+                z = (l1 * a[:, 2] + l2 * b[:, 2] + l3 * cc[:, 2])[inside]
+                P[v, 2] = z[np.argmin(np.abs(z - P[v, 2]))] + LIFT["mark"]     # (the deck nearest its own height)
+                hit[v] = True
+            keep &= ~ot | hit[T].all(1)     # (a triangle reaching past the deck's edge or end left out whole)
+            for ti in np.flatnonzero(ot & keep).tolist():
+                mc = P[T[ti]].mean(axis=0)
+                cand = ot_grid.get((int(np.floor(mc[0] / cell)), int(np.floor(mc[1] / cell))))
+                if not cand:
+                    keep[ti] = False
+                    continue
+                c = np.asarray(cand)
+                a, b, cc = A_ot[c], B_ot[c], C_ot[c]
+                d = (b[:, 1] - cc[:, 1]) * (a[:, 0] - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (a[:, 1] - cc[:, 1])
+                ok = np.abs(d) > 1e-12
+                dd = np.where(ok, d, 1.0)
+                l1 = ((b[:, 1] - cc[:, 1]) * (mc[0] - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (mc[1] - cc[:, 1])) / dd
+                l2 = ((cc[:, 1] - a[:, 1]) * (mc[0] - cc[:, 0]) + (a[:, 0] - cc[:, 0]) * (mc[1] - cc[:, 1])) / dd
+                l3 = 1.0 - l1 - l2
+                inside = ok & (l1 >= -1e-5) & (l2 >= -1e-5) & (l3 >= -1e-5)
+                if not inside.any():
+                    keep[ti] = False
+                    continue
+                zc_bt = (l1 * a[:, 2] + l2 * b[:, 2] + l3 * cc[:, 2])[inside]
+                dz_c = float(mc[2]) - float(zc_bt[np.argmin(np.abs(zc_bt - mc[2]))])
+                over_dz = zc_bt - float(mc[2])
+                if dz_c < -0.012 or dz_c > 0.048 or ((over_dz > 0.015) & (over_dz <= 0.35)).any():
+                    keep[ti] = False
+    if dr_m.any() and grid is not None:
         for ti in np.flatnonzero(dr_m).tolist():
             tv_m = P[T[ti]]
             mc = tv_m.mean(axis=0)
             cand = grid.get((int(np.floor(mc[0] / cell)), int(np.floor(mc[1] / cell))))
-            if not cand:
-                continue
-            c = np.asarray(cand)
-            a, b, cc = A[c], Bv[c], C[c]
-            d = (b[:, 1] - cc[:, 1]) * (a[:, 0] - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (a[:, 1] - cc[:, 1])
-            ok = np.abs(d) > 1e-12
-            dd = np.where(ok, d, 1.0)
-            l1 = ((b[:, 1] - cc[:, 1]) * (mc[0] - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (mc[1] - cc[:, 1])) / dd
-            l2 = ((cc[:, 1] - a[:, 1]) * (mc[0] - cc[:, 0]) + (a[:, 0] - cc[:, 0]) * (mc[1] - cc[:, 1])) / dd
-            l3 = 1.0 - l1 - l2
-            inside = ok & (l1 >= -0.05) & (l2 >= -0.05) & (l3 >= -0.05)
             conflict = False
-            if inside.any():
-                z_in = (l1 * a[:, 2] + l2 * b[:, 2] + l3 * cc[:, 2])[inside]
-                dz_in = mc[2] - z_in
-                if ((dz_in >= -0.35) & (dz_in <= 0.55) & ((dz_in < -0.008) | (dz_in > 0.045))).any():
-                    conflict = True
+            if cand:
+                c = np.asarray(cand)
+                a, b, cc = A[c], Bv[c], C[c]
+                d = (b[:, 1] - cc[:, 1]) * (a[:, 0] - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (a[:, 1] - cc[:, 1])
+                ok = np.abs(d) > 1e-12
+                dd = np.where(ok, d, 1.0)
+                l1 = ((b[:, 1] - cc[:, 1]) * (mc[0] - cc[:, 0]) + (cc[:, 0] - b[:, 0]) * (mc[1] - cc[:, 1])) / dd
+                l2 = ((cc[:, 1] - a[:, 1]) * (mc[0] - cc[:, 0]) + (a[:, 0] - cc[:, 0]) * (mc[1] - cc[:, 1])) / dd
+                l3 = 1.0 - l1 - l2
+                inside = ok & (l1 >= -0.05) & (l2 >= -0.05) & (l3 >= -0.05)
+                if inside.any():
+                    z_in = (l1 * a[:, 2] + l2 * b[:, 2] + l3 * cc[:, 2])[inside]
+                    dz_in = mc[2] - z_in
+                    if ((dz_in >= -0.35) & (dz_in <= 0.55) & ((dz_in < -0.008) | (dz_in > 0.045))).any():
+                        conflict = True
             if not conflict:
                 max_ev = max(
                     float(dnp.hypot(*(tv_m[1, :2] - tv_m[0, :2]))),
                     float(dnp.hypot(*(tv_m[2, :2] - tv_m[1, :2]))),
                     float(dnp.hypot(*(tv_m[0, :2] - tv_m[2, :2]))),
                 )
-                if max_ev <= 1.55:
-                    for vj in range(3):
-                        vx, vy, vz = float(tv_m[vj, 0]), float(tv_m[vj, 1]), float(tv_m[vj, 2])
-                        vcand = grid.get((int(np.floor(vx / cell)), int(np.floor(vy / cell))))
-                        if not vcand:
-                            continue
-                        vc = np.asarray(vcand)
-                        va, vb, vcc = A[vc], Bv[vc], C[vc]
-                        vd = (vb[:, 1] - vcc[:, 1]) * (va[:, 0] - vcc[:, 0]) + (vcc[:, 0] - vb[:, 0]) * (va[:, 1] - vcc[:, 1])
-                        vok = np.abs(vd) > 1e-12
-                        vdd = np.where(vok, vd, 1.0)
-                        vl1 = ((vb[:, 1] - vcc[:, 1]) * (vx - vcc[:, 0]) + (vcc[:, 0] - vb[:, 0]) * (vy - vcc[:, 1])) / vdd
-                        vl2 = ((vcc[:, 1] - va[:, 1]) * (vx - vcc[:, 0]) + (va[:, 0] - vcc[:, 0]) * (vy - vcc[:, 1])) / vdd
-                        vl3 = 1.0 - vl1 - vl2
-                        vin = vok & (vl1 >= -0.01) & (vl2 >= -0.01) & (vl3 >= -0.01)
-                        if vin.any():
-                            vdz = vz - (vl1 * va[:, 2] + vl2 * vb[:, 2] + vl3 * vcc[:, 2])[vin]
-                            if ((vdz >= -0.35) & (vdz <= 0.55)).any():
-                                conflict = True
-                                break
-            if not conflict:
-                # Check near-edge hillside/shoulder marking triangles sharing a 1 m deck cell with |dz| in (0.18, 0.55] m
-                bc_sub = B_cens[c]
-                for vk in range(4):
-                    qpt = mc if vk == 3 else tv_m[vk]
-                    d_v = np.minimum(
-                        np.minimum(dnp.hypot(a[:, 0] - qpt[0], a[:, 1] - qpt[1]),
-                                   dnp.hypot(b[:, 0] - qpt[0], b[:, 1] - qpt[1])),
-                        np.minimum(dnp.hypot(cc[:, 0] - qpt[0], cc[:, 1] - qpt[1]),
-                                   dnp.hypot(bc_sub[:, 0] - qpt[0], bc_sub[:, 1] - qpt[1])),
-                    )
-                    near_e = d_v <= 1.15
-                    if near_e.any():
-                        z_ref = np.where(dnp.hypot(a[:, 0] - qpt[0], a[:, 1] - qpt[1]) <= d_v + 1e-6, a[:, 2], bc_sub[:, 2])
-                        dz_e = qpt[2] - z_ref[near_e]
-                        if ((dz_e > 0.17) & (dz_e <= 0.55)).any() or ((dz_e < -0.025) & (dz_e >= -0.35) & (d_v[near_e] <= 0.65)).any():
-                            conflict = True
-                            break
+                m_pts = (
+                    tv_m[0],
+                    tv_m[1],
+                    tv_m[2],
+                    0.5 * (tv_m[0] + tv_m[1]),
+                    0.5 * (tv_m[1] + tv_m[2]),
+                    0.5 * (tv_m[2] + tv_m[0]),
+                    0.25 * tv_m[0] + 0.75 * tv_m[1],
+                    0.75 * tv_m[0] + 0.25 * tv_m[1],
+                    0.25 * tv_m[1] + 0.75 * tv_m[2],
+                    0.75 * tv_m[1] + 0.25 * tv_m[2],
+                    0.25 * tv_m[2] + 0.75 * tv_m[0],
+                    0.75 * tv_m[2] + 0.25 * tv_m[0],
+                )
+                conflict = _pts_conflict_with_decks((*m_pts, mc), A, Bv, C, grid, cell=cell, strict_v=(max_ev <= 1.55))
             if conflict:
                 keep[ti] = False
     if keep.all():
@@ -2844,10 +3115,11 @@ def _trim_parallel_ground_past_decks(rbc, context=()):
             # Only parallel neighbour carriageways (|lat_mid| > 1.05 * hw_d), never collinear approach roads
             active = ((s_ext >= -2.4) & (s_ext <= tot_d + 2.4) & (par_dot >= 0.75)
                       & (np.abs(lat_mid) > max(2.2, 1.05 * hw_d))
-                      & (dz_abs > 0.12) & (dz_abs <= 1.45))
+                      & (dz_abs > 0.015) & (dz_abs <= 1.45))
             if not active.any():
                 continue
             req_clear = (hw_d + PARAPET_W + 0.55) * 1.18
+            low_clear = hw_d + PARAPET_W + 0.72
             for i in np.flatnonzero(active).tolist():
                 p_ref = proj[i, si[i]]
                 ul = u_lat_d[i]
@@ -2855,18 +3127,181 @@ def _trim_parallel_ground_past_decks(rbc, context=()):
                 lat_l = float((l_cur[i] - p_ref)[0] * ul[0] + (l_cur[i] - p_ref)[1] * ul[1]) * sgn
                 lat_r = float((r_cur[i] - p_ref)[0] * ul[0] + (r_cur[i] - p_ref)[1] * ul[1]) * sgn
                 w_row = float(dnp.hypot(*(l_cur[i] - r_cur[i])))
-                if lat_l < req_clear and lat_r > lat_l + 0.5:
+                lim_hit = req_clear if float(dz_abs[i]) > 0.12 else low_clear
+                if lat_l < lim_hit and lat_r > lat_l + 0.5:
                     push = min(req_clear - lat_l, 0.72 * w_row)
                     if push > 1e-4:
                         l_cur[i] = l_cur[i] + ul * (sgn * push)
                         changed = True
-                elif lat_r < req_clear and lat_l > lat_r + 0.5:
+                elif lat_r < lim_hit and lat_l > lat_r + 0.5:
                     push = min(req_clear - lat_r, 0.72 * w_row)
                     if push > 1e-4:
                         r_cur[i] = r_cur[i] + ul * (sgn * push)
                         changed = True
         out.append(((l_cur, r_cur, v_g, m_g, ly_g, fz_g) if changed else (l_g, r_g, v_g, m_g, ly_g, fz_g), c_g))
     return out
+
+
+def _ground_corridors(ground=()):
+    """Extract (xy, s_g, tot_g, hw_g, z_g, tang_g, lo_g, hi_g) tuples for base/frontage ground carriageways."""
+    gr_corrs = []
+    for c_g in ground or ():
+        if (c_g.get("deck") or c_g.get("tunnel") or c_g.get("fixed") or c_g.get("h") is not None
+                or c_g.get("drive") or layer_of(c_g) not in ("base", "frontage")
+                or float(c_g.get("w") or 0.0) < GROUND_COVER_MIN_W):
+            continue
+        pts = np.asarray(c_g.get("n") if c_g.get("n") is not None else (), np.float64)
+        if pts.ndim != 2 or len(pts) < 2 or pts.shape[1] < 3:
+            continue
+        xy, z_g = pts[:, :2], pts[:, 2]
+        seg = np.diff(xy, axis=0)
+        slen = dnp.hypot(seg[:, 0], seg[:, 1])
+        keep = np.r_[True, slen > 1e-6]
+        if int(keep.sum()) < 2:
+            continue
+        xy, z_g = xy[keep], z_g[keep]
+        seg = np.diff(xy, axis=0)
+        slen = dnp.hypot(seg[:, 0], seg[:, 1])
+        s_g = np.r_[0.0, np.cumsum(slen)]
+        tot_g = float(s_g[-1])
+        if tot_g < 2.0:
+            continue
+        hw_g = float(c_g["w"]) * 0.5
+        tang_g = seg / np.maximum(slen[:, None], 1e-9)
+        pad = hw_g + 16.0
+        gr_corrs.append((xy, s_g, tot_g, hw_g, z_g, tang_g, xy.min(0) - pad, xy.max(0) + pad))
+    return gr_corrs
+
+
+def _clamp_deck_reach_over_ground(left, right, el, er, z, gr_corrs):
+    """Clamp outward _slab_reach extensions el/er back toward left/right where they would intrude onto a nearby
+    parallel ground carriageway (preventing smooth median/nose flares from overlapping adjacent road markings)."""
+    if not gr_corrs or len(left) < 2:
+        return el, er
+    el_out = np.asarray(el, np.float64).copy()
+    er_out = np.asarray(er, np.float64).copy()
+    mid_d = 0.5 * (left + right)
+    seg_d = np.diff(mid_d, axis=0)
+    ld = np.maximum(dnp.hypot(seg_d[:, 0], seg_d[:, 1]), 1e-9)
+    td = seg_d / ld[:, None]
+    td_row = np.vstack([td, td[-1:]])
+    z_arr = np.asarray(z, np.float64)
+    lo_d, hi_d = mid_d.min(0), mid_d.max(0)
+    for mid_g, s_g, tot_g, hw_g, z_g, tang_g, lo_g, hi_g in gr_corrs:
+        if hi_d[0] < lo_g[0] or lo_d[0] > hi_g[0] or hi_d[1] < lo_g[1] or lo_d[1] > hi_g[1]:
+            continue
+        a, b = mid_g[:-1], mid_g[1:]
+        ab = b - a
+        l2 = np.maximum((ab * ab).sum(1), 1e-12)
+        t_raw = ((mid_d[:, None, :] - a[None, :, :]) * ab[None, :, :]).sum(2) / l2[None, :]
+        tc = np.clip(t_raw, 0.0, 1.0)
+        proj = a[None, :, :] + tc[..., None] * ab[None, :, :]
+        dd = dnp.hypot(*(mid_d[:, None, :] - proj).transpose(2, 0, 1))
+        si = np.argmin(dd, axis=1)
+        rr = np.arange(len(mid_d))
+        s_at = s_g[si] + tc[rr, si] * np.sqrt(l2[si])
+        s_ext = np.where((si == 0) & (t_raw[rr, 0] < 0.0), t_raw[rr, 0] * np.sqrt(l2[0]),
+                         np.where((si == len(ab) - 1) & (t_raw[rr, -1] > 1.0),
+                                  tot_g + (t_raw[rr, -1] - 1.0) * np.sqrt(l2[-1]), s_at))
+        z_at = z_g[si] + tc[rr, si] * (z_g[si + 1] - z_g[si])
+        tg_at = tang_g[si]
+        u_lat_g = np.c_[-tg_at[:, 1], tg_at[:, 0]]
+        lat_mid = ((mid_d - proj[rr, si]) * u_lat_g).sum(1)
+        par_dot = np.abs((td_row * tg_at).sum(1))
+        dz_abs = np.abs(z_arr - z_at)
+        active = ((s_ext >= -0.5) & (s_ext <= tot_g + 0.5) & (par_dot >= TRIM_ALONG_COS)
+                  & (np.abs(lat_mid) > max(2.0, hw_g)) & (dz_abs <= TRIM_DZ[0] + 0.15))
+        if not active.any():
+            continue
+        req_clear = hw_g + TRIM_GAP_M
+        for i in np.flatnonzero(active).tolist():
+            p_ref = proj[i, si[i]]
+            ul = u_lat_g[i]
+            sgn = 1.0 if float(lat_mid[i]) >= 0.0 else -1.0
+            for e_arr, base_pt in ((el_out, left[i]), (er_out, right[i])):
+                lat_e = float((e_arr[i] - p_ref)[0] * ul[0] + (e_arr[i] - p_ref)[1] * ul[1]) * sgn
+                lat_b = float((base_pt - p_ref)[0] * ul[0] + (base_pt - p_ref)[1] * ul[1]) * sgn
+                if lat_e < req_clear and lat_b > lat_e + 1e-4:
+                    target_lat = min(lat_b, req_clear)
+                    step_in = target_lat - lat_e
+                    if step_in > 1e-4:
+                        e_arr[i] = e_arr[i] + ul * (sgn * step_in)
+    return el_out, er_out
+
+
+def _trim_parallel_deck_over_ground(rb, ground=()):
+    """Pull back edges of bridge deck ribbons that overlap a nearby parallel ground carriageway stepped in Z
+    below TRIM_DZ[0], keeping both the deck slab and road skin off the adjoining ground road."""
+    if not rb or not ground:
+        return list(rb), set()
+    gr_corrs = _ground_corridors(ground)
+    if not gr_corrs:
+        return list(rb), set()
+    out = []
+    trimmed = set()
+    for (left, right, v, m, layer, fz), c in rb:
+        if fz is None or layer != "base" or not c.get("deck") or c.get("tunnel") or c.get("keep_edges") or len(left) < 2:
+            out.append(((left, right, v, m, layer, fz), c))
+            continue
+        l_cur = np.asarray(left, np.float64).copy()
+        r_cur = np.asarray(right, np.float64).copy()
+        z_arr = np.asarray(fz, np.float64)
+        mid_d = 0.5 * (l_cur + r_cur)
+        seg_d = np.diff(mid_d, axis=0)
+        ld = np.maximum(dnp.hypot(seg_d[:, 0], seg_d[:, 1]), 1e-9)
+        td = seg_d / ld[:, None]
+        td_row = np.vstack([td, td[-1:]])
+        lo_d, hi_d = mid_d.min(0), mid_d.max(0)
+        changed = False
+        for mid_g, s_g, tot_g, hw_g, z_g, tang_g, lo_g, hi_g in gr_corrs:
+            if hi_d[0] < lo_g[0] or lo_d[0] > hi_g[0] or hi_d[1] < lo_g[1] or lo_d[1] > hi_g[1]:
+                continue
+            a, b = mid_g[:-1], mid_g[1:]
+            ab = b - a
+            l2 = np.maximum((ab * ab).sum(1), 1e-12)
+            t_raw = ((mid_d[:, None, :] - a[None, :, :]) * ab[None, :, :]).sum(2) / l2[None, :]
+            tc = np.clip(t_raw, 0.0, 1.0)
+            proj = a[None, :, :] + tc[..., None] * ab[None, :, :]
+            dd = dnp.hypot(*(mid_d[:, None, :] - proj).transpose(2, 0, 1))
+            si = np.argmin(dd, axis=1)
+            rr = np.arange(len(mid_d))
+            s_at = s_g[si] + tc[rr, si] * np.sqrt(l2[si])
+            s_ext = np.where((si == 0) & (t_raw[rr, 0] < 0.0), t_raw[rr, 0] * np.sqrt(l2[0]),
+                             np.where((si == len(ab) - 1) & (t_raw[rr, -1] > 1.0),
+                                      tot_g + (t_raw[rr, -1] - 1.0) * np.sqrt(l2[-1]), s_at))
+            z_at = z_g[si] + tc[rr, si] * (z_g[si + 1] - z_g[si])
+            tg_at = tang_g[si]
+            u_lat_g = np.c_[-tg_at[:, 1], tg_at[:, 0]]
+            lat_mid = ((mid_d - proj[rr, si]) * u_lat_g).sum(1)
+            par_dot = np.abs((td_row * tg_at).sum(1))
+            dz_abs = np.abs(z_arr - z_at)
+            active = ((s_ext >= -0.5) & (s_ext <= tot_g + 0.5) & (par_dot >= TRIM_ALONG_COS)
+                      & (np.abs(lat_mid) > max(2.0, hw_g))
+                      & (dz_abs >= 0.08) & (dz_abs <= TRIM_DZ[0] + 0.15))
+            if not active.any():
+                continue
+            req_clear = hw_g + TRIM_GAP_M
+            for i in np.flatnonzero(active).tolist():
+                p_ref = proj[i, si[i]]
+                ul = u_lat_g[i]
+                sgn = 1.0 if float(lat_mid[i]) >= 0.0 else -1.0
+                lat_l = float((l_cur[i] - p_ref)[0] * ul[0] + (l_cur[i] - p_ref)[1] * ul[1]) * sgn
+                lat_r = float((r_cur[i] - p_ref)[0] * ul[0] + (r_cur[i] - p_ref)[1] * ul[1]) * sgn
+                w_row = float(dnp.hypot(*(l_cur[i] - r_cur[i])))
+                if lat_l < req_clear and lat_r > lat_l + 0.5:
+                    push = min(req_clear - lat_l, 0.85 * w_row, lat_r - lat_l - 0.5)
+                    if push > 1e-4:
+                        l_cur[i] = l_cur[i] + ul * (sgn * push)
+                        changed = True
+                elif lat_r < req_clear and lat_l > lat_r + 0.5:
+                    push = min(req_clear - lat_r, 0.85 * w_row, lat_l - lat_r - 0.5)
+                    if push > 1e-4:
+                        r_cur[i] = r_cur[i] + ul * (sgn * push)
+                        changed = True
+        if changed and c.get("fid") is not None:
+            trimmed.add(c.get("fid"))
+        out.append(((l_cur, r_cur, v, m, layer, fz) if changed else (left, right, v, m, layer, fz), c))
+    return out, trimmed
 
 
 def _densify_base_ends(rbc, open_abuts=(), clip=None, clip_poly=None):
@@ -3359,7 +3794,7 @@ def _post_clean_mark_tris(P, T, M, RI, mats):
     return T, M, RI
 
 
-def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=0.0, clip=None, clip_poly=None):
+def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=0.0, clip=None, clip_poly=None, ctx=()):
     """Bridge residual >15.4 m unmarked lane-line voids across bridge abutments on the final post-clean road mesh."""
     if not len(T) or DECK_TOP not in mats:
         return P, UV, T, M, RI
@@ -3430,6 +3865,15 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
             return None
         zv = (l1 * a[:, 2] + l2 * b[:, 2] + l3 * cc[:, 2])[inside]
         return float(zv[int(np.argmin(np.abs(zv - z_ref)))])
+
+    ctx_abc = _ctx_deck_tris(ctx) if ctx else None
+    if ctx_abc is not None:
+        A_chk = np.concatenate([A_bt, ctx_abc[0]])
+        B_chk = np.concatenate([B_bt, ctx_abc[1]])
+        C_chk = np.concatenate([C_bt, ctx_abc[2]])
+    else:
+        A_chk, B_chk, C_chk = A_bt, B_bt, C_bt
+    chk_grid = _build_deck_grid(A_chk, B_chk, C_chk, cell=2.0, pad=1.45)
 
     m_tv = tv[mark_t]
     m_v_pts = m_tv.reshape(-1, 3)
@@ -3556,62 +4000,80 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
         mp_c, mlat_c, mi_c = mp[corr], mlat[corr], cur_m_mi[corr]
 
         for _end_s, p_end, sgn in (("lo", p_lo, -1.0), ("hi", p_hi, 1.0)):
-            out_side = ((mp_c - p_end) * sgn > 0.25) & ((mp_c - p_end) * sgn <= 35.0)
-            in_side = ((p_end - mp_c) * sgn >= -0.25) & ((p_end - mp_c) * sgn <= min(35.0, lmaj))
+            out_side = ((mp_c - p_end) * sgn > 0.25) & ((mp_c - p_end) * sgn <= 55.0)
+            in_side = ((p_end - mp_c) * sgn >= -0.25) & ((p_end - mp_c) * sgn <= min(55.0, lmaj))
             if not (out_side.any() and in_side.any()):
                 continue
             out_p, out_l = mp_c[out_side], mlat_c[out_side]
             in_p, in_l, in_mi = mp_c[in_side], mlat_c[in_side], mi_c[in_side]
-            best_gap = None
-            best_pair = None
-            for oi in range(len(out_p)):
-                lm = np.abs(in_l - out_l[oi]) <= 0.55
-                if not lm.any():
+            # Evaluate each lateral lane offset independently so an unbroken edge/sibling line
+            # never masks a multi-dash marking void in another lane on the same carriageway.
+            lane_used = []
+            order_oi = np.argsort(out_l)
+            for oi in order_oi:
+                ol = float(out_l[oi])
+                if any(abs(ol - ul) <= 0.55 for ul in lane_used):
                     continue
-                cand_in = np.flatnonzero(lm)
-                gaps = np.abs(out_p[oi] - in_p[cand_in])
-                gi = int(np.argmin(gaps))
-                g = float(gaps[gi])
-                if best_gap is None or g < best_gap:
-                    best_gap = g
-                    best_pair = (int(cand_in[gi]), oi)
-            if best_gap is None or not (15.4 < best_gap <= 45.0):
-                continue
-            ii, oi = best_pair
-            lat_c = 0.5 * (float(in_l[ii]) + float(out_l[oi]))
-            mat_i = int(in_mi[ii])
-            s_out_near = max(0.0, float((out_p[oi] - p_end) * sgn))
-            s_in_near = max(0.0, float((p_end - in_p[ii]) * sgn))
-            u_out_v = u_ax * float(sgn)
-            ep_xy = cen + u_ax * p_end
-            hw_v = u_lat * 0.075
-            end_m_z = np.abs(d_proj - p_end) <= 1.2
-            ez = float(np.median(dpts[end_m_z, 2])) if end_m_z.any() else dz_med
+                lm_o = np.abs(out_l - ol) <= 0.55
+                lm_i = np.abs(in_l - ol) <= 0.55
+                if not lm_i.any():
+                    continue
+                lane_used.append(ol)
+                cand_out = np.flatnonzero(lm_o)
+                cand_in = np.flatnonzero(lm_i)
+                o_near = int(cand_out[int(np.argmin((out_p[cand_out] - p_end) * sgn))])
+                i_near = int(cand_in[int(np.argmin((p_end - in_p[cand_in]) * sgn))])
+                s_out_near = max(0.0, float((out_p[o_near] - p_end) * sgn))
+                s_in_near = max(0.0, float((p_end - in_p[i_near]) * sgn))
+                gap_lane = s_out_near + s_in_near
+                if not (15.4 < gap_lane <= 65.0):
+                    continue
+                lat_c = 0.5 * (float(in_l[i_near]) + float(out_l[o_near]))
+                mat_i = int(in_mi[i_near])
+                u_out_v = u_ax * float(sgn)
+                ep_xy = cen + u_ax * p_end
+                hw_v = u_lat * 0.075
+                end_m_z = np.abs(d_proj - p_end) <= 1.2
+                ez = float(np.median(dpts[end_m_z, 2])) if end_m_z.any() else dz_med
 
-            # Place 1 or 2 clean 1.8 m continuation dashes on deck and/or approach until void <= 15.0 m
-            cur_out_near = s_out_near
-            if cur_out_near >= 3.8 and grid_pack is not None:
-                for d0_o, d1_o in ((0.9, 2.7), (4.0, 5.8), (8.0, 9.8), (12.0, 13.8)):
-                    if d1_o + 0.6 > s_out_near:
-                        continue
-                    c0 = ep_xy + u_out_v * d0_o + u_lat * lat_c
-                    c1 = ep_xy + u_out_v * d1_o + u_lat * lat_c
+                def _emit_dash(c0, c1, is_out):
+                    nonlocal n_cur
                     q4 = np.vstack([c0 - hw_v, c0 + hw_v, c1 + hw_v, c1 - hw_v])
                     if not all(_pt_inside_clip(pt, clip=clip, clip_poly=clip_poly, margin=0.05) for pt in q4):
-                        continue
+                        return False
                     if not _dash_clear_of_hooks(q4, u_out_v):
-                        continue
-                    g_arr, gi0, gj0 = grid_pack
-                    zf_q = _grid_surface_floor(q4, g_arr, gi0, gj0, np.full(4, ez))
-                    zq = zf_q + LIFT["mark"] + float(lift) + (0.002 if not lift else 0.0)
-                    if float(np.max(np.abs(zq - dz_med))) > 2.48:
-                        continue
-                    z_dk = _deck_z_at(float(q4[:, 0].mean()), float(q4[:, 1].mean()), float(zq.mean()))
-                    if z_dk is not None and z_dk - float(zq.mean()) > 0.25:
-                        continue
+                        return False
+                    if is_out:
+                        if grid_pack is None:
+                            return False
+                        g_arr, gi0, gj0 = grid_pack
+                        zf_q = _grid_surface_floor(q4, g_arr, gi0, gj0, np.full(4, ez))
+                        zq = zf_q + LIFT["mark"] + float(lift) + (0.002 if not lift else 0.0)
+                        if float(np.max(np.abs(zq - dz_med))) > 2.48:
+                            return False
+                        z_dk = _deck_z_at(float(q4[:, 0].mean()), float(q4[:, 1].mean()), float(zq.mean()))
+                        if z_dk is not None and z_dk - float(zq.mean()) > 0.25:
+                            return False
+                    else:
+                        zs_d = [_deck_z_at(float(pt[0]), float(pt[1]), ez) for pt in q4]
+                        if any(zv is None for zv in zs_d):
+                            return False
+                        zq = np.asarray(zs_d, np.float64) + LIFT["mark"]
+                        if float(np.max(np.abs(zq - dz_med))) > 2.48:
+                            return False
+                    q_pts_chk = [
+                        np.array([float(q4[0, 0]), float(q4[0, 1]), float(zq[0])]),
+                        np.array([float(q4[1, 0]), float(q4[1, 1]), float(zq[1])]),
+                        np.array([float(q4[2, 0]), float(q4[2, 1]), float(zq[2])]),
+                        np.array([float(q4[3, 0]), float(q4[3, 1]), float(zq[3])]),
+                        np.array([float(q4[:, 0].mean()), float(q4[:, 1].mean()), float(zq.mean())]),
+                    ]
+                    if _pts_conflict_with_decks(q_pts_chk, A_chk, B_chk, C_chk, chk_grid, cell=2.0, strict_v=False):
+                        return False
                     v3d = np.c_[q4, zq]
                     nrm_chk = np.cross(v3d[1] - v3d[0], v3d[2] - v3d[0])
-                    t_pair = np.array([[0, 1, 2], [0, 2, 3]], np.int64) if float(nrm_chk[2]) >= 0.0 else np.array([[0, 2, 1], [0, 3, 2]], np.int64)
+                    t_pair = (np.array([[0, 1, 2], [0, 2, 3]], np.int64)
+                              if float(nrm_chk[2]) >= 0.0 else np.array([[0, 2, 1], [0, 3, 2]], np.int64))
                     new_P.append(v3d)
                     new_UV.append(np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 0.18], [0.0, 0.18]], np.float64))
                     new_T.append(t_pair + n_cur)
@@ -3619,39 +4081,34 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
                     new_RI.append(np.array([-1, -1], RI.dtype))
                     new_U.append(np.repeat(u_out_v[None, :], 4, axis=0))
                     n_cur += 4
-                    cur_out_near = min(cur_out_near, d0_o)
-                    if (cur_out_near + s_in_near) <= 15.0:
-                        break
+                    return True
 
-            if (cur_out_near + s_in_near) > 15.0 and s_in_near >= 3.6:
-                for d0_i, d1_i in ((0.9, 2.7), (3.8, 5.6), (7.5, 9.3), (11.5, 13.3)):
-                    if d1_i + 0.6 > s_in_near or d1_i > lmaj - 0.5:
-                        continue
-                    c0 = ep_xy - u_out_v * d1_i + u_lat * lat_c
-                    c1 = ep_xy - u_out_v * d0_i + u_lat * lat_c
-                    q4 = np.vstack([c0 - hw_v, c0 + hw_v, c1 + hw_v, c1 - hw_v])
-                    if not all(_pt_inside_clip(pt, clip=clip, clip_poly=clip_poly, margin=0.05) for pt in q4):
-                        continue
-                    if not _dash_clear_of_hooks(q4, u_out_v):
-                        continue
-                    zs_d = [_deck_z_at(float(pt[0]), float(pt[1]), ez) for pt in q4]
-                    if any(zv is None for zv in zs_d):
-                        continue
-                    zq = np.asarray(zs_d, np.float64) + LIFT["mark"]
-                    if float(np.max(np.abs(zq - dz_med))) > 2.48:
-                        continue
-                    v3d = np.c_[q4, zq]
-                    nrm_chk = np.cross(v3d[1] - v3d[0], v3d[2] - v3d[0])
-                    t_pair = np.array([[0, 1, 2], [0, 2, 3]], np.int64) if float(nrm_chk[2]) >= 0.0 else np.array([[0, 2, 1], [0, 3, 2]], np.int64)
-                    new_P.append(v3d)
-                    new_UV.append(np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 0.18], [0.0, 0.18]], np.float64))
-                    new_T.append(t_pair + n_cur)
-                    new_M.append(np.array([mat_i], M.dtype))
-                    new_RI.append(np.array([-1, -1], RI.dtype))
-                    new_U.append(np.repeat(u_out_v[None, :], 4, axis=0))
-                    n_cur += 4
-                    if (cur_out_near + d0_i) <= 15.0:
-                        break
+                placed_pts = [-s_in_near, s_out_near]
+
+                def _max_span_gap(pts_sorted):
+                    s_arr = sorted(pts_sorted)
+                    return max((b - a for a, b in zip(s_arr[:-1], s_arr[1:])), default=0.0)
+
+                if s_out_near >= 3.8 and grid_pack is not None:
+                    d0_o = 0.9
+                    while d0_o + 2.4 <= s_out_near and _max_span_gap(placed_pts) > 14.5:
+                        d1_o = d0_o + 1.8
+                        c0 = ep_xy + u_out_v * d0_o + u_lat * lat_c
+                        c1 = ep_xy + u_out_v * d1_o + u_lat * lat_c
+                        if _emit_dash(c0, c1, True):
+                            placed_pts.extend([d0_o, d1_o])
+                        d0_o += 10.0
+
+                if _max_span_gap(placed_pts) > 14.5 and s_in_near >= 3.6:
+                    # Step from abutment inward across long deck voids in <= 10 m intervals so no sub-gap stays > 15 m.
+                    d0_i = 0.9
+                    while d0_i + 2.4 <= min(s_in_near, lmaj - 0.5) and _max_span_gap(placed_pts) > 14.5:
+                        d1_i = d0_i + 1.8
+                        c0 = ep_xy - u_out_v * d1_i + u_lat * lat_c
+                        c1 = ep_xy - u_out_v * d0_i + u_lat * lat_c
+                        if _emit_dash(c0, c1, False):
+                            placed_pts.extend([-d1_i, -d0_i])
+                        d0_i += 10.0
 
     if not new_T:
         return P, UV, T, M, RI
@@ -4187,14 +4644,50 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
     if clip is not None or clip_poly is not None:
         chunks = [_reach_past(c, clip, clip_poly) for c in chunks]
     rbc = ribbon_pairs([c for c in chunks if not c.get("surface_ref")])                  # deck surfaces too: their asphalt over deck()'s concrete
-    ctx = [(r, c) for r, c in ribbon_pairs(list(context)) if r[5] is not None] if context else []
+    ctx_raw = [(r, c) for r, c in ribbon_pairs(list(context)) if r[5] is not None] if context else []
+    ctx = ctx_raw
+    if ctx:
+        rbc_pre = _weld_collinear_deck_ribbons(rbc, junctions) if any(r[5] is not None for r, _c in rbc) else list(rbc)
+        ctx_w = _weld_collinear_deck_ribbons(ctx_raw, junctions)
+        ctx = list(trim_overlaps(ctx_w, rbc_pre, junctions, coplanar=_coplanar_decks()))
+        ctx = _weld_collinear_deck_ribbons(ctx, junctions)
+        ctx, _ = _trim_decks_by_rch(ctx)
     if any(r[5] is not None for r, _c in rbc):  # (trimmed as deck() trims their slabs: context, the decks around)
         rbc = _weld_collinear_deck_ribbons(rbc, junctions)
-        rbc = list(trim_overlaps(rbc, ctx, junctions, coplanar=_coplanar_decks()))
+        rbc = list(trim_overlaps(rbc, ctx_raw, junctions, coplanar=_coplanar_decks(), min_dz=TRIM_DZ[0]))
+        rbc, gr_fids = _trim_parallel_deck_over_ground(
+            rbc, [c for _r, c in rbc if not c.get("deck") and not c.get("fixed")] + list(context))
         rbc = _weld_collinear_deck_ribbons(rbc, junctions)
         rbc, rch_fids = _trim_decks_by_rch(rbc)
+        if ctx:
+            rbc_boxes = {}
+            for r_b, c_b in rbc:
+                if r_b[5] is not None and r_b[4] == "base" and not c_b.get("surface_ref") and len(r_b[0]) >= 2:
+                    fid_b = c_b.get("fid")
+                    if fid_b is None:
+                        continue
+                    xy_b = np.vstack([r_b[0], r_b[1]])
+                    bx = (float(xy_b[:, 0].min()), float(xy_b[:, 1].min()), float(xy_b[:, 0].max()), float(xy_b[:, 1].max()))
+                    prev = rbc_boxes.get(fid_b)
+                    rbc_boxes[fid_b] = bx if prev is None else (
+                        min(prev[0], bx[0]), min(prev[1], bx[1]), max(prev[2], bx[2]), max(prev[3], bx[3])
+                    )
+            kept_ctx = []
+            for r_c, c_c in ctx:
+                fid_c = c_c.get("fid")
+                if fid_c is not None and fid_c in rch_fids and not c_c.get("rch"):
+                    continue
+                if fid_c is not None and fid_c in rbc_boxes and r_c[4] == "base" and len(r_c[0]) >= 2:
+                    xy_c = np.vstack([r_c[0], r_c[1]])
+                    rx0, ry0, rx1, ry1 = rbc_boxes[fid_c]
+                    if (float(xy_c[:, 0].min()) >= rx0 - 1.0 and float(xy_c[:, 1].min()) >= ry0 - 1.0
+                            and float(xy_c[:, 0].max()) <= rx1 + 1.0 and float(xy_c[:, 1].max()) <= ry1 + 1.0):
+                        continue
+                kept_ctx.append((r_c, c_c))
+            ctx = kept_ctx
         rbc = _overlays_on_decks(rbc)
-        rbc = _clip_marks_to_decks(rbc, rch_fids)
+        rbc = _clip_marks_to_decks(rbc, rch_fids | gr_fids)
+    if any(r[5] is not None for r, _c in rbc) or ctx:
         rbc = _trim_parallel_ground_past_decks(rbc, ctx)
     over_decks = _collect_overpass_decks(rbc, ctx) if follow else ()
     # (each deck end with its layer and width: a ground ribbon's end takes the edges of a deck end of its own layer and
@@ -4204,7 +4697,7 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
     ab_out_u = []
     ab_end_z = []
     open_abuts_raw = []
-    for rb_id, (r, _c) in enumerate(rbc + (ribbon_pairs(list(context)) if context else [])):
+    for rb_id, (r, _c) in enumerate(rbc + ctx):
         if r[5] is not None:
             l_d, r_d = r[0], r[1]
             if len(l_d) >= 2:
@@ -4634,7 +5127,18 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
             if not len(T):
                 return None
     P, UV, T, M, RI, FX = _subdivide_marks_on_deck_kinks(P, UV, T, M, RI, FX, mats)
-    P, T, M, keep = _marks_on_decks(P, T, M, mats, FX)
+    slab_tris = None
+    ot_slab_tris = None
+    if any(r[5] is not None for r, _c in rbc) or ctx:
+        slab_tris = _deck_slab_tris(P, T, M, FX, mats, rbc, ctx=ctx, junctions=junctions)
+        if slab_tris is not None:
+            P, UV, T, M, RI, FX = _trim_ground_under_deck_slabs(
+                P, UV, T, M, RI, FX, mats, rbc, ctx=ctx, junctions=junctions, slab_tris=slab_tris
+            )
+            if not len(T):
+                return None
+        ot_slab_tris = _deck_slab_tris(P, T, M, FX, mats, rbc, ctx=ctx, junctions=junctions, wing_skin=True)
+    P, T, M, keep = _marks_on_decks(P, T, M, mats, FX, ctx=ctx, junctions=junctions, ot_abc=ot_slab_tris)
     RI = RI[keep] if keep is not None else RI
     if not len(T):
         return None
@@ -4642,7 +5146,7 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
     if not len(T):
         return None
     P, UV, T, M, RI = _fill_post_clean_abutment_mark_voids(
-        P, UV, T, M, RI, mats, grid_pack, lift=lift, clip=clip, clip_poly=clip_poly
+        P, UV, T, M, RI, mats, grid_pack, lift=lift, clip=clip, clip_poly=clip_poly, ctx=ctx
     )
     asphalt_polys = [c["poly"] for c in polys if c.get("frontage")]
     asphalt = bool(asphalt_polys) and FRONTAGE_ASPHALT in mats and np.any((M == mats.index(FRONTAGE_ASPHALT)) & (RI < 0))
@@ -4669,7 +5173,8 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
         else:
             out_m = out
         if grid_pack is not None:
-            _stash_plaza_grid(out_m[0], origin, grid_pack, lift, frame=frame, elev_fn=drawn or elev)
+            _stash_plaza_grid(out_m[0], origin, grid_pack, lift, frame=frame, elev_fn=drawn or elev,
+                              slab_tris=slab_tris, n_build_tris=len(T))
         return out_m
     # a strip in the mesh: the fade uv for every point (a sixth element: write, plazas.merge), and the strips' materials
     # first, so the markings and anything else translucent in the mesh draw over them (one primitive per material, in
@@ -4689,7 +5194,8 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
     remap[order] = np.arange(len(mats))
     out_m = (out[0], T, UV, [mats[j] for j in order], remap[np.asarray(M, np.int64)], fade)
     if grid_pack is not None:
-        _stash_plaza_grid(out_m[0], origin, grid_pack, lift, frame=frame, elev_fn=drawn or elev)
+        _stash_plaza_grid(out_m[0], origin, grid_pack, lift, frame=frame, elev_fn=drawn or elev,
+                          slab_tris=slab_tris, n_build_tris=len(T))
     return out_m
 
 
@@ -5432,7 +5938,8 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
     dch = [c for c in chunks if c.get("deck")]
     cr_all = [(r, c) for r, c in ribbon_pairs(list(context)) if r[5] is not None]
     rb_in = _weld_collinear_deck_ribbons([(r, c) for r, c in ribbon_pairs(dch) if r[5] is not None], junctions)
-    rb = trim_overlaps(rb_in, cr_all, junctions, coplanar=_coplanar_decks())
+    rb = trim_overlaps(rb_in, cr_all, junctions, coplanar=_coplanar_decks(), min_dz=TRIM_DZ[0])
+    rb, _ = _trim_parallel_deck_over_ground(rb, ground)
     rb = _weld_collinear_deck_ribbons(rb, junctions)
     faces = [c for c in chunks if "deck_z" in c and not c.get("rs_mark")]
     if not rb and not piers and not beams and not pads and not faces:
@@ -5547,10 +6054,13 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
     cr = [r for r in ribbons(list(context)) if r[5] is not None]
     cov_ctx = [(r, c) for r, c in zip(cr, context)] + _ground_carriageways(list(chunks) + list(ground))
     covered = _parapet_cover([(r, c) for r, c in rb], cov_ctx)
+    stepped_medians = []
     medians = _median_gaps([(r, c) for r, c in rb],
                            [(r, c) for r, c in zip(ribbons(list(context)), context)
                             if r[5] is not None and not c.get("tunnel")],
-                           skip={n for n, (_r, c) in enumerate(rb) if c.get("rch") or c.get("tunnel")})
+                           skip={n for n, (_r, c) in enumerate(rb) if c.get("rch") or c.get("tunnel")},
+                           stepped_out=stepped_medians)
+    gr_corrs = _ground_corridors(ground)
     under_lines = []
     for (ul, ur, _uv, _um, _uly, uz), _uc in _pier_clearance_ribbons(list(chunks) + list(ground)):
         umid = (ul + ur) * 0.5
@@ -5568,10 +6078,26 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
         rl, rr, cl, cr_, _nl, _nr = _slab_reach(c, v, medians[n], sl, sr, wide, left, right)
         rl, rr, cl, cr_ = _cop_reach(c, rl, rr, cl, cr_)
         covered[n] = (covered[n][0] | cl, covered[n][1] | cr_)
+        if active_field is None and stepped_medians and stepped_medians[n] is not None:
+            st_l, st_r = stepped_medians[n]
+            if c.get("rch"):
+                seg_len = float(dnp.hypot(*np.diff(0.5 * (left + right), axis=0).T).sum()) if len(left) >= 2 else 0.0
+                w_nom = float(np.median(dnp.hypot(*(left - right).T))) if len(left) else 0.0
+                if seg_len > 1.6 * max(w_nom, 1.0):
+                    st_l = np.zeros(len(st_l), bool)
+                    st_r = np.zeros(len(st_r), bool)
+            if st_l.any():
+                rl = np.where(st_l, 0.0, rl)
+                sl = np.where(st_l, 0.0, sl)
+            if st_r.any():
+                rr = np.where(st_r, 0.0, rr)
+                sr = np.where(st_r, 0.0, sr)
         # the slab's edges, past the road's (to the middle of a median beside another deck; to a point at a gore nose),
         # changing no faster than REACH_SLOPE along it; over an exit's union (P2b) to its outer edge
         el = left + u * _sheet_max(rl, sl)[:, None]
         er = right - u * _sheet_max(rr, sr)[:, None]
+        if gr_corrs and not c.get("tunnel"):
+            el, er = _clamp_deck_reach_over_ground(left, right, el, er, z, gr_corrs)
         zl = active_field.at(el) if active_field is not None else z
         zr = active_field.at(er) if active_field is not None else z
         bk = _bank_rows(c, k) if active_field is None else None
@@ -5733,8 +6259,6 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
             T.append(bt_ + nv)
             M.append(np.full(len(bt_), side))
             nv += len(bp)
-        if field is None:
-            continue
         pp, tt, uu, mm = _pad_without_ground(np.concatenate(P[start_p:]), np.concatenate(T[start_t:]) - start_nv,
                                              np.concatenate(UV[start_uv:]), np.concatenate(M[start_m:]),
                                              origin, ground, centre)
@@ -5825,9 +6349,22 @@ def _tie_parallel_stepped_decks(pp, tt, uu, mm, top_mi, side_mi):
         pv = dnp.matmul(rel, u_lat)
         lmaj = float(pu.max() - pu.min())
         lmin = float(pv.max() - pv.min())
+        directed = {}
+        for ti in t_idxs:
+            a, b, c_v = int(tt[ti, 0]), int(tt[ti, 1]), int(tt[ti, 2])
+            for u0, u1, u_in in ((a, b, c_v), (b, c_v, a), (c_v, a, b)):
+                directed[(u0, u1)] = u_in
+        bedges = []
+        bverts = set()
+        for (u0, u1), u_in in directed.items():
+            if (u1, u0) not in directed:
+                bedges.append((u0, u1, u_in))
+                bverts.add(u0)
+                bverts.add(u1)
+        bv_arr = np.array(sorted(bverts), np.int64) if bverts else v_idxs
         comp_info.append((cid, v_idxs, pts, lmin >= 0.45 * max(lmaj, 1e-6), pts[:, :2].min(0), pts[:, :2].max(0),
                           (round(float(cen[0]), 4), round(float(cen[1]), 4), round(float(pts[:, 2].mean()), 4),
-                           len(pts))))
+                           len(pts)), bedges, bv_arr))
     comp_info.sort(key=lambda it: it[6])
     extra_p, extra_uv, extra_t, extra_m = [], [], [], []
     nv_cur = len(pp)
@@ -5839,11 +6376,27 @@ def _tie_parallel_stepped_decks(pp, tt, uu, mm, top_mi, side_mi):
             c = c_uf[c]
         return c
 
+    def _tri_norm(va_i, vb_i, vc_i):
+        tv = pp[np.array([va_i, vb_i, vc_i], np.int64)]
+        cr = np.cross(tv[1] - tv[0], tv[2] - tv[0])
+        if float(cr[2]) < 0.0:
+            cr = -cr
+        ln = float(dnp.norm(cr))
+        return (cr / ln) if ln > 1e-12 else None
+
+    def _emit_tri(va_i, vb_i, vc_i, mat_i):
+        tv = pp[np.array([va_i, vb_i, vc_i], np.int64)]
+        cr = np.cross(tv[1] - tv[0], tv[2] - tv[0])
+        if float(cr[2]) < 0.0:
+            vb_i, vc_i = vc_i, vb_i
+        extra_t.append(np.array([[va_i, vb_i, vc_i]], np.int64))
+        extra_m.append(np.array([mat_i], np.int64))
+
     cand_edges = []
     for i in range(len(comp_info)):
-        ca, va, pa_pts, wide_a, loa, hia, _ka = comp_info[i]
+        ca, va, pa_pts, wide_a, loa, hia, _ka, bed_a, bv_a = comp_info[i]
         for j in range(i + 1, len(comp_info)):
-            cb, vb, pb_pts, wide_b, lob, hib, _kb = comp_info[j]
+            cb, vb, pb_pts, wide_b, lob, hib, _kb, bed_b, bv_b = comp_info[j]
             if not (wide_a or wide_b):
                 continue
             if hia[0] + 2.5 < lob[0] or loa[0] - 2.5 > hib[0] or hia[1] + 2.5 < lob[1] or loa[1] - 2.5 > hib[1]:
@@ -5868,24 +6421,101 @@ def _tie_parallel_stepped_decks(pp, tt, uu, mm, top_mi, side_mi):
                 idx_a, idx_b = idx_b, idx_a
                 p_a, p_b = p_b, p_a
                 ta, tb = tb, ta
-            cand_edges.append(((round(sc, 6), ta, tb), ca, cb, idx_a, idx_b, p_a, p_b))
+            src_edges, dst_bv = (bed_a, bv_b) if len(bed_a) >= len(bed_b) else (bed_b, bv_a)
+            cand_edges.append(((round(sc, 6), ta, tb), ca, cb, idx_a, idx_b, p_a, p_b, src_edges, dst_bv))
     cand_edges.sort(key=lambda e: e[0])
-    for _ekey, ca, cb, idx_a, idx_b, p_a, p_b in cand_edges:
+    # Map each boundary vertex of dst to an adjacent inward triangle normal so can_top checks both sides cleanly.
+    dst_vert_norm = {}
+    for _cid_n, _vi_n, _p_n, _w_n, _lo_n, _hi_n, _k_n, bed_n, _bv_n in comp_info:
+        for bu0, bu1, bu_in in bed_n:
+            bn = _tri_norm(bu0, bu1, bu_in)
+            if bn is not None:
+                dst_vert_norm.setdefault(bu0, []).append(bn)
+                dst_vert_norm.setdefault(bu1, []).append(bn)
+    for _ekey, ca, cb, idx_a, idx_b, p_a, p_b, src_edges, dst_bv in cand_edges:
         if _cf(ca) == _cf(cb):
             continue
-        b_a = p_a - np.array([0.0, 0.0, 0.22])
-        b_b = p_b - np.array([0.0, 0.0, 0.22])
-        ia_bot, ib_bot = nv_cur, nv_cur + 1
-        nv_cur += 2
-        extra_p.append(np.vstack([b_a, b_b]))
-        extra_uv.append(np.array([[0.0, 0.0], [0.1, 0.05]], np.float64))
-        extra_t.append(np.array([[idx_a, idx_b, ib_bot], [idx_a, ib_bot, ia_bot]], np.int64))
-        extra_m.append(np.array([side_mi, side_mi], np.int64))
+        dst_pts = pp[dst_bv]
+        dst_cen = dst_pts[:, :2].mean(axis=0) if len(dst_pts) else None
+        emitted_seam = False
+        if len(src_edges) and len(dst_pts):
+            for u0, u1, u_in in src_edges:
+                p0, p1, pin = pp[u0], pp[u1], pp[u_in]
+                et = p1[:2] - p0[:2]
+                el = float(dnp.hypot(et[0], et[1]))
+                if el <= 1e-6:
+                    continue
+                out_n = np.array([-et[1] / el, et[0] / el])
+                mid_e = 0.5 * (p0[:2] + p1[:2])
+                if float(np.dot(pin[:2] - mid_e, out_n)) > 0.0:
+                    out_n = -out_n
+                if float(np.dot(dst_cen - mid_e, out_n)) <= 0.0:
+                    continue
+                d0_xy = dnp.hypot(dst_pts[:, 0] - p0[0], dst_pts[:, 1] - p0[1])
+                d1_xy = dnp.hypot(dst_pts[:, 0] - p1[0], dst_pts[:, 1] - p1[1])
+                d0_z = np.abs(dst_pts[:, 2] - p0[2])
+                d1_z = np.abs(dst_pts[:, 2] - p1[2])
+                o0 = (dst_pts[:, :2] - p0[:2]) @ out_n
+                o1 = (dst_pts[:, :2] - p1[:2]) @ out_n
+                ok0 = (d0_xy <= 2.40) & (d0_z <= 1.35) & (o0 > -0.35)
+                ok1 = (d1_xy <= 2.40) & (d1_z <= 1.35) & (o1 > -0.35)
+                if not (ok0.any() and ok1.any()):
+                    continue
+                v0 = int(dst_bv[int(np.argmin(np.where(ok0, d0_xy + 0.5 * d0_z, np.inf)))])
+                v1 = int(dst_bv[int(np.argmin(np.where(ok1, d1_xy + 0.5 * d1_z, np.inf)))])
+                n_src = _tri_norm(u0, u1, u_in)
+                tris_pair = [(u0, u1, v0)] if v0 == v1 else [(u0, u1, v1), (u0, v1, v0)]
+                can_top = n_src is not None
+                if can_top:
+                    pair_norms = []
+                    dst_norms = dst_vert_norm.get(v0, []) + ([] if v1 == v0 else dst_vert_norm.get(v1, []))
+                    for ta_i, tb_i, tc_i in tris_pair:
+                        ns = _tri_norm(ta_i, tb_i, tc_i)
+                        if ns is None or float(np.dot(ns, n_src)) < 0.986 or float(ns[2]) < 0.985:
+                            can_top = False
+                            break
+                        if any(float(np.dot(ns, nd)) < 0.986 for nd in dst_norms):
+                            can_top = False
+                            break
+                        pair_norms.append(ns)
+                    if can_top and len(pair_norms) == 2 and float(np.dot(pair_norms[0], pair_norms[1])) < 0.986:
+                        can_top = False
+                mat_seam = top_mi if can_top else side_mi
+                for ta_i, tb_i, tc_i in tris_pair:
+                    _emit_tri(ta_i, tb_i, tc_i, mat_seam)
+                    if not can_top:
+                        ns = _tri_norm(ta_i, tb_i, tc_i)
+                        if ns is not None and float(ns[2]) > 0.65:
+                            # Close the underside of nearly-horizontal concrete seam caps so they are not hollow tabs.
+                            pts_bot = pp[np.array([ta_i, tb_i, tc_i], np.int64)] - np.array([0.0, 0.0, 0.45])
+                            ib0, ib1, ib2 = nv_cur, nv_cur + 1, nv_cur + 2
+                            nv_cur += 3
+                            extra_p.append(pts_bot)
+                            extra_uv.append(np.array([[0.0, 0.0], [0.1, 0.0], [0.0, 0.1]], np.float64))
+                            # Downward-facing triangle (cr[2] < 0)
+                            cr_b = np.cross(pts_bot[1] - pts_bot[0], pts_bot[2] - pts_bot[0])
+                            if float(cr_b[2]) > 0.0:
+                                extra_t.append(np.array([[ib0, ib2, ib1]], np.int64))
+                            else:
+                                extra_t.append(np.array([[ib0, ib1, ib2]], np.int64))
+                            extra_m.append(np.array([side_mi], np.int64))
+                emitted_seam = True
+        if not emitted_seam:
+            b_a = p_a - np.array([0.0, 0.0, 0.22])
+            b_b = p_b - np.array([0.0, 0.0, 0.22])
+            ia_bot, ib_bot = nv_cur, nv_cur + 1
+            nv_cur += 2
+            extra_p.append(np.vstack([b_a, b_b]))
+            extra_uv.append(np.array([[0.0, 0.0], [0.1, 0.05]], np.float64))
+            extra_t.append(np.array([[idx_a, idx_b, ib_bot], [idx_a, ib_bot, ia_bot]], np.int64))
+            extra_m.append(np.array([side_mi, side_mi], np.int64))
         c_uf[_cf(cb)] = _cf(ca)
     if not extra_t:
         return pp, tt, uu, mm
-    return (np.vstack([pp] + extra_p), np.vstack([tt] + extra_t),
-            np.vstack([uu] + extra_uv), np.concatenate([mm] + extra_m))
+    if extra_p:
+        pp = np.vstack([pp] + extra_p)
+        uu = np.vstack([uu] + extra_uv)
+    return pp, np.vstack([tt] + extra_t), uu, np.concatenate([mm] + extra_m)
 
 
 def skirt(el, er, z, dd, e, ov, bank=0.0):
@@ -6025,6 +6655,12 @@ def _pad(ring, centre, origin, P, T, UV, M, top, side, field=None):
     M.append(np.full(2 * k, side))
 
 
+def _portal_deck_off(p):
+    """Return lateral offset from anchored portal pier point p[:2] to the supported bridge deck center."""
+    portal = p[8] if len(p) > 8 and isinstance(p[8], tuple) and p[8] and p[8][0] == "portal" else None
+    return float(portal[4]) if portal is not None and len(portal) > 4 else 0.0
+
+
 def _portal_columns(p):
     """Return (z_road, left_c, right_c, cap_bot) for a valid portal-tagged pier, or False if it fails bounds."""
     portal = p[8] if len(p) > 8 and isinstance(p[8], tuple) and p[8] and p[8][0] == "portal" else None
@@ -6113,20 +6749,21 @@ def _piers_clear(piers, rb, context=None):
         thick = p[7] if len(p) > 7 else None
         c_xy = np.array([x, y], np.float64)
         nrm = np.array([-uy, ux], np.float64)
+        c_deck_xy = c_xy + nrm * _portal_deck_off(p)
         # Reject cap/portal piers skewed > 27.5 deg relative to the supported bridge deck tangent
         if deck_dirs and thick is None:
             best_d_dk = float("inf")
             best_dot_dk = 1.0
-            q_pt = c_xy[None, :]
+            q_pt = c_deck_xy[None, :]
             for d_mid, d_hw, d_z, d_tang in deck_dirs:
                 dd, zz = _seg_nearest_z(q_pt, d_mid, d_z)
                 if float(dd[0]) <= d_hw + 2.5 and abs(float(zz[0]) - float(zt)) <= 4.0 and float(dd[0]) < best_d_dk:
                     a, b = d_mid[:-1, :2], d_mid[1:, :2]
                     ab = b - a
                     l2 = np.maximum((ab * ab).sum(1), 1e-12)
-                    f = np.clip(((c_xy[None] - a) * ab).sum(1) / l2, 0.0, 1.0)
+                    f = np.clip(((c_deck_xy[None] - a) * ab).sum(1) / l2, 0.0, 1.0)
                     proj = a + f[:, None] * ab
-                    si = int(np.argmin(dnp.hypot(proj[:, 0] - c_xy[0], proj[:, 1] - c_xy[1])))
+                    si = int(np.argmin(dnp.hypot(proj[:, 0] - c_deck_xy[0], proj[:, 1] - c_deck_xy[1])))
                     best_d_dk = float(dd[0])
                     best_dot_dk = abs(float(ux) * float(d_tang[si, 0]) + float(uy) * float(d_tang[si, 1]))
             if best_dot_dk < 0.887:
@@ -6334,7 +6971,7 @@ MEDIAN_ALONG_M = 1.2    # ... or m (its edge points' spacing)
 MEDIAN_INSIDE_M = 0.3   # m: and no further inside this deck's edge
 
 
-def _median_gaps(rb, context=(), skip=()):
+def _median_gaps(rb, context=(), skip=(), stepped_out=None):
     """Per deck ribbon (left, right, opposite left, opposite right): the gap (m) from each edge point to the nearest
     edge of another deck within MEDIAN_JOIN_M at about its height (PARAPET_COVER_DZ), else 0: a median between two
     carriageways' decks; and whether that deck carries the opposite traffic (both one-way, their chunks' "tdir").
@@ -6354,16 +6991,14 @@ def _median_gaps(rb, context=(), skip=()):
         edges.append((key, np.c_[right, z], tv))
     out = []
     for n, ((left, right, v, m, layer, z), c) in enumerate(rb):
-        if n in skip:
-            out.append(None)
-            continue
         own = c.get("fid", ("own", n))
         mine = _travel_vec(left, right, c.get("tdir", 0))
-        sides, opps, hit_owners, overs = [], [], [], []
+        sides, opps, hit_owners, overs, step_sides = [], [], [], [], []
         for E, out_ in ((np.c_[left, z], left - right), (np.c_[right, z], right - left)):
             g = np.zeros(len(E))
             opp = np.zeros(len(E), bool)
             over = np.zeros(len(E), bool)
+            stp = np.zeros(len(E), bool)
             own_hit = [None] * len(E)
             tan = np.gradient(E[:, :2], axis=0) if len(E) > 1 else np.zeros((len(E), 2))
             tan = tan / np.maximum(dnp.hypot(tan[:, 0], tan[:, 1]), 1e-9)[:, None]
@@ -6380,6 +7015,7 @@ def _median_gaps(rb, context=(), skip=()):
                 dz = np.abs(E[:, None, 2] - O[None, :, 2])
                 d = np.where(dz < PARAPET_COVER_DZ, d, np.inf)
                 j = d.argmin(1)
+                dz_j = dz[np.arange(len(E)), j]
                 d = d[np.arange(len(E)), j]
                 # (beside, not behind or ahead: a deck going on from this one's end at a merge was a "median" growing
                 # with the distance back to its end, the slab filled toward it and the parapet gone; the two ramps
@@ -6388,9 +7024,11 @@ def _median_gaps(rb, context=(), skip=()):
                 # one deck: no gap)
                 rel = O[j, :2] - E[:, :2]
                 along = np.abs((rel * tan).sum(1))
-                # (nor this edge's end on another's end: one deck going on from the other, the parapet going on too)
+                # (nor this edge's end on another's end when end-to-end; keep parallel side-by-side twin ends)
                 ends = np.zeros(len(E), bool)
-                ends[[0, -1]] = (j[[0, -1]] == 0) | (j[[0, -1]] == len(O) - 1)
+                for ei in (0, -1):
+                    if (j[ei] == 0 or j[ei] == len(O) - 1) and float((rel[ei] * out_[ei]).sum()) <= 0.5 * float(d[ei]):
+                        ends[ei] = True
                 against = (mine * tv[j]).sum(1) < -0.5
                 # (opposite traffic over each other's slab still gets its median barrier between them)
                 hit = ((d < MEDIAN_JOIN_M) & ((g == 0) | (d < g)) & (along <= np.maximum(MEDIAN_ALONG * d, MEDIAN_ALONG_M))
@@ -6398,12 +7036,14 @@ def _median_gaps(rb, context=(), skip=()):
                 g = np.where(hit, np.maximum(d, 1e-3), g)
                 opp = np.where(hit, against, opp)
                 over = np.where(hit, (rel * out_).sum(1) < 0.0, over)     # (its edge over this slab: _opposite)
+                stp = np.where(hit, dz_j > COP_TOL_M, stp)
                 for idx in np.flatnonzero(hit):
                     own_hit[idx] = owner
             sides.append(g)
             opps.append(opp)
             hit_owners.append(own_hit)
             overs.append(over)
+            step_sides.append(stp)
         # (an edge facing away from the other deck is near it too where the decks are narrow: only the nearer edge
         # of the two faces the median when both edges saw the same target deck; when facing different decks on left
         # and right, both medians are kept, #651)
@@ -6413,6 +7053,17 @@ def _median_gaps(rb, context=(), skip=()):
         gl = np.where(both & (gl > gr), 0.0, gl)
         gr = np.where(both & (gr >= sides[0]), 0.0, gr)
         gl, gr = _fill_short(gl, MEDIAN_FILL_PTS), _fill_short(gr, MEDIAN_FILL_PTS)
+        if stepped_out is not None:
+            sl_p = step_sides[0] & (gl > 0)
+            sr_p = step_sides[1] & (gr > 0)
+            if len(sl_p) >= 2:
+                sl_p = (sl_p | np.r_[False, sl_p[:-1]] | np.r_[sl_p[1:], False]) & (gl > 0)
+            if len(sr_p) >= 2:
+                sr_p = (sr_p | np.r_[False, sr_p[:-1]] | np.r_[sr_p[1:], False]) & (gr > 0)
+            stepped_out.append((sl_p, sr_p))
+        if n in skip:
+            out.append(None)
+            continue
         out.append((gl, gr, opps[0] & (gl > 0), opps[1] & (gr > 0), overs[0] & (gl > 0), overs[1] & (gr > 0)))
     return out
 
@@ -7104,7 +7755,7 @@ def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=()):
     """
     if _rb is None and pads and isinstance(chunks, list) and not any(c.get("rs_face") for c in chunks):
         import roads
-        chunks[:] = roads.clip_marks_outside_pads(chunks, pads)
+        chunks[:] = roads.clip_marks_outside_pads(chunks, pads, ground=ground)
     chunks, context = _slab_chunks(_shown(chunks)), _slab_chunks(_shown(context))
     junctions = _junction_surfaces(chunks, context, ground=ground)
     if _rb is None:
@@ -7114,6 +7765,7 @@ def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=()):
         dch = [c for c in chunks if c.get("deck")]
         rb = trim_overlaps([(r, c) for r, c in ribbon_pairs(dch) if r[5] is not None], cr_all,
                            junctions, coplanar=_coplanar_decks())
+        rb, _ = _trim_parallel_deck_over_ground(rb, ground)
     else:
         rb = _rb
     face_runs = [dict(run, deck=-1-i) for i, c in enumerate(chunks) for run in c.get("deck_runs", ())]
@@ -7127,10 +7779,13 @@ def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=()):
     cr = [r for r in ribbons(list(context)) if r[5] is not None]
     cov_ctx = [(r, c) for r, c in zip(cr, context)] + approaches
     covered = _parapet_cover([(r, c) for r, c in rb], cov_ctx)
+    stepped_medians = []
     medians = _median_gaps([(r, c) for r, c in rb],
                            [(r, c) for r, c in zip(ribbons(list(context)), context)
                             if r[5] is not None and not c.get("tunnel")],
-                           skip={n for n, (_r, c) in enumerate(rb) if c.get("rch") or c.get("tunnel")})
+                           skip={n for n, (_r, c) in enumerate(rb) if c.get("rch") or c.get("tunnel")},
+                           stepped_out=stepped_medians)
+    gr_corrs = _ground_corridors(ground)
     out = face_runs
     for n, ((left, right, v, _m, _layer, z), c) in enumerate(rb):
         if c.get("surface_ref") or c.get("tunnel"):       # deck() draws the tunnel floor without parapets
@@ -7254,11 +7909,12 @@ def _pier(p, origin, P, T, UV, M, mat):
         if c_dim is None:
             return
         ht_c, hn_c = c_dim
+        c_dk = c + nrm * _portal_deck_off(p)
         mid_lat = 0.5 * (left_c + right_c)
         cap_half = min(12.4, 0.5 * (right_c - left_c) + min(hn_c, PIER_COLUMN_DRAWN / 2))
-        boxes.append((c + nrm * mid_lat, PIER_SHAFT_T / 2 + 0.15, cap_half, cap_bot, zt, 0.0))
+        boxes.append((c_dk + nrm * mid_lat, PIER_SHAFT_T / 2 + 0.15, cap_half, cap_bot, zt, 0.0))
         for lat in (left_c, right_c):
-            boxes.append((c + nrm * lat, ht_c, hn_c, zb, cap_bot, 0.0))
+            boxes.append((c_dk + nrm * lat, ht_c, hn_c, zb, cap_bot, 0.0))
     elif median is not None:
         ht, hn = float(median[1]), float(median[2])
         offs = median[3] if len(median) > 3 else (0.0,)
@@ -7311,7 +7967,7 @@ def _pier(p, origin, P, T, UV, M, mat):
         else:
             ht_sh = min(PIER_SHAFT_T / 2, max(0.36, (pw + 2.0 * grow_w) / 4.90 - 0.5 * grow_w))
             boxes.append((c, ht_sh, 0.5 * pw, zb, zt - PIER_CAP_H, PIER_TAPER))
-    for cc, ht, hn, z0, z1, taper in boxes:
+    for idx_b, (cc, ht, hn, z0, z1, taper) in enumerate(boxes):
         grow = taper * max(z1 - z0, 0.0)
         top = [cc + t * a * ht + nrm * b * hn for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
         bot = [cc + t * a * (ht + grow * 0.5) + nrm * b * (hn + grow) for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
@@ -7323,7 +7979,15 @@ def _pier(p, origin, P, T, UV, M, mat):
         for i in range(4):                      # sides (outward: the corners go counter-clockwise from above)
             a, b = i, (i + 1) % 4
             tri += [(a, b + 4, b), (a, a + 4, b + 4)]
-        tri += [(0, 1, 2), (0, 2, 3)]           # top
+        covered_top = z1 < float(zt) - 0.05 and any(
+            idx_c != idx_b
+            and abs(float(z1) - float(cz0)) <= 1e-4
+            and abs(float(dnp.dot(cc - ccc, t))) + ht <= cht + 1e-4
+            and abs(float(dnp.dot(cc - ccc, nrm))) + hn <= chn + 1e-4
+            for idx_c, (ccc, cht, chn, cz0, _cz1, _ct) in enumerate(boxes)
+        )
+        if not covered_top:
+            tri += [(0, 1, 2), (0, 2, 3)]       # top
         tri = np.array(tri, np.int64)
         # outward winding: check one side's normal against the outward direction, flip all if wrong
         Vn = V[tri]
@@ -7961,16 +8625,18 @@ def _densify_ribbon_near_bores(bi, left, right, v, z, bore_envs, origin):
 
 
 def _filter_intruding_sidewall_tris(tri, pts, cen, nrm, bi, bore_envs, lane_envs):
-    """Drop non-crown inner sidewall triangles intruding into connected bores or squeezed twin/gore lanes."""
+    """Drop non-crown inner sidewall triangles and lower-bore crowns intruding inside overlapping sibling bores."""
     if len(tri) == 0:
         return tri
     nlen = np.maximum(dnp.hypot(dnp.hypot(nrm[:, 0], nrm[:, 1]), nrm[:, 2]), 1e-12)
     nz = nrm[:, 2] / nlen
     keep = np.ones(len(tri), dtype=bool)
-    cand_mask = nz >= -0.78
+    allow_crown = len(bore_envs) >= 2
+    cand_mask = (nz >= -0.78) if not allow_crown else np.ones(len(tri), dtype=bool)
     if not np.any(cand_mask):
         return tri
     c_idx = np.flatnonzero(cand_mask)
+    is_sidewall = nz[c_idx] >= -0.78
     tv = pts[tri[c_idx]]
     s_parts = [cen[c_idx][:, None, :], tv]
     for f_q in (0.25, 0.50, 0.75):
@@ -8014,7 +8680,10 @@ def _filter_intruding_sidewall_tris(tri, pts, cen, nrm, bi, bore_envs, lane_envs
             if (-hr_m + 0.18) < lat_v < (hl_m - 0.18):
                 keep[c_idx[ii]] = False
     if len(lane_envs) >= 2:
-        flat4 = samp_k.reshape(-1, 3)
+        sw_pos = np.flatnonzero(is_sidewall)
+        if not len(sw_pos):
+            return tri[keep]
+        flat4 = samp_k[sw_pos].reshape(-1, 3)
         self_rk = bore_envs[bi].get("road_key") if bi < len(bore_envs) else None
         near_seen = [None] * len(flat4)
         near_counts = np.zeros(len(flat4), np.int32)
@@ -8068,8 +8737,8 @@ def _filter_intruding_sidewall_tris(tri, pts, cen, nrm, bi, bore_envs, lane_envs
                         near_seen[pi] = {prev, rk_tag}
                         near_counts[pi] = 2
         bad_lane |= (near_counts >= 2)
-        drop_tri = bad_lane.reshape(nc, nk_s).any(axis=1)
-        keep[c_idx[drop_tri]] = False
+        drop_tri = bad_lane.reshape(len(sw_pos), nk_s).any(axis=1)
+        keep[c_idx[sw_pos[drop_tri]]] = False
     return tri[keep]
 
 
@@ -8753,11 +9422,11 @@ def _plaza_prefix_sig(P_arr):
     return bytes(np.round(np.asarray(P_arr[:k, :3], np.float64), 4).tobytes())
 
 
-def _stash_plaza_grid(P_arr, origin, grid_pack, lift, frame=None, elev_fn=None):
+def _stash_plaza_grid(P_arr, origin, grid_pack, lift, frame=None, elev_fn=None, slab_tris=None, n_build_tris=0):
     if P_arr is None or not len(P_arr) or grid_pack is None:
         return
     key = (len(P_arr), _plaza_prefix_sig(P_arr))
-    val = (np.asarray(origin, np.float64).copy(), grid_pack, float(lift), frame, elev_fn)
+    val = (np.asarray(origin, np.float64).copy(), grid_pack, float(lift), frame, elev_fn, slab_tris, int(n_build_tris))
     with _PLAZA_GRIDS_LOCK:
         _PLAZA_GRIDS[key] = val
         _PLAZA_GRIDS.move_to_end(key)
@@ -8790,17 +9459,39 @@ def _refine_merged_plaza_tris(mesh):
     """Subdivide and re-drape coarse merged plaza triangles crossing steep road-bank edges (> 0.70 slope dropped)."""
     P, T, UV, mats, M = mesh[:5]
     uvs2 = mesh[5] if len(mesh) > 5 else None
-    p_mis = [i for i, m in enumerate(mats) if str(m) in _PLAZA_MESH_MATS]
-    if not p_mis or not len(T) or M is None:
+    if not len(T) or M is None:
         return mesh
+    got = _lookup_plaza_grid(P)
+    if got is not None:
+        origin_s, _gp, _lv, _fr, _ef, slab_tris, n_build_tris = got
+        if slab_tris is not None and len(T) > n_build_tris:
+            m_arr_s = np.asarray(M, np.int64)
+            is_rd_s = np.array([str(m).startswith(("road_", "line_")) or str(m) == "crossing_white" for m in mats], bool)[m_arr_s]
+            cand_post = np.arange(len(T)) >= n_build_tris
+            cand_s = cand_post & is_rd_s
+            if cand_s.any():
+                o_s = np.asarray(origin_s, np.float64)
+                P, UV, T, M, _aux_e, uvs2 = _clip_tris_under_slabs(
+                    np.asarray(P, np.float64),
+                    np.asarray(UV, np.float64),
+                    np.asarray(T, np.int64),
+                    m_arr_s,
+                    cand_s,
+                    slab_tris[0] - o_s,
+                    slab_tris[1] - o_s,
+                    slab_tris[2] - o_s,
+                    uvs2=np.asarray(uvs2, np.float64) if uvs2 is not None else None,
+                )
+    p_mis = [i for i, m in enumerate(mats) if str(m) in _PLAZA_MESH_MATS]
+    if not p_mis or not len(T):
+        return (P, T, UV, mats, M) if uvs2 is None else (P, T, UV, mats, M, uvs2)
     m_arr = np.asarray(M, np.int64)
     is_p = np.isin(m_arr, p_mis)
     if not is_p.any():
-        return mesh
-    got = _lookup_plaza_grid(P)
+        return (P, T, UV, mats, M) if uvs2 is None else (P, T, UV, mats, M, uvs2)
     if got is None:
-        return mesh
-    origin, (g_arr, gi0, gj0), lift_val, frame_ref, elev_ref = got
+        return (P, T, UV, mats, M) if uvs2 is None else (P, T, UV, mats, M, uvs2)
+    origin, (g_arr, gi0, gj0), lift_val, frame_ref, elev_ref, _slab_t, _n_bt = got
     p_tris = np.asarray(T[is_p], np.int64)
     p_mats = m_arr[is_p]
     # Clone plaza vertex slots so shared indices (if any) on road triangles stay untouched.

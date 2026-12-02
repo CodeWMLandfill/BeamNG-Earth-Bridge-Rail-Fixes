@@ -2926,6 +2926,80 @@ def couple_neighbours(plans, specs, trend):
         p.z = np.asarray(p.z, np.float64) + dnp.matmul(kern, delta)
 
 
+def _align_shared_abutments(plans, specs):
+    """Align coincident bridge-abutment endpoints across meeting plans when fill_abutment fires asymmetrically on one
+    branch (higher rank wins; tie broken by highest road_rank then lowest index), blending smoothly along the adjusted
+    plan so a shared abutment node cannot freeze a multi-metre step."""
+    if not plans:
+        return 0
+    f64 = np.float64
+    pts = []
+    for idx, p in enumerate(plans):
+        xy = getattr(p, "xy", None)
+        z = getattr(p, "z", None)
+        ab = getattr(p, "abut", None)
+        if xy is None or z is None or ab is None or len(xy) < 2 or len(z) != len(xy):
+            continue
+        sp = specs[idx] if idx < len(specs) else None
+        is_lk = bool(sp is not None and (getattr(sp, "link", False) or str(getattr(sp, "cls", "") or "").endswith("_link")))
+        rr = int(road_rank(sp)) if sp is not None else -1
+        rk = int(getattr(p, "rank", GRADE_RANK_NONE))
+        key = (rk, rr, 0 if is_lk else 1, -idx)
+        for ei in (0, 1):
+            if not ab[ei]:
+                continue
+            vi = 0 if ei == 0 else -1
+            pts.append((idx, ei, np.asarray(xy[vi, :2], f64), float(z[vi]), key))
+    if len(pts) < 2:
+        return 0
+    tol2 = float(JOINT_TOL_M) * float(JOINT_TOL_M)
+    used = [False] * len(pts)
+    moves = {}
+    for a in range(len(pts)):
+        if used[a]:
+            continue
+        used[a] = True
+        grp = [pts[a]]
+        pa = pts[a][2]
+        for b in range(a + 1, len(pts)):
+            if used[b]:
+                continue
+            pb = pts[b][2]
+            if dnp.sq(pa[0] - pb[0]) + dnp.sq(pa[1] - pb[1]) <= tol2:
+                used[b] = True
+                grp.append(pts[b])
+        if len(grp) < 2:
+            continue
+        zs = [it[3] for it in grp]
+        if max(zs) - min(zs) <= 0.05:
+            continue
+        winner = max(grp, key=lambda it: (it[3], it[4]))
+        z_ref = winner[3]
+        for pidx, ei, _pt, z_cur, _k in grp:
+            dz = z_ref - z_cur
+            if abs(dz) > 0.05:
+                moves.setdefault(pidx, []).append((ei, dz))
+    if not moves:
+        return 0
+    changed = 0
+    for pidx, end_list in moves.items():
+        p = plans[pidx]
+        pxy = np.asarray(p.xy, f64)[:, :2]
+        s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(pxy, axis=0).T))]
+        L_p = float(s[-1])
+        if L_p <= 1e-6:
+            continue
+        out_z = np.asarray(p.z, f64).copy()
+        for ei, dz in end_list:
+            run = min(L_p, max(20.0, 1.5 * abs(dz) / 0.05))
+            a_dist = s if ei == 0 else (L_p - s)
+            t = np.clip(1.0 - a_dist / run, 0.0, 1.0)
+            out_z += dz * (t * t * (3.0 - 2.0 * t))
+        p.z = out_z
+        changed += 1
+    return changed
+
+
 def snap_junctions(plans, specs):
     """A side road's end at a junction takes the height of the road it joins, eased in over
     JUNCTION_TAPER_M along the side road (each road is smoothed on its own: a side road met the main road up to a metre
@@ -2937,6 +3011,7 @@ def snap_junctions(plans, specs):
     teleport's road plans in Python, 2026-10-30)."""
     if not plans:
         return
+    _align_shared_abutments(plans, specs)
     rank = np.array([road_rank(sp) for sp in specs], np.int64)
     js = _Junctions(plans)
     changed = js.snap(rank)
@@ -3852,6 +3927,19 @@ class _Planner:
             self.__dict__.get("_road_kept", {}).pop(key, None)
             return self.cells[key]
 
+    def _urban_context(self):
+        """Resolve (urban_fn, left_hand) consistently for bridge specs, ground road specs, and tapers."""
+        urban_fn = getattr(self.store, "urban", None) if self.store is not None else None
+        lh_br = bool(getattr(self.store, "left_hand", False)) if self.store is not None else False
+        if urban_fn is None:
+            bw_mod = sys.modules.get("blockworker")
+            bw_sf = getattr(getattr(bw_mod, "_s", None), "surface", None) if bw_mod is not None else None
+            urban_fn = getattr(bw_sf, "urban", None)
+            if urban_fn is None:
+                veg_mod = sys.modules.get("vegetation")
+                urban_fn = getattr(getattr(veg_mod, "surface", None), "urban", None) if veg_mod is not None else None
+        return urban_fn, lh_br
+
     def _make_cell(self, key):
         """(plans, keeps, covers, opens, stage) of cell key, or None when its roads could not be fetched: its roads'
         plans (_road_stage) and its tunnels' (their open sections and mouths), the tunnels as the process's tunnel
@@ -3892,15 +3980,7 @@ class _Planner:
             # reads them: the ground inside a deck's span is held to its soffit and abutment seat, never over the deck)
             bspecs = roadsmod.bridge_specs(feats)
             has_br = any(b is not None for b in bspecs)
-            urban_fn = getattr(self.store, "urban", None) if self.store is not None else None
-            lh_br = bool(getattr(self.store, "left_hand", False)) if self.store is not None else False
-            if urban_fn is None:
-                bw_mod = sys.modules.get("blockworker")
-                bw_sf = getattr(getattr(bw_mod, "_s", None), "surface", None) if bw_mod is not None else None
-                urban_fn = getattr(bw_sf, "urban", None)
-                if urban_fn is None:
-                    veg_mod = sys.modules.get("vegetation")
-                    urban_fn = getattr(getattr(veg_mod, "surface", None), "urban", None) if veg_mod is not None else None
+            urban_fn, lh_br = self._urban_context()
             rspecs_br = roadsmod.road_specs(feats, urban_fn, self.widths, lh_br) if has_br else None
             lshifts_br = roadsmod.lane_shifts(feats, urban_fn, self.widths, lh_br) if has_br else None
             rtapers_br = roadsmod.road_tapers(feats, urban_fn, self.widths, lh_br) if has_br else None
@@ -4122,9 +4202,10 @@ class _Planner:
                 self.failed[key] = time.monotonic()
             return None
         plans = []
+        urban_fn, lh_br = self._urban_context()
         if feats is not None and len(feats):
-            specs = roadsmod.road_specs(feats, None, self.widths)
-            placement = roadsmod.placement_context([feats], None, self.widths)     # (as the road tiles draw them)
+            specs = roadsmod.road_specs(feats, urban_fn, self.widths, lh_br)
+            placement = roadsmod.placement_context([feats], urban_fn, self.widths)     # (as the road tiles draw them)
             parts, ids, clipped, rings, pids = [], [], [], [], []
             rough = [] if drivefeat.UNPAVED else None       # (BNE_UNPAVED: each part's mapped grade, rough_gain)
             box = self._clip_box(key)
@@ -4200,7 +4281,7 @@ class _Planner:
                     # road's, roads.SPEED_TAPERS)
                     if fi >= 0 and (roadsmod.SPEED_TAPERS or lanesections.profile(feats, fi)):
                         la, lo, _ = self.frame.enu_to_geodetic(p.xy[:, 0], p.xy[:, 1], 0.)
-                        tp = roadsmod.road_tapers(feats, None, self.widths)[fi]
+                        tp = roadsmod.road_tapers(feats, urban_fn, self.widths)[fi]
                         ws = roadsmod.taper_widths(part[1].width, tp, lo, la)
                         if ws is not None:
                             set_widen(p, (ws - part[1].width) / 2.)
@@ -5094,10 +5175,19 @@ class _Planner:
         freeway_approach = set()        # (approaches onto a deck over a freeway: ramp_envelope's seeds with the junctions')
         floor = [np.asarray(p.z, np.float64).copy() for _f, p in plans]     # (the plans before any ramp: its floor)
         skip_roads = [
-            (j, np.asarray(po.xy, np.float64)[:, :2], float(po.half),
-             int(getattr(po, "rid", -1) or -1))
+            (j, np.asarray(po.xy, np.float64)[:, :2],
+             np.asarray(po.xy, np.float64)[:, :2].min(0), np.asarray(po.xy, np.float64)[:, :2].max(0),
+             float(po.half), int(getattr(po, "rid", -1) or -1))
             for j, (_fo, po) in enumerate(plans)
             if specs[j] is not None and _never_raised(specs[j]) and len(po.xy) >= 2
+        ]
+        rh_plans = [
+            (np.asarray(po.xy, np.float64)[:, :2],
+             np.asarray(po.xy, np.float64)[:, :2].min(0) - 1.6,
+             np.asarray(po.xy, np.float64)[:, :2].max(0) + 1.6,
+             float(po.road_half))
+            for _fo, po in plans
+            if len(po.xy) >= 2 and getattr(po, "road_half", None) is not None
         ]
         for i, (fid, p) in enumerate(plans):
             if not touch[i].any():
@@ -5173,8 +5263,12 @@ class _Planner:
                     if pn > 1e-6:
                         pu = p_dir / pn
                         reach_sk = float(p.half) + SLOPE_RUN * float(lift) + APPROACH_GAP_M
-                        for j_sk, sxy, shalf, srid in skip_roads:
+                        plo, phi = pxy_2.min(0), pxy_2.max(0)
+                        for j_sk, sxy, slo, shi, shalf, srid in skip_roads:
                             if j_sk == i or (p_rid >= 0 and srid == p_rid):
+                                continue
+                            pad_sk = reach_sk + shalf
+                            if shi[0] < plo[0] - pad_sk or slo[0] > phi[0] + pad_sk or shi[1] < plo[1] - pad_sk or slo[1] > phi[1] + pad_sk:
                                 continue
                             d_sk = roadsmod._seg_dist(pxy_2, sxy[:-1], sxy[1:])
                             idx_p, idx_s = np.unravel_index(int(np.argmin(d_sk)), d_sk.shape)
@@ -5197,6 +5291,39 @@ class _Planner:
                     a_wall = approach_add(p.xy, at_end, lift, w_half, eff_others,
                                           APPROACH_WALL_SIDE_RUN, None,
                                           fill_z=p.z if APPROACH_FILL else None)
+                    wall_end = 0.0 if a_wall is None else float(a_wall[-1 if at_end else 0])
+                    if wall_end < lift - 0.25 and eff_others and rh_plans:
+                        # An adjacent urban street's half already includes >= 2 m sidewalk/curb width; in retaining
+                        # wall mode keep full clearance from its roadway + 0.5 m curb without an extra gap moat.
+                        p2_w = np.asarray(p.xy, np.float64)[:, :2]
+                        pad_w = w_half + APPROACH_WALL_SIDE_RUN * float(lift) + APPROACH_GAP_M + 8.0
+                        wlo, whi = p2_w.min(0) - pad_w, p2_w.max(0) + pad_w
+                        tight_others = []
+                        tightened = False
+                        for ox, oh in eff_others:
+                            oxy = np.asarray(ox, np.float64)[:, :2]
+                            orh = None
+                            if (len(oxy) >= 2 and oxy[:, 0].max() + float(oh) >= wlo[0]
+                                    and oxy[:, 0].min() - float(oh) <= whi[0]
+                                    and oxy[:, 1].max() + float(oh) >= wlo[1]
+                                    and oxy[:, 1].min() - float(oh) <= whi[1]):
+                                mid_o = oxy[len(oxy) // 2]
+                                mx, my = float(mid_o[0]), float(mid_o[1])
+                                for p_xy, rlo, rhi, p_rh in rh_plans:
+                                    if float(rlo[0]) <= mx <= float(rhi[0]) and float(rlo[1]) <= my <= float(rhi[1]):
+                                        if float(roadsmod._seg_dist(mid_o[None], p_xy[:-1], p_xy[1:]).min()) <= 1.5:
+                                            orh = p_rh
+                                            break
+                            if orh is not None and float(oh) > orh + 0.5:
+                                oh = max(orh + 0.5, float(oh) - APPROACH_GAP_M)
+                                tightened = True
+                            tight_others.append((ox, oh))
+                        if tightened:
+                            a_tight = approach_add(p.xy, at_end, lift, w_half, tight_others,
+                                                   APPROACH_WALL_SIDE_RUN, None,
+                                                   fill_z=p.z if APPROACH_FILL else None)
+                            if a_tight is not None and float(a_tight[-1 if at_end else 0]) > wall_end + 0.25:
+                                a_wall = a_tight
                     if a_wall is not None and float(a_wall[-1 if at_end else 0]) > end_add + 0.25:
                         a = a_wall
                         wall_half = w_half if wall_half is None else min(wall_half, w_half)
@@ -5723,7 +5850,7 @@ class _Planner:
                     got = np.maximum(got, [self._end_filled(b, False), self._end_filled(b, True)])
                 ez[j] = got
             return got
-        cands, decks, cand_xs, cand_cw = [], [], [], []
+        cands, decks, cand_xs, cand_cw, cand_meta_up, dead_end_hits = [], [], [], [], [], []
         signed = set()                  # (the candidates under a rail deck whose road has a height limit)
         for i, cr in enumerate(crs):
             if not cr:
@@ -5792,6 +5919,7 @@ class _Planner:
                 cands.append((i, float(s[j] + t[j] * (s[j + 1] - s[j])), deck - clear))
                 decks.append((deck, fixed))
                 cand_xs.append((bi, pt))
+                cand_meta_up.append((float(arc_b), float(L), float(depth), float(s[-1])))
                 cand_cw.append(None if cz is None else deck - (CW_HEADROOM_M + roadsmod.deck_depth(
                     roadsmod.geom_span([b])) + ROAD_LIFT))
         if not cands:
@@ -5846,6 +5974,14 @@ class _Planner:
                 continue                        # (a short rail bridge over a road on level ground: no bridge, a level
                                                 # crossing; railways.parts lays it on the ground: plan 035)
             if lidar and not fixed and deck < z + UNDER_LIDAR_DECK_M:
+                arc_u, L_u, depth_u, L_ln_u = cand_meta_up[n_c]
+                if (not rail_span[bi] and str(ground[gids[i]][3]) not in APPROACH_SKIP and L_ln_u >= 35.0
+                        and APPROACH_MIN_CROSS_M <= min(arc_u, L_u - arc_u) < roadsmod.AT_GRADE_REACH_M
+                        and (sc <= 6.0 or L_ln_u - sc <= 6.0)):
+                    b_u = spans[bi][0]
+                    bh_u = next((float(oh) for ol, oh in over if len(ol) == len(b_u)
+                                 and float(dnp.hypot(*(ol[0, :2] - b_u[0, :2]))) < 0.5), 5.0)
+                    dead_end_hits.append((i, 0 if sc <= 6.0 else 1, pt, float(deck), float(depth_u), bh_u))
                 continue                        # (the ends' ground is not the deck: the road keeps its own, the deck
                                                 # rises; a never-raised deck, a railway's or a motorway's, cannot)
             target = max(top, z - UNDER_MAX_DROP_M)
@@ -5855,9 +5991,13 @@ class _Planner:
                 target = max(target, floor)     # (not under the sea's surface: its water tiles would flood it)
             if target < z - 0.1:
                 requirements.append((i, sc, z - target))
-        if not requirements:
-            return False
-        return self._apply_underpass_reqs(key, box, plans, xys, lines, gids, ground, requirements, coarse, xs_floor)
+        res_up = (self._apply_underpass_reqs(key, box, plans, xys, lines, gids, ground, requirements, coarse, xs_floor)
+                  if requirements else False)
+        free_ab_up = [p2 for b_u, _L_u, _f_u, r_u in spans if not r_u for p2 in (b_u[0, :2], b_u[-1, :2])]
+        skip_up = {gids[int(r[0])][0] for r in requirements} if res_up else ()
+        dipped_dead = self._dip_dead_end_plans(plans, lines, gids, ground, dead_end_hits,
+                                                 free_abuts=free_ab_up, skip_fids=skip_up)
+        return bool(res_up or dipped_dead)
 
     def _apply_underpass_reqs(self, key, box, plans, xys, lines, gids, ground, requirements, coarse, xs_floor=(),
                               preserve_rank=False, allow_street_runs=True, bridge_abuts=(), unpin_ends=(),
@@ -6029,6 +6169,113 @@ class _Planner:
             set_widen(np_, getattr(p, "widen", None))
             plans[n] = (fid, np_)
         return any_dipped
+
+    def _dip_dead_end_plans(self, plans, lines, gids, ground, hits, free_abuts=(), skip_fids=()):
+        """Smoothly ramp down unjoined dead-end minor roads that terminate under a low short bridge span."""
+        if not plans or not hits:
+            return False
+        f64 = np.float64
+        floor = seatiles.SEA_E + UNDER_SEA_M
+        ab_arr = np.asarray(free_abuts, f64).reshape(-1, 2) if len(free_abuts) else None
+        best_by_line = {}
+        for i_ln, end_i, _pt, deck_z, depth, b_half in hits:
+            fid_i, cls_i = gids[i_ln][0], str(ground[gids[i_ln]][3])
+            if fid_i in skip_fids or cls_i in APPROACH_SKIP:
+                continue
+            xy_i = np.asarray(lines[i_ln], f64)[:, :2]
+            if len(xy_i) < 2:
+                continue
+            s_i = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy_i, axis=0).T))]
+            L_ln = float(s_i[-1])
+            if L_ln < 35.0:
+                continue
+            end_pt = xy_i[0 if end_i == 0 else -1]
+            far_pt = xy_i[-1 if end_i == 0 else 0]
+            if ab_arr is not None and float(dnp.hypot(*(ab_arr - end_pt).T).min()) <= UNDER_NODE_M:
+                continue
+            # Sample densely (> 2.5 m from far_pt) so no unjoined/intermediate T-junction gets displaced.
+            n_samp = max(2, int(math.ceil(L_ln / 2.0)) + 1)
+            s_samp = np.linspace(0.0, L_ln, n_samp)
+            samp_xy = np.c_[dnp.interp(s_samp, s_i, xy_i[:, 0]), dnp.interp(s_samp, s_i, xy_i[:, 1])]
+            interior_pts = samp_xy[dnp.hypot(*(samp_xy - far_pt).T) > 2.5]
+            if not len(interior_pts):
+                continue
+            touches_other = False
+            for o_i, o_ln in enumerate(lines):
+                if o_i == i_ln or len(o_ln) < 2:
+                    continue
+                o_xy = np.asarray(o_ln, f64)[:, :2]
+                ab_o = np.diff(o_xy, axis=0)
+                l2_o = np.maximum((ab_o * ab_o).sum(1), 1e-12)
+                t_o = np.clip(
+                    ((interior_pts[:, None, 0] - o_xy[None, :-1, 0]) * ab_o[None, :, 0]
+                     + (interior_pts[:, None, 1] - o_xy[None, :-1, 1]) * ab_o[None, :, 1]) / l2_o[None],
+                    0.0, 1.0,
+                )
+                d_o = dnp.hypot(
+                    interior_pts[:, None, 0] - (o_xy[None, :-1, 0] + t_o * ab_o[None, :, 0]),
+                    interior_pts[:, None, 1] - (o_xy[None, :-1, 1] + t_o * ab_o[None, :, 1]),
+                )
+                if float(d_o.min()) <= UNDER_NODE_M:
+                    touches_other = True
+                    break
+            if touches_other:
+                continue
+            pref_req = float(deck_z) - (float(depth) + roadsmod.MIN_BRIDGE_HEADROOM_M + 0.35 + ROAD_LIFT)
+            min_req = float(deck_z) - (float(depth) + roadsmod.MIN_BRIDGE_HEADROOM_M + 0.10 + ROAD_LIFT)
+            prev = best_by_line.get(i_ln)
+            if prev is None or pref_req < prev[3]:
+                best_by_line[i_ln] = (end_pt, float(b_half), float(min_req), float(pref_req))
+        if not best_by_line:
+            return False
+
+        dipped = False
+        for i_ln, (end_pt, b_half, min_req, pref_req) in best_by_line.items():
+            fid_i = gids[i_ln][0]
+            for n, (fid, p) in enumerate(plans):
+                if fid != fid_i or len(p.xy) < 2:
+                    continue
+                pxy = np.asarray(p.xy, f64)[:, :2]
+                d0 = float(dnp.hypot(*(pxy[0] - end_pt)))
+                d1 = float(dnp.hypot(*(pxy[-1] - end_pt)))
+                if min(d0, d1) > 2.5:
+                    continue
+                close0 = d0 <= d1
+                sp = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(pxy, axis=0).T))]
+                L_p = float(sp[-1])
+                if L_p < 35.0:
+                    continue
+                rhalf = float(getattr(p, "road_half", None) or p.half)
+                flat_m = min(b_half + rhalf + 2.0, 0.25 * L_p)
+                avail = L_p - flat_m
+                if avail < 20.0:
+                    continue
+                z0 = np.asarray(p.z, f64)
+                z_end = float(z0[0] if close0 else z0[-1])
+                req_top = max(pref_req, z_end - UNDER_MAX_DROP_M)
+                if UNDER_SEA_ON and float(np.max(z0)) >= floor:
+                    req_top = max(req_top, floor)
+                if req_top > min_req or z_end - req_top <= 0.1:
+                    continue
+                s_from_end = sp if close0 else (L_p - sp)
+                u = np.clip((s_from_end - flat_m) / avail, 0.0, 1.0)
+                w = 0.7 * u + 0.3 * (3.0 * u * u - 2.0 * u * u * u)
+                z_target = req_top + (z0 - req_top) * w
+                z1 = np.maximum(np.minimum(z0, z_target), z0 - UNDER_MAX_DROP_M)
+                max_drop = float(np.max(z0 - z1))
+                if max_drop <= 0.1 or float(z1[0] if close0 else z1[-1]) > min_req:
+                    continue
+                if 1.15 * float(z_end - req_top) / avail > 0.14:
+                    continue
+                dipped = True
+                np_ = Plan(p.xy, z1, p.half, p.abut, p.cut, p.road_half)
+                np_.rid, np_.max_wall, np_.bank = p.rid, p.max_wall, getattr(p, "bank", None)
+                np_.rank = GRADE_RANK_NONE if max_drop > UNDER_RANK_DIP_M else getattr(p, "rank", GRADE_RANK_NONE)
+                np_.steep = getattr(p, "steep", False)
+                _copy_plan_flags(p, np_)
+                set_widen(np_, getattr(p, "widen", None))
+                plans[n] = (fid, np_)
+        return dipped
 
     def _lower_portal_bridge_approaches(self, plans, keys, lo, hi, blines, uniq, edges, deg, ab_z_cache):
         """Lower ground plans feeding a tunnel portal when a bridge crosses close inside the tunnel."""
@@ -6344,7 +6591,7 @@ class _Planner:
         for f_p, p_p in plans:
             if f_p not in plan_rh:
                 plan_rh[f_p] = float(getattr(p_p, "road_half", None) or p_p.half)
-        cands, cand_meta = [], []
+        cands, cand_meta, dead_end_cands = [], [], []
         seen_bi_i = {}
         for i, cr in enumerate(crs):
             xy = lines[i]
@@ -6377,6 +6624,12 @@ class _Planner:
                 s_on_line = float(s[j] + t[j] * (s[j + 1] - s[j]))
                 if (has_ab0 and s_on_line <= roadsmod.AT_GRADE_REACH_M) or (has_ab1 and L_ln - s_on_line <= roadsmod.AT_GRADE_REACH_M):
                     continue
+                if (str(cls_i) not in APPROACH_SKIP and L_ln >= 35.0
+                        and APPROACH_MIN_CROSS_M <= d_free_ab < roadsmod.AT_GRADE_REACH_M):
+                    if not joined0 and s_on_line <= 6.0:
+                        dead_end_cands.append((i, 0, pt, bi, float(arc_b), float(L_b), float(uniq[bi][2])))
+                    elif not joined1 and L_ln - s_on_line <= 6.0:
+                        dead_end_cands.append((i, 1, pt, bi, float(arc_b), float(L_b), float(uniq[bi][2])))
                 if (not joined0 and s_on_line <= JOINT_TOL_M) or (not joined1 and L_ln - s_on_line <= JOINT_TOL_M):
                     continue
                 cands.append((i, s_on_line, 0.0))
@@ -6436,10 +6689,8 @@ class _Planner:
                         continue
                     cands.append((i, float(s_ln_sub[oi]), 0.0))
                     cand_meta.append((comp_of[bi], bi, float(s_b_pts[oi]), pt_o))
-        if not cands:
-            return False
-        coarse = self._coarse(key)
-        zc = self._under_ground(lines, [ground[g][1:3] for g in gids], cands, None if coarse else _Decks(over))
+        if not cands and not dead_end_cands:
+            return bool(dipped_portals)
         plan_ends = []
         for _fid, p in plans:
             if len(p.xy) >= 2:
@@ -6460,6 +6711,26 @@ class _Planner:
                     base_e = float(np.asarray(self.elev(np.asarray(la_e), np.asarray(lo_e)), f64).reshape(-1)[0])
                     ab_z_cache[pk] = base_e + (0.0 if fixed else self._end_raised(pt2))
             return ab_z_cache[pk]
+
+        def _resolve_dead_ends(skip_fids=()):
+            if not dead_end_cands:
+                return False
+            hits_d = []
+            for i_d, end_i_d, pt_d, bi_d, arc_d, L_d, bh_d in dead_end_cands:
+                b_d = blines[bi_d]
+                b_fix = uniq[bi_d][1] in APPROACH_SKIP
+                ze0 = _end_z(b_d[0], b_fix)
+                ze1 = _end_z(b_d[-1], b_fix)
+                deck_d = float(ze0 + (arc_d / max(L_d, 1e-6)) * (ze1 - ze0))
+                depth_d = roadsmod.deck_depth(roadsmod.geom_span([blines[k] for k in comps[comp_of[bi_d]]]))
+                hits_d.append((i_d, end_i_d, pt_d, deck_d, depth_d, bh_d))
+            return self._dip_dead_end_plans(plans, lines, gids, ground, hits_d,
+                                             free_abuts=free_abuts, skip_fids=skip_fids)
+
+        if not cands:
+            return bool(_resolve_dead_ends() or dipped_portals)
+        coarse = self._coarse(key)
+        zc = self._under_ground(lines, [ground[g][1:3] for g in gids], cands, None if coarse else _Decks(over))
 
         by_comp = {}
         for idx_c, (ci, bi, arc_b, pt) in enumerate(cand_meta):
@@ -6490,9 +6761,11 @@ class _Planner:
             return _obs_cache[bi_q]
 
         floor = seatiles.SEA_E + UNDER_SEA_M
+        limits = [lim for kc_l in keys for lim in self._cell_enu(kc_l).get("height_limits", ())]
         base_reqs = []
         new_reqs = []
         at_grade_pins = []
+        signed_floors = []
         for ci, items in by_comp.items():
             comp = comps[ci]
             cap_node = {}
@@ -6578,9 +6851,14 @@ class _Planner:
                 i_ln = cands[idx_c][0]
                 cls_i = ground[gids[i_ln]][3]
                 clr_i = roadsmod.crossing_clear(depth_c, cls_i) if roadsmod.LEVEL_SPACING else roadsmod.deck_road_clear(depth_c)
+                if roadsmod.ROAD_SIGNED_ON and limits:
+                    sign_i = roadsmod.road_sign_at(limits, _pt)
+                    if sign_i is not None:
+                        clr_i = min(clr_i, roadsmod.signed_road_clear(sign_i, depth_c))
                 comp_crs.append((lk, arc_r, float(zc[idx_c]), clr_i))
 
-            def _comp_ground(qxy, _ez=_end_z, _elev=self.elev, _er=self._end_raised, _frame=self.frame):
+            er_cache = {}
+            def _comp_ground(qxy, _ez=_end_z, _elev=self.elev, _er=self._end_raised, _frame=self.frame, _erc=er_cache):
                 qxy = np.asarray(qxy, f64).reshape(-1, 2)
                 la_q, lo_q, _ = _frame.enu_to_geodetic(qxy[:, 0], qxy[:, 1], 0.0)
                 gz = np.asarray(_elev(np.asarray(la_q), np.asarray(lo_q)), f64).reshape(-1).copy()
@@ -6596,38 +6874,48 @@ class _Planner:
                         and uniq[k][1] in APPROACH_SKIP
                         for k in comp
                     ):
-                        gz[qi] += _er(qxy[qi])
+                        ek = (round(qx * 2.0), round(qy * 2.0))
+                        ev = _erc.get(ek)
+                        if ev is None:
+                            ev = _er(qxy[qi])
+                            _erc[ek] = ev
+                        gz[qi] += ev
                 return gz
 
             pins_c = gpins if gpins else roadsmod._ground_pins(comp_lines, lines)
             fast_c = roadsmod.FAST_DECK_ENDS and any(str(uniq[k][1]) in roadsmod.FAST_DECK_CLASSES for k in comp)
+            def _solve_comp_zs(crs_in):
+                zs_loc = roadsmod.deck_profile(comp_lines, _comp_ground, crs_in, clear=roadsmod.deck_road_clear(depth_c),
+                                               pins=pins_c, fast=fast_c)
+                eff_loc = [np.asarray(v, f64).copy() for v in zs_loc]
+                if _rz_prov is not None and getattr(_rz_prov, "enabled", False):
+                    for lk_k, bi_k in enumerate(comp):
+                        obs_raw = _obs_deck_z(bi_k, blines[bi_k], np.asarray(edges[bi_k][2], f64))
+                        if obs_raw is None:
+                            continue
+                        obs_lk = dnp.interp(comp_sb[lk_k], np.asarray(edges[bi_k][2], f64), obs_raw)
+                        j0_k, j1_k = deg[edges[bi_k][0]] != 1, deg[edges[bi_k][1]] != 1
+                        end_max = getattr(roadsmod, "OBS_END_MAX_M", math.inf)
+                        if end_max is not None and math.isfinite(end_max) and (
+                            (not j0_k and abs(float(obs_lk[0]) - float(eff_loc[lk_k][0])) > end_max)
+                            or (not j1_k and abs(float(obs_lk[-1]) - float(eff_loc[lk_k][-1])) > end_max)
+                        ):
+                            continue
+                        g_lk = _comp_ground(comp_lines[lk_k])
+                        if np.isfinite(g_lk).any():
+                            over_o = float(np.nanmax(obs_lk - g_lk))
+                            over_z = float(np.nanmax(eff_loc[lk_k] - g_lk))
+                            if over_o < roadsmod.OBS_NO_DECK_M and over_z - over_o > roadsmod.OBS_STALE_M:
+                                continue
+                        eff_loc[lk_k] = np.minimum(eff_loc[lk_k], obs_lk)
+                return zs_loc, eff_loc
             try:
-                zs_c = roadsmod.deck_profile(comp_lines, _comp_ground, comp_crs, clear=roadsmod.deck_road_clear(depth_c),
-                                             pins=pins_c, fast=fast_c)
+                zs_c, eff_zs = _solve_comp_zs(comp_crs)
             except Exception as e:
                 _caught(e)
                 continue
-            eff_zs = [np.asarray(v, f64).copy() for v in zs_c]
-            if _rz_prov is not None and getattr(_rz_prov, "enabled", False):
-                for lk, bi_k in enumerate(comp):
-                    obs_raw = _obs_deck_z(bi_k, blines[bi_k], np.asarray(edges[bi_k][2], f64))
-                    if obs_raw is None:
-                        continue
-                    obs_lk = dnp.interp(comp_sb[lk], np.asarray(edges[bi_k][2], f64), obs_raw)
-                    j0_k, j1_k = deg[edges[bi_k][0]] != 1, deg[edges[bi_k][1]] != 1
-                    end_max = getattr(roadsmod, "OBS_END_MAX_M", math.inf)
-                    if end_max is not None and math.isfinite(end_max) and (
-                        (not j0_k and abs(float(obs_lk[0]) - float(eff_zs[lk][0])) > end_max)
-                        or (not j1_k and abs(float(obs_lk[-1]) - float(eff_zs[lk][-1])) > end_max)
-                    ):
-                        continue
-                    g_lk = _comp_ground(comp_lines[lk])
-                    if np.isfinite(g_lk).any():
-                        over_o = float(np.nanmax(obs_lk - g_lk))
-                        over_z = float(np.nanmax(eff_zs[lk] - g_lk))
-                        if over_o < roadsmod.OBS_NO_DECK_M and over_z - over_o > roadsmod.OBS_STALE_M:
-                            continue
-                    eff_zs[lk] = np.minimum(eff_zs[lk], obs_lk)
+            comp_base_reqs = []
+            comp_base_drops = {}
             for idx_c, bi, arc_b, pt in items:
                 lk = local_of[bi]
                 s_b = comp_sb[lk]
@@ -6650,7 +6938,41 @@ class _Planner:
                             tgt_b = max(tgt_b, floor)
                         if tgt_b < z_road - 0.1:
                             drop_base = z_road - tgt_b
-                            base_reqs.append((cands[idx_c][0], cands[idx_c][1], drop_base))
+                            req_b_tup = (cands[idx_c][0], cands[idx_c][1], drop_base)
+                            base_reqs.append(req_b_tup)
+                            comp_base_reqs.append(req_b_tup)
+                comp_base_drops[idx_c] = drop_base
+            if (comp_base_reqs and roadsmod.ROAD_SIGNED_ON and limits
+                    and any(roadsmod.road_sign_at(limits, it[3]) is not None for it in items)):
+                # Re-solve with base underpasses dipped so neighbor crossings do not inflate signed-underpass targets/floors.
+                try:
+                    dip_q = [(int(cands[it[0]][0]), np.asarray(it[3], f64).reshape(1, 2)) for it in items]
+                    dip_offs = underpass_offsets(lines, comp_base_reqs, dip_q)
+                    by_item_zc = {it[0]: float(zc[it[0]]) + (0.0 if roadsmod.road_sign_at(limits, it[3]) is not None else (min(0.0, float(off_q[0])) if len(off_q) else 0.0)) for it, off_q in zip(items, dip_offs)}
+                    adj_crs = []
+                    for (lk_r, arc_r, zc_r, clr_r) in comp_crs:
+                        best_zc = zc_r
+                        for idx_c, bi, arc_b, pt in items:
+                            if local_of[bi] == lk_r:
+                                L_raw_i = float(edges[bi][2][-1])
+                                a_chk = arc_b * (float(comp_sb[lk_r][-1]) / L_raw_i) if L_raw_i > 1e-6 else arc_b
+                                if abs(a_chk - arc_r) < 1e-2:
+                                    best_zc = by_item_zc[idx_c]
+                                    break
+                        adj_crs.append((lk_r, arc_r, best_zc, clr_r))
+                    zs_c, eff_zs = _solve_comp_zs(adj_crs)
+                except Exception as e:
+                    _caught(e)
+            for idx_c, bi, arc_b, pt in items:
+                lk = local_of[bi]
+                s_b = comp_sb[lk]
+                a_e, b_e, _sb_e = edges[bi]
+                L_raw = float(edges[bi][2][-1])
+                L_bi = float(s_b[-1])
+                arc_r = arc_b * (L_bi / L_raw) if L_raw > 1e-6 else arc_b
+                s_samp = np.linspace(max(0.0, arc_r - 6.0), min(L_bi, arc_r + 6.0), 7)
+                z_road = float(zc[idx_c])
+                drop_base = comp_base_drops.get(idx_c, 0.0)
                 z_deck = float(np.min(dnp.interp(s_samp, s_b, eff_zs[lk])))
                 if z_deck - z_road <= max(1.25, 0.85 * depth_c):
                     at_grade_pins.append((float(pt[0]), float(pt[1]), z_road))
@@ -6681,8 +7003,14 @@ class _Planner:
                 target = max(req_top, z_road - UNDER_MAX_DROP_M)
                 if UNDER_SEA_ON and z_road >= floor:
                     target = max(target, floor)
-                if target < z_road - 0.1 and (z_road - target) > drop_base + 0.05:
+                if (z_road - target) > drop_base + 0.05:
                     new_reqs.append((cands[idx_c][0], cands[idx_c][1], z_road - target, pt, z_deck - depth_c, z_road))
+                if target < z_road - 0.1 and roadsmod.ROAD_SIGNED_ON and limits and roadsmod.road_sign_at(limits, pt) is not None:
+                    fid_s = gids[int(cands[idx_c][0])][0]
+                    t_signed = float(z_deck - depth_c) - (roadsmod.MIN_BRIDGE_HEADROOM_M + 0.08 + ROAD_LIFT)
+                    if UNDER_SEA_ON and z_road >= floor:
+                        t_signed = max(t_signed, floor)
+                    signed_floors.append((np.asarray(pt, f64)[:2], t_signed, {fid_s}, 8.0))
         if not base_reqs and not new_reqs:
             return False
         cand_all = list(base_reqs) + [(r[0], r[1], r[2]) for r in new_reqs]
@@ -6770,7 +7098,8 @@ class _Planner:
                     if near_p:
                         ach_drop *= float(np.clip((min(near_p) - 6.0) / 14.0, 0.0, 1.0))
                 if (z_sof_r - (z_rd_r + ROAD_LIFT)) + ach_drop < 5.5:
-                    continue
+                    if not (roadsmod.ROAD_SIGNED_ON and limits and roadsmod.road_sign_at(limits, pt_r) is not None):
+                        continue
                 fid_r = gids[int(i_r)][0]
                 z_dipped = z_rd_r - ach_drop
                 buried_by_nbr = False
@@ -6790,36 +7119,76 @@ class _Planner:
                 if buried_by_nbr:
                     continue
                 kept_new.append((i_r, sc_r, d_r))
+                if roadsmod.ROAD_SIGNED_ON and limits and roadsmod.road_sign_at(limits, pt_r) is not None:
+                    t_signed = float(z_sof_r) - (roadsmod.MIN_BRIDGE_HEADROOM_M + 0.08 + ROAD_LIFT)
+                    if UNDER_SEA_ON and z_rd_r >= floor:
+                        t_signed = max(t_signed, floor)
+                    signed_floors.append((np.asarray(pt_r, f64)[:2], t_signed, {fid_r}, 8.0))
         requirements = list(base_reqs) + kept_new
-        if not requirements:
-            return dipped_portals
-        # Recompute unpin_ends strictly for the surviving requirements so rejected new_reqs never unpin dead ends.
-        unpin_ends = []
-        req_lines = {}
-        for i_ln, sc_r, drop_r in requirements:
-            req_lines.setdefault(int(i_ln), []).append((float(sc_r), float(drop_r)))
-        for i_ln, r_items in req_lines.items():
-            cls_l = str(ground[gids[int(i_ln)]][3])
-            if cls_l in APPROACH_SKIP:
-                continue
-            xy_l = np.asarray(lines[i_ln], f64)[:, :2]
-            if len(xy_l) < 2:
-                continue
-            seg_l = np.diff(xy_l, axis=0)
-            L_l = float(np.sum(dnp.hypot(seg_l[:, 0], seg_l[:, 1])))
-            if L_l < 30.0:
-                continue
-            ug = max(UNDER_GRADE, 1e-3)
-            in0 = (lo[0] + 80.0 <= float(xy_l[0, 0]) <= hi[0] - 80.0) and (lo[1] + 80.0 <= float(xy_l[0, 1]) <= hi[1] - 80.0)
-            in1 = (lo[0] + 80.0 <= float(xy_l[-1, 0]) <= hi[0] - 80.0) and (lo[1] + 80.0 <= float(xy_l[-1, 1]) <= hi[1] - 80.0)
-            u0 = in0 and any(sc <= dr / ug + 12.0 for sc, dr in r_items) and _free_from_others(xy_l[0], i_ln)
-            u1 = in1 and any((L_l - sc) <= dr / ug + 12.0 for sc, dr in r_items) and _free_from_others(xy_l[-1], i_ln)
-            if u0 or u1:
-                unpin_ends.append((i_ln, u0, u1))
-        res_up = self._apply_underpass_reqs(key, box, plans, xys, lines, gids, ground, requirements, coarse,
-                                            preserve_rank=False, allow_street_runs=False, unpin_ends=unpin_ends,
-                                            at_grade_pins=at_grade_pins, base_requirements=base_reqs)
-        return bool(res_up or dipped_portals)
+        res_up = False
+        if requirements:
+            # Recompute unpin_ends strictly for the surviving requirements so rejected new_reqs never unpin dead ends.
+            unpin_ends = []
+            req_lines = {}
+            for i_ln, sc_r, drop_r in requirements:
+                req_lines.setdefault(int(i_ln), []).append((float(sc_r), float(drop_r)))
+            for i_ln, r_items in req_lines.items():
+                cls_l = str(ground[gids[int(i_ln)]][3])
+                if cls_l in APPROACH_SKIP:
+                    continue
+                xy_l = np.asarray(lines[i_ln], f64)[:, :2]
+                if len(xy_l) < 2:
+                    continue
+                seg_l = np.diff(xy_l, axis=0)
+                L_l = float(np.sum(dnp.hypot(seg_l[:, 0], seg_l[:, 1])))
+                if L_l < 30.0:
+                    continue
+                ug = max(UNDER_GRADE, 1e-3)
+                in0 = (lo[0] + 80.0 <= float(xy_l[0, 0]) <= hi[0] - 80.0) and (lo[1] + 80.0 <= float(xy_l[0, 1]) <= hi[1] - 80.0)
+                in1 = (lo[0] + 80.0 <= float(xy_l[-1, 0]) <= hi[0] - 80.0) and (lo[1] + 80.0 <= float(xy_l[-1, 1]) <= hi[1] - 80.0)
+                u0 = in0 and any(sc <= dr / ug + 12.0 for sc, dr in r_items) and _free_from_others(xy_l[0], i_ln)
+                u1 = in1 and any((L_l - sc) <= dr / ug + 12.0 for sc, dr in r_items) and _free_from_others(xy_l[-1], i_ln)
+                if u0 or u1:
+                    unpin_ends.append((i_ln, u0, u1))
+            res_up = bool(self._apply_underpass_reqs(key, box, plans, xys, lines, gids, ground, requirements, coarse,
+                                                     preserve_rank=False, allow_street_runs=False, unpin_ends=unpin_ends,
+                                                     at_grade_pins=at_grade_pins, base_requirements=base_reqs,
+                                                     xs_floor=signed_floors if signed_floors else None))
+            if res_up and signed_floors:
+                # Propagate signed-underpass end drops smoothly into adjacent junction roads so snap_junctions does not lift them back.
+                signed_fids = {fid_s for _q, _t, qf, _r in signed_floors for fid_s in qf}
+                s_ends = []
+                for fid_p, p_p in plans:
+                    if fid_p in signed_fids and len(p_p.xy) >= 2 and len(p_p.z) >= 2:
+                        s_ends.append((np.asarray(p_p.xy[0, :2], f64), float(p_p.z[0])))
+                        s_ends.append((np.asarray(p_p.xy[-1, :2], f64), float(p_p.z[-1])))
+                for idx_p, (fid_p, p_p) in enumerate(plans):
+                    if fid_p in signed_fids or len(p_p.xy) < 2 or len(p_p.z) < 2:
+                        continue
+                    xy_p = np.asarray(p_p.xy, f64)[:, :2]
+                    z_p = np.asarray(p_p.z, f64).copy()
+                    changed_p = False
+                    for e_pt, e_z in s_ends:
+                        for at_e, pos in ((0, 0), (-1, -1)):
+                            if float(dnp.hypot(*(xy_p[pos] - e_pt))) <= JOINT_TOL_M and float(z_p[pos]) > e_z + 0.05:
+                                s_p = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy_p, axis=0).T))]
+                                d_from = s_p if at_e == 0 else (s_p[-1] - s_p)
+                                cap_p = e_z + d_from * UNDER_MAX_GRADE
+                                upd_p = np.minimum(z_p, np.maximum(cap_p, np.minimum(z_p, e_z)))
+                                if float(np.max(z_p - upd_p)) > 1e-4:
+                                    z_p = upd_p
+                                    changed_p = True
+                    if changed_p:
+                        np_ = Plan(p_p.xy, z_p, p_p.half, p_p.abut, p_p.cut, p_p.road_half)
+                        np_.rid, np_.max_wall, np_.bank = p_p.rid, p_p.max_wall, getattr(p_p, "bank", None)
+                        np_.rank = getattr(p_p, "rank", GRADE_RANK_NONE)
+                        np_.steep = getattr(p_p, "steep", False)
+                        _copy_plan_flags(p_p, np_)
+                        set_widen(np_, getattr(p_p, "widen", None))
+                        plans[idx_p] = (fid_p, np_)
+        skip_d = {gids[int(r[0])][0] for r in requirements} if res_up else ()
+        dipped_dead = _resolve_dead_ends(skip_fids=skip_d)
+        return bool(res_up or dipped_portals or dipped_dead)
 
     def _under_ground(self, lines, smooth, cands, decks=None):
         """The heights of ground roads where they cross under a bridge, cands [(line, arc m, _)]: their ground along
@@ -9018,7 +9387,7 @@ class _Planner:
         if bridge_chain(bridge, bridges) or not bridge_chain_ends_free(bridge, bridges, bridge[0])                 or not bridge_chain_ends_free(bridge, bridges, bridge[-1]):
             return None             # (a chain, or a joint: its ends are no abutments)
         L = float(dnp.hypot(*np.diff(bridge, axis=0).T).sum())
-        if L < 4.0:
+        if L < 4.0 or L > 40.0:
             return None
         ends = np.array([bridge[0], bridge[-1]])
         ela, elo, _ = self.frame.enu_to_geodetic(ends[:, 0], ends[:, 1], 0.0)
@@ -9040,6 +9409,8 @@ class _Planner:
         half = min(deficit / 2.0, SEAM_MATCH_MAX_M)
         mine = 0 if dnp.hypot(*(ends[0] - xy)) <= dnp.hypot(*(ends[1] - xy)) else 1
         if z[mine] > z[1 - mine] and float(z_raw[mine]) <= float(z[1 - mine]) + 1e-6:
+            return None
+        if z[mine] < z[1 - mine] and (abs(float(z_raw[1] - z_raw[0])) - SEAM_DECK_GRADE * L) < 2 * APPROACH_MIN_LIFT:
             return None
         return half if z[mine] < z[1 - mine] else -half
 
@@ -10920,6 +11291,7 @@ class _Planner:
             # is shielded only by active higher-ranked plans (rank > GRADE_RANK_NONE).
             protect = (on_core & ((out[idx] - base_flat[idx]) <= 0.25)) if on_core is not None else None
             if on_core is not None:
+                on_core_all = np.flatnonzero(on_core)
                 ci = idx[on_core]
                 raised_core = (out[ci] - base_flat[ci]) > 0.25
                 if SPAN_CEIL_ON and raised_core.any():
@@ -10928,7 +11300,7 @@ class _Planner:
                     if d_ceil_c is not None:
                         poke = out[rci] > d_ceil_c
                         if poke.any():
-                            on_core_idx = np.flatnonzero(on_core)[raised_core]
+                            on_core_idx = on_core_all[raised_core]
                             on_core[on_core_idx[poke]] = False
                             if protect is not None:
                                 protect[on_core_idx[poke]] = False
@@ -10973,12 +11345,17 @@ class _Planner:
                                 par_ab = dx_ab * ab_arr_g[None, :, 2] + dy_ab * ab_arr_g[None, :, 3]
                                 perp_ab = np.abs(-dx_ab * ab_arr_g[None, :, 3] + dy_ab * ab_arr_g[None, :, 2])
                                 match_z = ~np.isfinite(ab_arr_g[None, :, 5]) | (np.abs(out[rci, None] - ab_arr_g[None, :, 5]) <= 1.25)
-                                shield_ab = np.any((np.abs(par_ab) <= 18.0) & (perp_ab <= ab_arr_g[None, :, 4]) & match_z, axis=1)
-                                # Shield matched-level abutment approaches along their own approach corridor (<= 2.25 m),
-                                # while carving interior soffit voids and clamping higher neighbor-ramp deck intrusions.
+                                near_ab = (dx_ab * dx_ab + dy_ab * dy_ab) <= (2.5 * 2.5)
+                                shield_ab = np.any(near_ab & match_z, axis=1)
+                                # Shield matched-level abutment junctions strictly near the abutment end (<= 2.5 m),
+                                # so lateral neighboring parallel road abutments cannot shield interior soffit voids.
                                 poke = poke & (~shield_ab | (over_c > 2.25))
                             if poke.any():
                                 out[rci[poke]] = np.maximum(base_flat[rci[poke]], d_ceil_c[poke] - 0.05)
+                                on_core_idx = on_core_all[raised_core]
+                                on_core[on_core_idx[poke]] = False
+                                if protect is not None:
+                                    protect[on_core_idx[poke]] = False
                 if on_core_r is not None:
                     protect = on_core_r.copy() if protect is None else (protect | (on_core & on_core_r))
                 # Clamp overlapping ground-road lanes strictly inside a physical deck interior
@@ -10991,7 +11368,7 @@ class _Planner:
                         if poke_s.any():
                             out[uci[poke_s]] = sof_c[poke_s]
                             if protect is not None:
-                                protect[np.flatnonzero(on_core)[~raised_core][poke_s]] = False
+                                protect[on_core_all[~raised_core][poke_s]] = False
             if not roads_only and on_plan is not None:
                 sh_m = on_plan & (~on_core if on_core is not None else np.ones(len(idx), bool))
                 sh_m &= ((out[idx] - base_flat[idx]) <= 0.25)
@@ -11054,7 +11431,7 @@ class _Planner:
                 keep &= ~race       # (a racetrack over the tunnel: its surface, the tube dug under it, racedig)
             out[keep] = base.ravel()[keep]
         if not roads_only:
-            self._clamp_open_tunnels(keys, e, n, out, lift, spare=keep)
+            self._clamp_open_tunnels(keys, e, n, out, lift)
         if pinned and PROFILE_PINS is not None and not roads_only and not planned_only:
             # (BNE_ROADSHAPE=profile, P3b: the second stage, the joint profile's approach ground: _pin_field)
             d = self._pin_field(lat.ravel(), lon.ravel(), e, n, out, lift)
@@ -11853,12 +12230,31 @@ class _Planner:
                     mask |= (par_a >= -0.05) & (par_a <= 0.45) & (perp_a <= hw)
         return mask if mask.any() else None
 
+    def _lru_cache_get(self, attr, sig):
+        """Return entry from bounded OrderedDict attribute `attr` under lock, or None."""
+        cache = getattr(self, attr, None)
+        if isinstance(cache, OrderedDict) and sig in cache:
+            cache.move_to_end(sig)
+            return cache[sig]
+        return None
+
+    def _lru_cache_put(self, attr, sig, value, maxsize=16):
+        """Store entry in bounded OrderedDict attribute `attr` under lock, evicting oldest."""
+        cache = getattr(self, attr, None)
+        if not isinstance(cache, OrderedDict):
+            cache = OrderedDict()
+            setattr(self, attr, cache)
+        cache[sig] = value
+        cache.move_to_end(sig)
+        while len(cache) > maxsize:
+            cache.popitem(last=False)
+
     def _get_deck_ceil_cache(self, plans, lift, pack=None, keys=None, roads_only=False):
         """Build or return cached precomputed deck slabs for interior ceiling and soffit bounds."""
         if not plans:
             return None
         lift_f = float(lift)
-        p_sig = (len(plans), id(plans[0]), id(plans[-1]), bool(pack is not None), bool(roads_only))
+        p_sig = (tuple(id(p) for p in plans), bool(pack is not None), bool(roads_only))
         with self.lock:
             cells_d = getattr(self, "cells", None) or {}
             dc_sig = (
@@ -11867,9 +12263,9 @@ class _Planner:
                 p_sig,
                 round(lift_f, 4),
             )
-            cached = getattr(self, "_deck_ceil_cache", None)
-            if cached is not None and cached[0] == dc_sig:
-                return cached[1]
+            cached = self._lru_cache_get("_deck_ceil_cache", dc_sig)
+            if cached is not None:
+                return cached
             cov_vals = list(self.covers.values())
             extra_plans = [p for plist in cells_d.values() for _f, p in plist]
         raw = [(xy2, nhw - 6.0) for xy2, nhw in _Planner._dedup_bridge_covers(cov_vals, 6.5)]
@@ -11973,72 +12369,88 @@ class _Planner:
                                     wsum += 1.0
                             if wsum > 0.0:
                                 d_i[ei] = acc / wsum
-                # Interpolate remaining NaN interior joints strictly along collinear deg == 2 multi-segment
-                # chains bracketed at both ends by finite anchors (never across branched/stacked interchanges).
-                col_next = {}
+                # Propagate remaining NaN anchors smoothly through forward-continuing multi-segment chains
+                # including deg >= 3 Y-forks (never doubling back across acute switchbacks).
+                def _end_tangent_out(xy_a, side_a):
+                    v = (xy_a[0] - xy_a[1]) if side_a == 0 else (xy_a[-1] - xy_a[-2])
+                    nv = float(dnp.hypot(float(v[0]), float(v[1])))
+                    return (float(v[0]) / nv, float(v[1]) / nv) if nv > 1e-6 else None
+
                 for i_c, d_ic in enumerate(decks):
                     xy_ic = d_ic[0]
-                    for side_ic in (0, 1):
-                        nb_list = deck_nbrs[i_c][side_ic]
-                        if len(nb_list) != 1:
+                    L_ic = float(d_ic[4])
+                    for side_ic, (ei_c, oi_c) in enumerate(((6, 7), (7, 6))):
+                        if math.isfinite(d_ic[ei_c]):
                             continue
-                        j_c, ej_c, _oj_c = nb_list[0]
-                        side_jc = 0 if ej_c == 6 else 1
-                        if len(deck_nbrs[j_c][side_jc]) != 1:
-                            continue
-                        xy_jc = decks[j_c][0]
                         p_ic = xy_ic[0] if side_ic == 0 else xy_ic[-1]
-                        p_jc = xy_jc[0] if side_jc == 0 else xy_jc[-1]
-                        if float(dnp.hypot(float(p_ic[0] - p_jc[0]), float(p_ic[1] - p_jc[1]))) > 1.5:
-                            continue
-                        v_ic = (xy_ic[0] - xy_ic[1]) if side_ic == 0 else (xy_ic[-1] - xy_ic[-2])
-                        v_jc = (xy_jc[1] - xy_jc[0]) if side_jc == 0 else (xy_jc[-2] - xy_jc[-1])
-                        n_ic = float(dnp.hypot(float(v_ic[0]), float(v_ic[1])))
-                        n_jc = float(dnp.hypot(float(v_jc[0]), float(v_jc[1])))
-                        if n_ic > 1e-6 and n_jc > 1e-6:
-                            dot_c = float(v_ic[0] * v_jc[0] + v_ic[1] * v_jc[1]) / (n_ic * n_jc)
-                            if dot_c >= 0.85:
-                                col_next[(i_c, side_ic)] = (j_c, side_jc)
-                vis_seg = set()
-                for s_seg in range(len(decks)):
-                    if s_seg in vis_seg:
-                        continue
-                    # Walk backward from (s_seg, 0) if this is a chain start (no collinear predecessor at side 0 or 1).
-                    if (s_seg, 0) in col_next and (s_seg, 1) in col_next:
-                        continue
-                    enter_side = 0 if (s_seg, 0) not in col_next else 1
-                    chain_c = []
-                    cur_i, cur_in = s_seg, enter_side
-                    while cur_i not in vis_seg:
-                        vis_seg.add(cur_i)
-                        cur_out = 1 - cur_in
-                        chain_c.append((cur_i, cur_in, cur_out))
-                        nxt = col_next.get((cur_i, cur_out))
-                        if nxt is None:
-                            break
-                        cur_i, cur_in = nxt
-                    if len(chain_c) < 3:
-                        continue
-                    i_a, in_a, _out_a = chain_c[0]
-                    i_b, _in_b, out_b = chain_c[-1]
-                    z_a = decks[i_a][6 if in_a == 0 else 7]
-                    z_b = decks[i_b][6 if out_b == 0 else 7]
-                    if not (math.isfinite(z_a) and math.isfinite(z_b)):
-                        continue
-                    L_tot = sum(float(decks[it[0]][4]) for it in chain_c)
-                    if L_tot <= 1e-6 or abs(z_a - z_b) > roadsmod.DECK_MAX_GRADE * L_tot + 1.0:
-                        continue
-                    acc_s = 0.0
-                    for seg_i, in_s, out_s in chain_c:
-                        ei_in = 6 if in_s == 0 else 7
-                        ei_out = 6 if out_s == 0 else 7
-                        z_in = z_a + (acc_s / L_tot) * (z_b - z_a)
-                        acc_s += float(decks[seg_i][4])
-                        z_out = z_a + (acc_s / L_tot) * (z_b - z_a)
-                        if not math.isfinite(decks[seg_i][ei_in]):
-                            decks[seg_i][ei_in] = z_in
-                        if not math.isfinite(decks[seg_i][ei_out]):
-                            decks[seg_i][ei_out] = z_out
+                        # Find nearest forward-reachable anchored endpoints via Dijkstra from (i_c, side_ic).
+                        import heapq
+                        pq = []
+                        seen_e = {}
+                        for j_c, ej_c, oj_c in deck_nbrs[i_c][side_ic]:
+                            side_jc = 0 if ej_c == 6 else 1
+                            xy_jc = decks[j_c][0]
+                            p_jc = xy_jc[0] if side_jc == 0 else xy_jc[-1]
+                            if float(dnp.hypot(float(p_ic[0] - p_jc[0]), float(p_ic[1] - p_jc[1]))) > 2.5:
+                                continue
+                            u_ic = _end_tangent_out(xy_ic, side_ic)
+                            u_jc = _end_tangent_out(xy_jc, side_jc)
+                            if u_ic is not None and u_jc is not None:
+                                # Moving into j_c from side_jc travels opposite to outward tangent u_jc.
+                                dot_fwd = -(u_ic[0] * u_jc[0] + u_ic[1] * u_jc[1])
+                                if dot_fwd < 0.0:
+                                    continue
+                            if math.isfinite(decks[j_c][ej_c]):
+                                heapq.heappush(pq, (0.0, j_c, side_jc, float(decks[j_c][ej_c]), True))
+                            else:
+                                far_side = 1 - side_jc
+                                L_jc = float(decks[j_c][4])
+                                heapq.heappush(pq, (L_jc, j_c, far_side, float(decks[j_c][oj_c]), math.isfinite(decks[j_c][oj_c])))
+                        anchors = []
+                        while pq:
+                            dist_e, k_e, s_e, z_e, is_fin = heapq.heappop(pq)
+                            if is_fin and math.isfinite(z_e):
+                                anchors.append((dist_e, z_e))
+                                if len(anchors) >= 4:
+                                    break
+                                continue
+                            st_k = (k_e, s_e)
+                            if st_k in seen_e and seen_e[st_k] <= dist_e:
+                                continue
+                            seen_e[st_k] = dist_e
+                            xy_ke = decks[k_e][0]
+                            p_ke = xy_ke[0] if s_e == 0 else xy_ke[-1]
+                            u_ke = _end_tangent_out(xy_ke, s_e)
+                            for m_e, em_e, om_e in deck_nbrs[k_e][s_e]:
+                                side_me = 0 if em_e == 6 else 1
+                                xy_me = decks[m_e][0]
+                                p_me = xy_me[0] if side_me == 0 else xy_me[-1]
+                                if float(dnp.hypot(float(p_ke[0] - p_me[0]), float(p_ke[1] - p_me[1]))) > 2.5:
+                                    continue
+                                u_me = _end_tangent_out(xy_me, side_me)
+                                if u_ke is not None and u_me is not None and -(u_ke[0] * u_me[0] + u_ke[1] * u_me[1]) < 0.0:
+                                    continue
+                                if math.isfinite(decks[m_e][em_e]):
+                                    heapq.heappush(pq, (dist_e, m_e, side_me, float(decks[m_e][em_e]), True))
+                                else:
+                                    far_m = 1 - side_me
+                                    L_me = float(decks[m_e][4])
+                                    heapq.heappush(pq, (dist_e + L_me, m_e, far_m, float(decks[m_e][om_e]), math.isfinite(decks[m_e][om_e])))
+                        if anchors:
+                            w_acc = z_acc = d_acc = 0.0
+                            for dist_a, za in anchors:
+                                w = 1.0 / max(dist_a + 1.0, 1.0)
+                                w_acc += w
+                                z_acc += w * za
+                                d_acc += w * dist_a
+                            z_far = z_acc / w_acc
+                            d_far = d_acc / w_acc
+                            if math.isfinite(d_ic[oi_c]) and (L_ic + d_far) > 1e-6:
+                                z_near = float(d_ic[oi_c])
+                                if abs(z_far - z_near) <= roadsmod.DECK_MAX_GRADE * (L_ic + d_far) + 1.0:
+                                    d_ic[ei_c] = z_near + (L_ic / (L_ic + d_far)) * (z_far - z_near)
+                            elif d_far > 1e-6 or anchors:
+                                d_ic[ei_c] = z_far
             fb_ends = set()
             if decks and pack is not None and not roads_only:
                 # Resolve open/junction abutment ground heights using grade_points rather than a single
@@ -12162,7 +12574,7 @@ class _Planner:
                     x1 = float(xy[:, 0].max()) + hw_slab
                     y1 = float(xy[:, 1].max()) + hw_slab
                     if not math.isfinite(z0) and not math.isfinite(z1):
-                        if L_br >= 2.0 * SOFFIT_ABUT_M + 4.0:
+                        if L_br > 2.0 * SOFFIT_ABUT_M:
                             valid_decks.append((x0, y0, x1, y1, xy, seg, slen, s_br, L_br, hw_slab, z0, z1, j0, j1,
                                                 dk_depth, None, False, None, False))
                         continue
@@ -12272,7 +12684,15 @@ class _Planner:
                         # segment whose chord fell into a valley), suppress terrain-cutting to avoid hillside canyons.
                         if (not cw_from_cw) and ((max_over > 4.5) or (used_fb and max_over > 1.5)):
                             z_reliable = False
-                        sof_active = z_reliable and (cw_from_cw or not (used_fb and L_br <= 250.0)) and (max_over > 0.05 or max_under > 0.05)
+                        sof_encroach = (L_br > 2.0 * SOFFIT_ABUT_M) and (
+                            float(np.nanmax(gz_chk - (zd_sub - dk_depth - SOFFIT_GROUND_CLEAR_M))) > 0.05
+                        )
+                        need_sof = (max_over > -(dk_depth + SOFFIT_GROUND_CLEAR_M - 0.05)) or (max_under > 0.05) or sof_encroach
+                        # Open-abutment spans whose abutment ends sit at graded terrain (not raw valley fallback) cut girder/soffit clearance cleanly.
+                        sof_active = z_reliable and (
+                            cw_from_cw or (not used_fb) or (used_fb and L_br > 250.0)
+                            or (not j0 and not j1 and L_br <= 250.0 and abs(max_under) <= 2.5)
+                        ) and need_sof
                     valid_decks.append((x0, y0, x1, y1, xy, seg, slen, s_br, L_br, hw_slab, z0, z1, j0, j1,
                                         dk_depth, (prof_s, prof_z) if prof_z is not None else None, sof_active,
                                         (prof_s, prof_z_surf) if prof_z_surf is not None else None, z_reliable))
@@ -12283,7 +12703,7 @@ class _Planner:
                     dby1 = np.array([d[3] for d in valid_decks], np.float64)
                     pre_decks = (dbx0, dby0, dbx1, dby1, valid_decks)
         with self.lock:
-            self._deck_ceil_cache = (dc_sig, pre_decks)
+            self._lru_cache_put("_deck_ceil_cache", dc_sig, pre_decks)
         return pre_decks
 
     def _interior_deck_ceil(self, eq, nq, plans, lift, soffit=False, pack=None, keys=None):
@@ -12304,7 +12724,7 @@ class _Planner:
         any_hit = False
         for d_idx in hit_d:
             _x0, _y0, _x1, _y1, xy, seg, slen, s_br, L_br, hw_slab, z0, z1, j0, j1, dk_depth, cw_prof, _sa, _ps, z_rel = valid_decks[int(d_idx)]
-            if (not z_rel) or (soffit and (not _sa or (not j0 and not j1 and L_br < 2.0 * SOFFIT_ABUT_M + 4.0))):
+            if (not z_rel) or (soffit and (not _sa or (not j0 and not j1 and L_br <= 2.0 * SOFFIT_ABUT_M))):
                 continue
             x0, y0, x1, y1 = float(dbx0[int(d_idx)]), float(dby0[int(d_idx)]), float(dbx1[int(d_idx)]), float(dby1[int(d_idx)])
             cand = np.flatnonzero((eq >= x0) & (eq <= x1) & (nq >= y0) & (nq <= y1))
@@ -12366,7 +12786,8 @@ class _Planner:
             plen = np.maximum(dnp.hypot(pseg[:, 0], pseg[:, 1]), 1e-12)
             pu = pseg / plen[:, None]
             pl2 = np.maximum(dnp.sq(pseg[:, 0]) + dnp.sq(pseg[:, 1]), 1e-12)
-            gplans.append((pxy[:-1], pseg, pl2, pu, ph * ph))
+            gplans.append((pxy[:-1], pseg, pl2, pu, ph * ph, pxy[0], pxy[-1],
+                           bool(any(getattr(p, "abut", (False, False))))))
             ab_p = getattr(p, "abut", (False, False))
             if (ab_p[0] or ab_p[1]) and len(p.z) == len(pxy):
                 pz = np.asarray(p.z, np.float64)
@@ -12380,7 +12801,7 @@ class _Planner:
         any_sof = False
         for di in hits:
             x0, y0, x1, y1, xy, seg, slen, s_br, L_br, hw_slab, z0, z1, j0, j1, dk_depth, prof, sof_active, _ps, z_rel = valid_decks[int(di)]
-            if (not z_rel) or (not sof_active) or (not j0 and not j1 and L_br < 2.0 * SOFFIT_ABUT_M + 4.0):
+            if (not z_rel) or (not sof_active) or (not j0 and not j1 and L_br <= 2.0 * SOFFIT_ABUT_M):
                 continue
             m_box = (eq >= x0) & (eq <= x1) & (nq >= y0) & (nq <= y1)
             if not m_box.any():
@@ -12420,7 +12841,21 @@ class _Planner:
                 duy = seg[jb_s, 1] / d_len
                 best_d2 = np.full(len(hi_s), np.inf, np.float64)
                 best_dot = np.ones(len(hi_s), np.float64)
-                for pax, pseg, pl2, pu, ph2 in gplans:
+                for pax, pseg, pl2, pu, ph2, ep0, ep1, p_has_ab in gplans:
+                    # A dead-end ground path terminating strictly inside a bridge's interior soffit zone
+                    # must not grant perpendicular best_dot protection and leave terrain poking through the soffit.
+                    if not p_has_ab:
+                        ep_pts = np.vstack([ep0, ep1])
+                        tep = np.clip(((ep_pts[:, None, 0] - ax[None, :]) * dx[None, :]
+                                       + (ep_pts[:, None, 1] - ay[None, :]) * dy[None, :]) / l2[None, :], 0.0, 1.0)
+                        ed2 = dnp.sq(ep_pts[:, None, 0] - (ax[None, :] + tep * dx[None, :])) + \
+                            dnp.sq(ep_pts[:, None, 1] - (ay[None, :] + tep * dy[None, :]))
+                        ej = np.argmin(ed2, axis=1)
+                        ei = np.arange(2)
+                        edp = np.sqrt(ed2[ei, ej])
+                        es = s_br[ej] + tep[ei, ej] * slen[ej]
+                        if bool(((edp <= hw_slab + 1.0) & (np.minimum(es, L_br - es) >= abut_cut_start)).any()):
+                            continue
                     tp = np.clip(((ex_s[:, None] - pax[None, :, 0]) * pseg[None, :, 0]
                                   + (ny_s[:, None] - pax[None, :, 1]) * pseg[None, :, 1]) / pl2[None, :], 0.0, 1.0)
                     pd2 = dnp.sq(ex_s[:, None] - (pax[None, :, 0] + tp * pseg[None, :, 0])) + \
@@ -12979,9 +13414,9 @@ class _Planner:
         with self.lock:
             cov_sig = tuple(sorted((k, len(v)) for k, v in self.covers.items()))
             ac_sig = (cov_sig, tuple(id(p) for p in plans), float(lift))
-            cached = getattr(self, "_joined_abuts_cache", None)
-            if cached is not None and cached[0] == ac_sig:
-                return cached[1]
+            cached = self._lru_cache_get("_joined_abuts_cache", ac_sig)
+            if cached is not None:
+                return cached
         zones = _Planner._dedup_bridge_covers(self.covers.values(), 0.0)
         if not zones or not plans:
             res = []
@@ -13073,7 +13508,7 @@ class _Planner:
                     if any(abs(zm - z_use) <= 2.0 for zm in matched_z):
                         res.append((p0, u, hw_eff, z_use))
         with self.lock:
-            self._joined_abuts_cache = (ac_sig, res)
+            self._lru_cache_put("_joined_abuts_cache", ac_sig, res)
         return res
 
     def _seat_joined_abut_approaches(self, e, n, out, plans, lift, keep=None, under_br=None):
@@ -15243,6 +15678,8 @@ def ramp_envelope(plans, specs, seeds, held=(), floor=None):
         for i in scope:
             fl = np.asarray(floor[i], np.float64) if floor is not None and len(floor[i]) == len(z[i]) else z[i]
             z[i] = np.maximum(fl, np.minimum(z[i], up[i]))
+    base_fl = {i: (np.asarray(floor[i], np.float64) if floor is not None and len(floor[i]) == len(z[i]) else z[i].copy())
+               for i in scope}
     for _round in range(16):    # (the floor from the broken nodes: no road under its height - RAMP_GRADE x the way)
         moved = False
         node_h = {}
@@ -15253,17 +15690,22 @@ def ramp_envelope(plans, specs, seeds, held=(), floor=None):
                     node_h[k] = max(node_h.get(k, -np.inf), float(z[i][v]))
         for i in scope:
             lo = z[i].copy()
-            for k, a_, _v in plan_nodes[i]:
-                if k in node_h:
-                    lo = np.maximum(lo, node_h[k] - RAMP_GRADE * np.abs(arcs[i] - a_))
-            # (and along a road the passes made too steep: no stretch climbing faster than RAMP_GRADE, its lower side
-            # raised; a raised road's own ramp, capped by the roads beside, fell 15 % over its first 30 m)
-            if i in steep or too_steep(i, lo).any():
+            fl_i = base_fl[i]
+            node_lifted = False
+            for k, _a, v in plan_nodes[i]:
+                if k in node_h and node_h[k] > lo[v] + 1e-6:
+                    lo[v] = node_h[k]
+                    node_lifted = True
+            # Propagate lifted heights along the road while preserving natural terrain drops steeper than RAMP_GRADE
+            # so a small hilltop lift never propagates artificial hill fill back down into valley bridges.
+            if node_lifted or i in steep or too_steep(i, lo).any():
                 ds = np.diff(arcs[i])
                 for q in range(1, len(lo)):
-                    lo[q] = max(lo[q], lo[q - 1] - RAMP_GRADE * ds[q - 1])
+                    g_fwd = max(RAMP_GRADE * float(ds[q - 1]), max(0.0, float(fl_i[q - 1] - fl_i[q])))
+                    lo[q] = max(lo[q], lo[q - 1] - g_fwd)
                 for q in range(len(lo) - 2, -1, -1):
-                    lo[q] = max(lo[q], lo[q + 1] - RAMP_GRADE * ds[q])
+                    g_bwd = max(RAMP_GRADE * float(ds[q]), max(0.0, float(fl_i[q + 1] - fl_i[q])))
+                    lo[q] = max(lo[q], lo[q + 1] - g_bwd)
             if i in pt_cap:
                 lo = np.minimum(lo, pt_cap[i])
             for k, _a, v in plan_nodes[i]:
@@ -15350,17 +15792,23 @@ def share_corridors(plans, specs, decks=()):
                                                 CORRIDOR_THROUGH)
     idx = np.flatnonzero(changed).tolist()
     if CORRIDOR_UNDER_ON and decks and idx:
-        idx = [i for i in idx if not _raised_under(ps[i].xy, zn[off[i]:off[i + 1]] - ps[i].z, decks)]
+        idx = [
+            i for i in idx
+            if not _raised_under(
+                ps[i].xy, zn[off[i]:off[i + 1]] - ps[i].z, decks,
+                tol=0.02 if getattr(ps[i], "rank", None) == GRADE_RANK_NONE else CORRIDOR_UNDER_RAISE_M,
+            )
+        ]
     for i in idx:
         plans[i] = (plans[i][0], _replan(ps[i], ps[i].xy, zn[off[i]:off[i + 1]].copy(), cut=True))
     return len(idx)
 
 
-def _raised_under(xy, dz, decks):
-    """Is a plan (vertices xy (n, 2)) raised by dz (n,) more than CORRIDOR_UNDER_RAISE_M at a vertex inside a deck's
-    footprint (its line, half width)? Pure."""
+def _raised_under(xy, dz, decks, tol=CORRIDOR_UNDER_RAISE_M):
+    """Is a plan (vertices xy (n, 2)) raised by dz (n,) more than tol (default CORRIDOR_UNDER_RAISE_M) at a vertex
+    inside a deck's footprint (its line, half width)? Pure."""
     xy = np.asarray(xy, np.float64)[:, :2]
-    up = np.asarray(dz, np.float64) > CORRIDOR_UNDER_RAISE_M
+    up = np.asarray(dz, np.float64) > float(tol)
     if not up.any():
         return False
     pts = xy[up]

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.8
+
+### Underpass Clearance, Deck Gore Trimming, Tunnel Portals & Pier Cap Fixes
+- Protects dipped underpasses in `share_corridors`, aligns shared side-road abutment fills, avoids shielding interior bridge soffits behind adjacent parallel ground abutments, ramps unjoined dead-end minor roads under short low spans (`_resolve_dead_ends`), preserves `xs_floor` end propagation into junction roads, and carves soffit clearance beneath open-abutment short spans (`grading`, `PLANS_FORMAT = 92`).
+- Uses bounded multi-slot LRU caches for `Plan._deck_ceil_cache` and joined abutment lookups (`grading`), and samples cross-width plus staged ground in tunnel/portal fitting while culling lower-bore crowns overlapping sibling bores (`roads`, `portals`).
+- Caps deck-easing steps across Y-forks, skips diverging/vertical ramps in `_level_twins`, handles twin deck stacking after Y-forks, and trims overhanging bridge sidewalks above parallel ground carriageways (`roads`).
+- Trims narrow stepped parallel decks over ground carriageways, performs symmetric gore trimming against raw context ribbons, clips fixed deck markings cleanly to slab wings and against conflicting decks in multi-interval abutment void healing, adds concrete-surface abutment ground aprons under terrain paint, and omits buried column tops in `_pier` (`roadmesh`).
+
 ## v0.6.7
 
 ### Gradesep, Steep Overpasses, Cross-Cell Dual Sync & Skewed Markings
