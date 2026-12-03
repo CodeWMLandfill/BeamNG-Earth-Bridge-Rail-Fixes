@@ -426,6 +426,48 @@ end
 
 -- Main-thread cost of each kind of unit (n, total ms, worst ms) since the level loaded: road chunks, deletes, each
 -- mesh kind of a road tile (road, walk, bld, bldcol, deck ...), far building tiles, collision reloads. status().units
+local function _brfInstallTerHoleKeep()
+  local okT, tmod = pcall(require, 'beamngEarth/terrain')
+  if not okT or type(tmod) ~= 'table' or type(tmod.swap) ~= 'function' or tmod._brfSwapWrapped then return end
+  tmod._brfSwapWrapped = true
+  local origSwap, origLoad, reAlt = tmod.swap, tmod.load, nil
+  if type(origLoad) == 'function' then
+    tmod.load = function(path, ...)
+      local ok, err = origLoad(path, ...)
+      if ok then tmod._brfPngLoaded = true end
+      return ok, err
+    end
+  end
+  tmod.swap = function(terPath, squareSize, maxHeight, x, y, z, layers, base, baseSize)
+    local ok = origSwap(terPath, squareSize, maxHeight, x, y, z, layers, base, baseSize)
+    if ok then
+      tmod._brfPngLoaded = false
+      if reAlt and reAlt ~= terPath then
+        local old = reAlt; reAlt = nil
+        pcall(function() if FS and FS:fileExists(old) then FS:removeFile(old) end end)
+      end
+      return true
+    end
+    local tb, sq = tmod.get and tmod.get(), tonumber(squareSize)
+    if tb and tmod.slots and sq and tmod.square and math.abs(sq - tmod.square) <= 1e-9
+        and type(terPath) == 'string' and FS and FS:fileExists(terPath)
+        and tb:getField('terrainFile', 0) == terPath then
+      local alt = terPath:gsub('%.ter$', '') .. '_brfre.ter'
+      if terPath ~= alt then
+        local okc, resc = pcall(function() return FS:copyFile(terPath, alt) end)
+        if okc and (resc == true or resc == 0) and FS:fileExists(alt) then
+          reAlt = alt
+          if origSwap(alt, squareSize, maxHeight, x, y, z, layers, base, baseSize) then
+            tmod._brfPngLoaded = false
+            return true
+          end
+        end
+      end
+    end
+    return false
+  end
+end
+pcall(_brfInstallTerHoleKeep)
 local unitStats = {}
 local unitLog = {}       -- the last UNIT_LOG units: { kind, ms, shape } (status().unitLog)
 M.UNIT_LOG = 400

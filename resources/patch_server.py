@@ -486,6 +486,50 @@ _COLLIDE_NEAR_VIEWAT_BLOCK = (
     "    if dx * dx + dy * dy <= rv * rv then return true end\n"
     "  end\n"
 )
+_TER_HOLE_KEEP_HELPER = (
+    "local function _brfInstallTerHoleKeep()\n"
+    "  local okT, tmod = pcall(require, 'beamngEarth/terrain')\n"
+    "  if not okT or type(tmod) ~= 'table' or type(tmod.swap) ~= 'function' or tmod._brfSwapWrapped then return end\n"
+    "  tmod._brfSwapWrapped = true\n"
+    "  local origSwap, origLoad, reAlt = tmod.swap, tmod.load, nil\n"
+    "  if type(origLoad) == 'function' then\n"
+    "    tmod.load = function(path, ...)\n"
+    "      local ok, err = origLoad(path, ...)\n"
+    "      if ok then tmod._brfPngLoaded = true end\n"
+    "      return ok, err\n"
+    "    end\n"
+    "  end\n"
+    "  tmod.swap = function(terPath, squareSize, maxHeight, x, y, z, layers, base, baseSize)\n"
+    "    local ok = origSwap(terPath, squareSize, maxHeight, x, y, z, layers, base, baseSize)\n"
+    "    if ok then\n"
+    "      tmod._brfPngLoaded = false\n"
+    "      if reAlt and reAlt ~= terPath then\n"
+    "        local old = reAlt; reAlt = nil\n"
+    "        pcall(function() if FS and FS:fileExists(old) then FS:removeFile(old) end end)\n"
+    "      end\n"
+    "      return true\n"
+    "    end\n"
+    "    local tb, sq = tmod.get and tmod.get(), tonumber(squareSize)\n"
+    "    if tb and tmod.slots and sq and tmod.square and math.abs(sq - tmod.square) <= 1e-9\n"
+    "        and type(terPath) == 'string' and FS and FS:fileExists(terPath)\n"
+    "        and tb:getField('terrainFile', 0) == terPath then\n"
+    "      local alt = terPath:gsub('%.ter$', '') .. '_brfre.ter'\n"
+    "      if terPath ~= alt then\n"
+    "        local okc, resc = pcall(function() return FS:copyFile(terPath, alt) end)\n"
+    "        if okc and (resc == true or resc == 0) and FS:fileExists(alt) then\n"
+    "          reAlt = alt\n"
+    "          if origSwap(alt, squareSize, maxHeight, x, y, z, layers, base, baseSize) then\n"
+    "            tmod._brfPngLoaded = false\n"
+    "            return true\n"
+    "          end\n"
+    "        end\n"
+    "      end\n"
+    "    end\n"
+    "    return false\n"
+    "  end\n"
+    "end\n"
+    "pcall(_brfInstallTerHoleKeep)\n"
+)
 
 
 def _roads_lua_has_brf(raw_bytes):
@@ -527,6 +571,15 @@ def patch_roads_lua_bytes(raw_bytes, fallback_bytes=None):
         "local function isRailDrawn(what) return what == 'rail' or what == 'rail2' or what == 'rail3' end\n"
         + _HAS_RAILCOL_HELPER,
         "railcol_helpers",
+    )
+    norm = _patch_lua_section(
+        norm,
+        "local function isRailDrawn",
+        "local holdActive = false",
+        ("_brfInstallTerHoleKeep",),
+        "local unitStats = {}\n",
+        _TER_HOLE_KEEP_HELPER + "local unitStats = {}\n",
+        "ter_hole_keep",
     )
     norm = norm.replace(
         "-- Once per frame (core onUpdate): deletions, then creations, within the governor's budget.\n"
@@ -681,6 +734,7 @@ def unpatch_roads_lua_bytes(raw_bytes):
     norm = _ROADS_HEADER_RE.sub("", text.replace("\r\n", "\n"))
     norm = norm.replace("M.COLLIDE_LEAD_S = 22\n", "M.COLLIDE_LEAD_S = 14\n", 1)
     norm = norm.replace(_HAS_RAILCOL_HELPER, "", 1)
+    norm = norm.replace(_TER_HOLE_KEEP_HELPER, "", 1)
     hoisted_viewat = (
         "local lastDir = nil         -- unit { x, y } of the player's motion at FAST_MS or more, else nil\n"
         "local viewAt = nil          -- core.viewAway(): the camera's { x, y } when it is away from the car, else nil\n"
