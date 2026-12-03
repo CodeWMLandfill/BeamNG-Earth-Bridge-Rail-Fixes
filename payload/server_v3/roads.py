@@ -5985,6 +5985,77 @@ def _pinned_graph(lines, pins):
     return nodes, edges, adj, _pin(nodes, deg, pins)
 
 
+def _prep_poly_segs(p):
+    """Precompute segment geometry and AABBs for a (m, 2) polyline."""
+    P = p[:-1]
+    ab = np.diff(p, axis=0)
+    L2 = np.maximum((ab * ab).sum(1), 1e-12)
+    sx0 = np.minimum(P[:, 0], p[1:, 0])
+    sx1 = np.maximum(P[:, 0], p[1:, 0])
+    sy0 = np.minimum(P[:, 1], p[1:, 1])
+    sy1 = np.maximum(P[:, 1], p[1:, 1])
+    return P, ab, L2, sx0, sx1, sy0, sy1
+
+
+def _nearest_poly_segs(q, seg_geom, max_dist, p_lo=None, p_hi=None):
+    """Exact (dist, seg_idx, t) from query points q (n, 2) to polyline segments within max_dist."""
+    P, ab, L2, sx0, sx1, sy0, sy1 = seg_geom
+    n_q = len(q)
+    dmin = np.full(n_q, np.inf, np.float64)
+    seg_j = np.zeros(n_q, np.intp)
+    t_j = np.zeros(n_q, np.float64)
+    if n_q == 0 or len(P) == 0:
+        return dmin, seg_j, t_j
+    if p_lo is not None and p_hi is not None:
+        in_q = ((q[:, 0] >= p_lo[0] - max_dist) & (q[:, 0] <= p_hi[0] + max_dist)
+                & (q[:, 1] >= p_lo[1] - max_dist) & (q[:, 1] <= p_hi[1] + max_dist))
+        if not in_q.any():
+            return dmin, seg_j, t_j
+        q_idx = np.flatnonzero(in_q)
+        qa = q[q_idx]
+    else:
+        q_idx = None
+        qa = q
+    q0x, q1x = float(qa[:, 0].min()) - max_dist, float(qa[:, 0].max()) + max_dist
+    q0y, q1y = float(qa[:, 1].min()) - max_dist, float(qa[:, 1].max()) + max_dist
+    seg_idx = np.flatnonzero((sx1 >= q0x) & (sx0 <= q1x) & (sy1 >= q0y) & (sy0 <= q1y))
+    if not len(seg_idx):
+        return dmin, seg_j, t_j
+    ax = P[seg_idx, 0]
+    ay = P[seg_idx, 1]
+    dx = ab[seg_idx, 0]
+    dy = ab[seg_idx, 1]
+    inv_l2 = 1.0 / L2[seg_idx]
+    px = qa[:, 0:1]
+    py = qa[:, 1:2]
+    nq = len(qa)
+    best_d2 = np.full(nq, np.inf, np.float64)
+    best_seg = np.zeros(nq, np.intp)
+    best_t = np.zeros(nq, np.float64)
+    rows_arange = np.arange(nq)
+    for k in range(0, len(seg_idx), 128):
+        vx = px - ax[k:k + 128]
+        vy = py - ay[k:k + 128]
+        dxk, dyk = dx[k:k + 128], dy[k:k + 128]
+        t = np.clip((vx * dxk + vy * dyk) * inv_l2[k:k + 128], 0.0, 1.0)
+        ex = vx - t * dxk
+        ey = vy - t * dyk
+        d2 = ex * ex + ey * ey
+        j_min = np.argmin(d2, axis=1)
+        row_d2 = d2[rows_arange, j_min]
+        upd = row_d2 < best_d2
+        if upd.any():
+            best_d2[upd] = row_d2[upd]
+            best_seg[upd] = seg_idx[k + j_min[upd]]
+            best_t[upd] = t[upd, j_min[upd]]
+    if q_idx is None:
+        return np.sqrt(best_d2), best_seg, best_t
+    dmin[q_idx] = np.sqrt(best_d2)
+    seg_j[q_idx] = best_seg
+    t_j[q_idx] = best_t
+    return dmin, seg_j, t_j
+
+
 def _level_twins(lines, zs, ground_fn, widths, levels=None, specs=None, pins=None, lift=None,
                  min_floors=None, exclude=(), max_ceilings=None):
     """Equalize elevation steps between parallel same-level twin decks within TWIN_TOUCH_M while
@@ -5999,28 +6070,38 @@ def _level_twins(lines, zs, ground_fn, widths, levels=None, specs=None, pins=Non
     if exclude:
         excl = {(min(a, b), max(a, b)) for a, b in exclude}
         twin_pairs = [(a, b) for a, b in twin_pairs if (min(a, b), max(a, b)) not in excl]
+    seg_cache = {}
+    pts_b_lo = pts_b_hi = None
     if twin_pairs:
         pts_t = [np.asarray(ln, np.float64)[:, :2] for ln in lines]
         arcs_t = [np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(p, axis=0).T))] if len(p) >= 2 else np.zeros(len(p), np.float64)
                   for p in pts_t]
+        pts_b_lo = [p.min(0) if len(p) else np.zeros(2) for p in pts_t]
+        pts_b_hi = [p.max(0) if len(p) else np.zeros(2) for p in pts_t]
+        qa_cache = {}
         kept_tp = []
         for a, b in twin_pairs:
             za_k, zb_k = np.asarray(zs[a], np.float64), np.asarray(zs[b], np.float64)
             if (len(pts_t[a]) >= 2 and len(pts_t[b]) >= 2 and len(za_k) == len(pts_t[a])
                     and len(zb_k) == len(pts_t[b]) and np.isfinite(za_k).all() and np.isfinite(zb_k).all()):
-                sa_g = np.arange(0.0, float(arcs_t[a][-1]) + 1e-9, 4.0)
-                qa_g = np.c_[dnp.interp(sa_g, arcs_t[a], pts_t[a][:, 0]), dnp.interp(sa_g, arcs_t[a], pts_t[a][:, 1])]
-                P_b, ab_b = pts_t[b][:-1], pts_t[b][1:] - pts_t[b][:-1]
-                L2_b = np.maximum((ab_b * ab_b).sum(1), 1e-12)
-                t_b = np.clip(((qa_g[:, None, :] - P_b[None]) * ab_b[None]).sum(2) / L2_b[None], 0.0, 1.0)
-                near_b = P_b[None] + t_b[..., None] * ab_b[None]
-                dist_b = dnp.hypot(*(qa_g[:, None, :] - near_b).transpose(2, 0, 1))
-                sj_b = np.argmin(dist_b, axis=1)
-                dmin_b = dist_b[np.arange(len(qa_g)), sj_b]
-                ok_ov = dmin_b <= 0.5 * (float(widths[a]) + float(widths[b])) + TWIN_TOUCH_M
+                qa_entry = qa_cache.get(a)
+                if qa_entry is None:
+                    sa_g = np.arange(0.0, float(arcs_t[a][-1]) + 1e-9, 4.0)
+                    qa_g = np.c_[dnp.interp(sa_g, arcs_t[a], pts_t[a][:, 0]), dnp.interp(sa_g, arcs_t[a], pts_t[a][:, 1])]
+                    qa_cache[a] = (sa_g, qa_g)
+                else:
+                    sa_g, qa_g = qa_entry
+                sg_b = seg_cache.get(b)
+                if sg_b is None:
+                    sg_b = _prep_poly_segs(pts_t[b])
+                    seg_cache[b] = sg_b
+                lim_b = 0.5 * (float(widths[a]) + float(widths[b])) + TWIN_TOUCH_M
+                dmin_b, sj_b, tb_all = _nearest_poly_segs(qa_g, sg_b, lim_b, pts_b_lo[b], pts_b_hi[b])
+                ok_ov = dmin_b <= lim_b
                 if ok_ov.any():
                     idx_ov = np.flatnonzero(ok_ov)
-                    sb_g = arcs_t[b][sj_b[idx_ov]] + t_b[idx_ov, sj_b[idx_ov]] * (arcs_t[b][sj_b[idx_ov] + 1] - arcs_t[b][sj_b[idx_ov]])
+                    sj_u = sj_b[idx_ov]
+                    sb_g = arcs_t[b][sj_u] + tb_all[idx_ov] * (arcs_t[b][sj_u + 1] - arcs_t[b][sj_u])
                     dz_ov = np.abs(dnp.interp(sa_g[idx_ov], arcs_t[a], za_k) - dnp.interp(sb_g, arcs_t[b], zb_k))
                     # Diverging ramps / stacked grades (> 2.50 m step everywhere) are distinct levels, never twins.
                     if int(np.count_nonzero(dz_ov <= 2.50)) < 2:
@@ -6138,15 +6219,13 @@ def _level_twins(lines, zs, ground_fn, widths, levels=None, specs=None, pins=Non
             qi = pts[i]
             si_seg = np.minimum(np.arange(len(qi)), max(len(tans[i]) - 1, 0))
             ui = tans[i][si_seg]
-            P = pts[j][:-1]
-            ab = pts[j][1:] - P
-            L2 = np.maximum((ab * ab).sum(1), 1e-12)
-            t = np.clip(((qi[:, None, :] - P[None]) * ab[None]).sum(2) / L2[None], 0.0, 1.0)
-            near = P[None] + t[..., None] * ab[None]
-            dist = dnp.hypot(*(qi[:, None, :] - near).transpose(2, 0, 1))
-            seg_j = np.argmin(dist, axis=1)
-            dmin = dist[np.arange(len(qi)), seg_j]
-            t_j = t[np.arange(len(qi)), seg_j]
+            sg_j = seg_cache.get(j)
+            if sg_j is None:
+                sg_j = _prep_poly_segs(pts[j])
+                seg_cache[j] = sg_j
+            lo_j = pts_b_lo[j] if pts_b_lo is not None else pts[j].min(0)
+            hi_j = pts_b_hi[j] if pts_b_hi is not None else pts[j].max(0)
+            dmin, seg_j, t_j = _nearest_poly_segs(qi, sg_j, reach, lo_j, hi_j)
             uj = tans[j][seg_j]
             cos = np.abs(ui[:, 0] * uj[:, 0] + ui[:, 1] * uj[:, 1])
             zj_all = z_orig[j][seg_j] + t_j * (z_orig[j][seg_j + 1] - z_orig[j][seg_j])
@@ -6665,6 +6744,8 @@ def _deck_stacks(lines, levels, widths, step=STACK_SAMPLE_STEP_M, zs=None, pins=
     cg = None
     cross_by_pair = None
     twin_same = None
+    q_cache = {}
+    seg_cache = {}
     for i in range(n):
         for j in range(n):
             if i == j or len(pts[i]) < 2 or len(pts[j]) < 2:
@@ -6680,15 +6761,18 @@ def _deck_stacks(lines, levels, widths, step=STACK_SAMPLE_STEP_M, zs=None, pins=
             # was lifted 10 m over its twin, 2026-10-27). Same-level decks overlap within half-widths sum.
             if not same_lv:
                 reach -= 0.5 * min(float(widths[i]), float(widths[j]))
-            s = np.arange(0.0, arcs[i][-1], step)
-            q = np.c_[dnp.interp(s, arcs[i], pts[i][:, 0]), dnp.interp(s, arcs[i], pts[i][:, 1])]
-            P, ab = pts[j][:-1], np.diff(pts[j], axis=0)
-            L2 = np.maximum((ab * ab).sum(1), 1e-12)
-            t = np.clip(((q[:, None, :] - P[None]) * ab[None]).sum(2) / L2[None], 0.0, 1.0)
-            near = P[None] + t[..., None] * ab[None]
-            d = dnp.hypot(*(q[:, None, :] - near).transpose(2, 0, 1))
-            m = np.argmin(d, axis=1)
-            dd = d[np.arange(len(q)), m]
+            qi_entry = q_cache.get(i)
+            if qi_entry is None:
+                s = np.arange(0.0, arcs[i][-1], step)
+                q = np.c_[dnp.interp(s, arcs[i], pts[i][:, 0]), dnp.interp(s, arcs[i], pts[i][:, 1])]
+                q_cache[i] = (s, q)
+            else:
+                s, q = qi_entry
+            sg_j = seg_cache.get(j)
+            if sg_j is None:
+                sg_j = _prep_poly_segs(pts[j])
+                seg_cache[j] = sg_j
+            dd, m, t_min = _nearest_poly_segs(q, sg_j, reach, lo_b[j], hi_b[j])
             # (two parts joined at an end: a ramp leaving the mainline overlaps it from the fork on. A requirement there
             # falls back to the shared end at DECK_GRADE and lifted the upper part's end alone: a ramp of a higher
             # level started 2.2 m over the fork, a ledge across the lanes, I-83 in Baltimore 2026-10-21. None within
@@ -6722,7 +6806,7 @@ def _deck_stacks(lines, levels, widths, step=STACK_SAMPLE_STEP_M, zs=None, pins=
             cand = []
             for a in np.flatnonzero(dd < reach):
                 k = m[a]
-                sl = arcs[j][k] + t[a, k] * (arcs[j][k + 1] - arcs[j][k])
+                sl = arcs[j][k] + t_min[a] * (arcs[j][k + 1] - arcs[j][k])
                 if any((s[a] if ei == 0 else arcs[i][-1] - s[a]) * DECK_GRADE < DECK_ROAD_CLEAR for ei in shared):
                     continue
                 if same_lv:
@@ -6747,14 +6831,10 @@ def _deck_stacks(lines, levels, widths, step=STACK_SAMPLE_STEP_M, zs=None, pins=
                     s_hi_d = min(float(arcs[i][-1]), cand[-1][1] + 0.5 * step)
                     s_fine = np.arange(s_lo_d, s_hi_d + 1e-6, 2.0)
                     q_f = np.c_[dnp.interp(s_fine, arcs[i], pts[i][:, 0]), dnp.interp(s_fine, arcs[i], pts[i][:, 1])]
-                    t_f = np.clip(((q_f[:, None, :] - P[None]) * ab[None]).sum(2) / L2[None], 0.0, 1.0)
-                    near_f = P[None] + t_f[..., None] * ab[None]
-                    d_f = dnp.hypot(*(q_f[:, None, :] - near_f).transpose(2, 0, 1))
-                    m_f = np.argmin(d_f, axis=1)
-                    dd_f = d_f[np.arange(len(q_f)), m_f]
+                    dd_f, m_f, tf_min = _nearest_poly_segs(q_f, sg_j, reach, lo_b[j], hi_b[j])
                     for af in np.flatnonzero(dd_f < reach):
                         kf = int(m_f[af])
-                        slf = float(arcs[j][kf] + t_f[af, kf] * (arcs[j][kf + 1] - arcs[j][kf]))
+                        slf = float(arcs[j][kf] + tf_min[af] * (arcs[j][kf + 1] - arcs[j][kf]))
                         if any((s_fine[af] if ei == 0 else arcs[i][-1] - s_fine[af]) * DECK_GRADE < DECK_ROAD_CLEAR for ei in shared):
                             continue
                         zf_i = float(dnp.interp(s_fine[af], arcs[i], zs[i]))

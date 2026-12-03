@@ -1208,6 +1208,34 @@ def _coarse_underpasses_single(frame, cells, box, rails, reach=REACH_M, elev=Non
                             st_y = dnp.interp(stations, sl, line[:, 1])
                             ok = False
                             b_cur = bridges[bi_i]
+                            if FLAT_SEP_ON and elev is not None and len(stations) > 1:
+                                a_mat = np.clip(stations[:, None] + np.asarray(FLAT_SAMPLE_M, np.float64)[None, :], 0.0, L)
+                                ns_st, ns_pts = a_mat.shape
+                                st_la, st_lo, _ = frame.enu_to_geodetic(
+                                    dnp.interp(a_mat.ravel(), sl, line[:, 0]),
+                                    dnp.interp(a_mat.ravel(), sl, line[:, 1]), 0.0)
+                                b_la, b_lo, _ = frame.enu_to_geodetic(b_cur[[0, -1], 0], b_cur[[0, -1], 1], 0.0)
+                                try:
+                                    z_all = np.asarray(elev(
+                                        np.concatenate([np.asarray(st_la, np.float64), np.asarray(b_la, np.float64)]),
+                                        np.concatenate([np.asarray(st_lo, np.float64), np.asarray(b_lo, np.float64)])),
+                                        np.float64).ravel()
+                                except Exception:
+                                    z_all = None
+                                if z_all is not None and len(z_all) == ns_st * ns_pts + 2 and np.all(np.isfinite(z_all)):
+                                    z_st = z_all[:-2].reshape(ns_st, ns_pts)
+                                    zb0, zb1 = float(z_all[-2]), float(z_all[-1])
+                                    db = np.diff(b_cur[:, :2], axis=0)
+                                    Lb = max(float(np.hypot(db[:, 0], db[:, 1]).sum()), 1e-9)
+                                    arc_bs = np.array([float(_seg_arc(b_cur, np.array([float(st_x[k_sc]), float(st_y[k_sc])])))
+                                                       for k_sc in range(ns_st)], np.float64)
+                                    corridors = np.clip(arc_bs[:, None] + np.array([-roads.DECK_CLEAR_REACH_M, roads.DECK_CLEAR_REACH_M]), 0.0, Lb)
+                                    decks_z = np.min(zb0 + (zb1 - zb0) * corridors / Lb, axis=1)
+                                    meds = np.median(z_st, axis=1)
+                                    ok = bool(np.any(decks_z < meds + min_clear))
+                                    if ok:
+                                        spans.append((cand0, cand1))
+                                    continue
                             for k_sc, sc in enumerate(stations):
                                 pt = np.array([float(st_x[k_sc]), float(st_y[k_sc])])
                                 arc_b = _seg_arc(b_cur, pt)
@@ -2449,23 +2477,52 @@ def _polyline_overlap(xy, line):
     xy = np.asarray(xy, np.float64)[:, :2]
     line = np.asarray(line, np.float64)[:, :2]
     s = _arc(line)
-    dist = np.full(len(xy), np.inf)
-    along_s = np.zeros(len(xy))
-    cos_a = np.zeros(len(xy))
-    t_rail = np.gradient(xy, axis=0) if len(xy) >= 2 else np.zeros_like(xy)
+    n_xy = len(xy)
+    dist = np.full(n_xy, np.inf)
+    along_s = np.zeros(n_xy)
+    cos_a = np.zeros(n_xy)
+    t_rail = np.gradient(xy, axis=0) if n_xy >= 2 else np.zeros_like(xy)
     t_rail_n = np.maximum(dnp.norm(t_rail, axis=1), 1e-9)
-    for j, (a, b) in enumerate(zip(line[:-1], line[1:])):
-        d = b - a
-        length = float(dnp.hypot(*d))
-        if length < 1e-6:
-            continue
-        t = np.clip(dnp.matmul(xy - a, d) / (length * length), 0.0, 1.0)
-        dd = dnp.norm(xy - (a + t[:, None] * d), axis=1)
-        take = dd < dist
-        dist[take] = dd[take]
-        along_s[take] = s[j] + t[take] * length
-        u = d / length
-        cos_a[take] = np.abs(t_rail[take, 0] * u[0] + t_rail[take, 1] * u[1]) / t_rail_n[take]
+    if n_xy and len(line) >= 2:
+        ab = np.diff(line, axis=0)
+        segs_len = np.hypot(ab[:, 0], ab[:, 1])
+        valid = np.flatnonzero(segs_len >= 1e-6)
+        if len(valid):
+            ax = line[valid, 0]
+            ay = line[valid, 1]
+            dx = ab[valid, 0]
+            dy = ab[valid, 1]
+            slens = segs_len[valid]
+            inv_l2 = 1.0 / (slens * slens)
+            ux = dx / slens
+            uy = dy / slens
+            sv = s[valid]
+            px = xy[:, 0:1]
+            py = xy[:, 1:2]
+            tx0 = t_rail[:, 0]
+            ty0 = t_rail[:, 1]
+            best_d2 = np.full(n_xy, np.inf)
+            for k in range(0, len(valid), 128):
+                axk, ayk = ax[k:k + 128], ay[k:k + 128]
+                dxk, dyk = dx[k:k + 128], dy[k:k + 128]
+                vx = px - axk
+                vy = py - ayk
+                t = np.clip((vx * dxk + vy * dyk) * inv_l2[k:k + 128], 0.0, 1.0)
+                ex = vx - t * dxk
+                ey = vy - t * dyk
+                d2 = ex * ex + ey * ey
+                j_min = np.argmin(d2, axis=1)
+                row_d2 = d2[np.arange(n_xy), j_min]
+                upd = row_d2 < best_d2
+                if upd.any():
+                    u_rows = np.flatnonzero(upd)
+                    j_u = j_min[u_rows]
+                    g_u = k + j_u
+                    t_u = t[u_rows, j_u]
+                    best_d2[u_rows] = row_d2[u_rows]
+                    along_s[u_rows] = sv[g_u] + t_u * slens[g_u]
+                    cos_a[u_rows] = np.abs(tx0[u_rows] * ux[g_u] + ty0[u_rows] * uy[g_u]) / t_rail_n[u_rows]
+            dist = np.sqrt(best_d2)
     return dist, along_s, cos_a
 
 
@@ -2482,34 +2539,66 @@ def _shared_corridor_mask(xy, s_rail, rail_half, road_xy, road_hw):
     return par, s_on
 
 
+_RB_CELL_LOCK = threading.Lock()
+_RB_CELL_CACHE = weakref.WeakKeyDictionary()
+
+
 def _collect_road_bridges(frame, cells):
     seen = set()
     out = []
+    lat0_r = round(float(getattr(frame, "lat0", 0.0)), 7)
+    lon0_r = round(float(getattr(frame, "lon0", 0.0)), 7)
+    fkey = (lat0_r, lon0_r)
     for feats in cells:
         if feats is None or len(feats) == 0:
             continue
-        bs = roads.bridge_specs(feats)
-        for i in range(len(feats)):
-            sp = bs[i]
-            if sp is None:
+        ck = fkey + (len(feats),)
+        cell_items = None
+        try:
+            with _RB_CELL_LOCK:
+                fc = _RB_CELL_CACHE.get(feats)
+                if fc is not None:
+                    cell_items = fc.get(ck)
+        except TypeError:
+            fc = None
+        if cell_items is None:
+            bs = roads.bridge_specs(feats)
+            items = []
+            for i in range(len(feats)):
+                sp = bs[i]
+                if sp is None:
+                    continue
+                fid = str(feats.ids[i])
+                parts_ll = roads.bridge_parts(feats, i)
+                lvs = roads.bridge_levels(feats, i)
+                if len(lvs) != len(parts_ll):
+                    lvs = [1.0] * len(parts_ll)
+                hw = float(sp.width) / 2.0
+                veh = str(getattr(sp, "cls", "") or "") not in _NON_VEHICULAR_ROAD_CLASSES
+                for ring, lv in zip(parts_ll, lvs):
+                    e, n = mapgeom.enu_xy(feats, frame, ring)
+                    if len(e) < 2:
+                        continue
+                    key = (fid, round(float(e[0]), 1), round(float(n[0]), 1),
+                           round(float(e[-1]), 1), round(float(n[-1]), 1))
+                    items.append((key, np.column_stack((e, n)), hw, float(lv), veh))
+            cell_items = tuple(items)
+            try:
+                with _RB_CELL_LOCK:
+                    fc = _RB_CELL_CACHE.get(feats)
+                    if fc is None:
+                        fc = {}
+                        _RB_CELL_CACHE[feats] = fc
+                    if len(fc) > 8:
+                        fc.clear()
+                    fc[ck] = cell_items
+            except TypeError:
+                pass
+        for key, xy_enu, hw, lv, veh in cell_items:
+            if key in seen:
                 continue
-            fid = str(feats.ids[i])
-            parts_ll = roads.bridge_parts(feats, i)
-            lvs = roads.bridge_levels(feats, i)
-            if len(lvs) != len(parts_ll):
-                lvs = [1.0] * len(parts_ll)
-            hw = float(sp.width) / 2.0
-            veh = str(getattr(sp, "cls", "") or "") not in _NON_VEHICULAR_ROAD_CLASSES
-            for ring, lv in zip(parts_ll, lvs):
-                e, n = mapgeom.enu_xy(feats, frame, ring)
-                if len(e) < 2:
-                    continue
-                key = (fid, round(float(e[0]), 1), round(float(n[0]), 1),
-                       round(float(e[-1]), 1), round(float(n[-1]), 1))
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append((np.column_stack((e, n)), hw, float(lv), veh))
+            seen.add(key)
+            out.append((xy_enu, hw, lv, veh))
     return out
 
 
