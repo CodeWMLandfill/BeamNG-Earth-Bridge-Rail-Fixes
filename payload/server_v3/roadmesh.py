@@ -1103,23 +1103,37 @@ def _reach_past(c, box=None, poly=None):
     """Chunk c with each end outside the box or near/outside poly (cut at roads.OVERLAP past the tile's edge) carried on
     straight by 1.5 x its width: a ribbon's square end on a road crossing the seam at a slant left a triangle of the road
     uncovered on each side once both tiles were cut exactly at the edge (the E6 in Norway, 50 degrees). Pure."""
+    if c.get("apron"):
+        return c
     pts = np.asarray(c["n"] if c.get("n") is not None else (), np.float64)
     if len(pts) < 2:
         return c
     if box is not None:
         x0, y0, x1, y1 = box
-        out_ = lambda p, idx: p[0] < x0 or p[0] > x1 or p[1] < y0 or p[1] > y1     # noqa: E731
+        cx_b, cy_b = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        def out_(p, nb_p, idx):
+            if not (p[0] < x0 or p[0] > x1 or p[1] < y0 or p[1] > y1):
+                return False
+            # Extend only away from the tile box, never back into the tile/valley across an off-tile abutment.
+            t = p[:2] - nb_p[:2]
+            out_dir = np.array([
+                (p[0] - x1) if p[0] > x1 else ((p[0] - x0) if p[0] < x0 else 0.0),
+                (p[1] - y1) if p[1] > y1 else ((p[1] - y0) if p[1] < y0 else 0.0),
+            ], dtype=np.float64)
+            return float(t[0] * out_dir[0] + t[1] * out_dir[1]) > 0.0 or (p[0] - cx_b) * t[0] + (p[1] - cy_b) * t[1] > 0.0
     elif poly is not None:
         q_poly = np.asarray(poly, np.float64)[:, :2]
         e_poly = np.roll(q_poly, -1, axis=0) - q_poly
         sgn_p = 1.0 if float(np.sum(q_poly[:, 0] * np.roll(q_poly[:, 1], -1) - np.roll(q_poly[:, 0], -1) * q_poly[:, 1])) >= 0.0 else -1.0
         en_p = np.maximum(dnp.hypot(e_poly[:, 0], e_poly[:, 1]), 1e-9)
 
-        def out_(p, idx):
+        def out_(p, nb_p, idx):
             sd = sgn_p * (e_poly[:, 0] * (p[1] - q_poly[:, 1]) - e_poly[:, 1] * (p[0] - q_poly[:, 0])) / en_p
             min_in = float(sd.min())
             if min_in < -1e-4:
-                return True
+                t = p[:2] - nb_p[:2]
+                pc = q_poly.mean(axis=0)
+                return float((p[0] - pc[0]) * t[0] + (p[1] - pc[1]) * t[1]) > 0.0
             ct_key = "ct0" if idx == 0 else "ct1"
             return min_in <= 0.35 and (c.get(ct_key) is not None or bool(c.get("deck")))
     else:
@@ -1127,7 +1141,7 @@ def _reach_past(c, box=None, poly=None):
     reach = 1.5 * float(c["w"])
     ends = []
     for at, nb in ((0, 1), (-1, -2)):
-        if not out_(pts[at], at):
+        if not out_(pts[at], pts[nb], at):
             ends.append(None)
             continue
         t = pts[at, :2] - pts[nb, :2]
@@ -1137,6 +1151,8 @@ def _reach_past(c, box=None, poly=None):
             continue
         q = pts[at].copy()
         q[:2] += t / L * reach
+        if c.get("fixed") and len(q) >= 3:
+            q[2] += ((float(pts[at, 2]) - float(pts[nb, 2])) / L) * reach
         ends.append(q)
     if ends[0] is None and ends[1] is None:
         return c
@@ -3070,7 +3086,8 @@ def _trim_parallel_ground_past_decks(rbc, context=()):
         return rbc
     out = []
     for (l_g, r_g, v_g, m_g, ly_g, fz_g), c_g in rbc:
-        if fz_g is not None or ly_g not in ("base", "frontage") or len(l_g) < 2:
+        is_mark = (ly_g == "mark" and str(m_g).startswith("line_"))
+        if fz_g is not None or (ly_g not in ("base", "frontage") and not is_mark) or len(l_g) < 2:
             out.append(((l_g, r_g, v_g, m_g, ly_g, fz_g), c_g))
             continue
         cn = c_g.get("n")
@@ -3090,6 +3107,7 @@ def _trim_parallel_ground_past_decks(rbc, context=()):
         tg = seg_g / lg[:, None]
         tg_row = np.vstack([tg, tg[-1:]])
         changed = False
+        keep_mark = np.ones(len(mid_g), bool) if is_mark else None
         for mid_d, s_d, tot_d, hw_d, z_d, tang_d, lo_d, hi_d in deck_corrs:
             if hi_g[0] < lo_d[0] or lo_g[0] > hi_d[0] or hi_g[1] < lo_d[1] or lo_g[1] > hi_d[1]:
                 continue
@@ -3112,12 +3130,15 @@ def _trim_parallel_ground_past_decks(rbc, context=()):
             lat_mid = ((mid_g - proj[rr, si]) * u_lat_d).sum(1)
             par_dot = np.abs((tg_row * td_at).sum(1))
             dz_abs = np.abs(z_g - z_at)
-            # Only parallel neighbour carriageways (|lat_mid| > 1.05 * hw_d), never collinear approach roads
+            # Only parallel neighbour carriageways (|lat_mid| > 1.05 * hw_d), never collinear approach roads.
+            # Mapped base carriageways already clearing the deck slab + parapet at grade (|dz| <= 0.35 m) are kept intact.
+            is_mapped = c_g.get("fid") is not None and ly_g == "base"
             active = ((s_ext >= -2.4) & (s_ext <= tot_d + 2.4) & (par_dot >= 0.75)
                       & (np.abs(lat_mid) > max(2.2, 1.05 * hw_d))
                       & (dz_abs > 0.015) & (dz_abs <= 1.45))
             if not active.any():
                 continue
+            deck_outer = hw_d + PARAPET_W + TRIM_GAP_M
             req_clear = (hw_d + PARAPET_W + 0.55) * 1.18
             low_clear = hw_d + PARAPET_W + 0.72
             for i in np.flatnonzero(active).tolist():
@@ -3127,7 +3148,14 @@ def _trim_parallel_ground_past_decks(rbc, context=()):
                 lat_l = float((l_cur[i] - p_ref)[0] * ul[0] + (l_cur[i] - p_ref)[1] * ul[1]) * sgn
                 lat_r = float((r_cur[i] - p_ref)[0] * ul[0] + (r_cur[i] - p_ref)[1] * ul[1]) * sgn
                 w_row = float(dnp.hypot(*(l_cur[i] - r_cur[i])))
-                lim_hit = req_clear if float(dz_abs[i]) > 0.12 else low_clear
+                if is_mapped and float(dz_abs[i]) <= 0.35:
+                    lim_hit = deck_outer
+                else:
+                    lim_hit = req_clear if float(dz_abs[i]) > 0.12 else low_clear
+                if is_mark:
+                    if min(lat_l, lat_r) < lim_hit - 0.05:
+                        keep_mark[i] = False
+                    continue
                 if lat_l < lim_hit and lat_r > lat_l + 0.5:
                     push = min(req_clear - lat_l, 0.72 * w_row)
                     if push > 1e-4:
@@ -3138,6 +3166,19 @@ def _trim_parallel_ground_past_decks(rbc, context=()):
                     if push > 1e-4:
                         r_cur[i] = r_cur[i] + ul * (sgn * push)
                         changed = True
+        if is_mark:
+            if keep_mark.all():
+                out.append(((l_g, r_g, v_g, m_g, ly_g, fz_g), c_g))
+            else:
+                run_s = None
+                for i_k, fl in enumerate(np.r_[keep_mark, False]):
+                    if fl and run_s is None:
+                        run_s = i_k
+                    elif not fl and run_s is not None:
+                        if i_k - run_s >= 2:
+                            out.append(((l_g[run_s:i_k], r_g[run_s:i_k], v_g[run_s:i_k], m_g, ly_g, fz_g), c_g))
+                        run_s = None
+            continue
         out.append(((l_cur, r_cur, v_g, m_g, ly_g, fz_g) if changed else (l_g, r_g, v_g, m_g, ly_g, fz_g), c_g))
     return out
 
@@ -3226,6 +3267,64 @@ def _clamp_deck_reach_over_ground(left, right, el, er, z, gr_corrs):
                     step_in = target_lat - lat_e
                     if step_in > 1e-4:
                         e_arr[i] = e_arr[i] + ul * (sgn * step_in)
+    return el_out, er_out
+
+
+def _seal_deck_gore_to_ground(left, right, el, er, z, gr_corrs):
+    """Extend facing deck slab edge el/er up to an adjoining same-level ground carriageway (hw_g + TRIM_GAP_M)
+    when a small gore/median pocket <= MEDIAN_NOSE_M separates them."""
+    if not gr_corrs or len(left) < 2:
+        return el, er
+    el_out = np.asarray(el, np.float64).copy()
+    er_out = np.asarray(er, np.float64).copy()
+    mid_d = 0.5 * (left + right)
+    seg_d = np.diff(mid_d, axis=0)
+    ld = np.maximum(dnp.hypot(seg_d[:, 0], seg_d[:, 1]), 1e-9)
+    td = seg_d / ld[:, None]
+    td_row = np.vstack([td, td[-1:]])
+    z_arr = np.asarray(z, np.float64)
+    lo_d, hi_d = mid_d.min(0), mid_d.max(0)
+    for mid_g, s_g, tot_g, hw_g, z_g, tang_g, lo_g, hi_g in gr_corrs:
+        if hi_d[0] < lo_g[0] or lo_d[0] > hi_g[0] or hi_d[1] < lo_g[1] or lo_d[1] > hi_g[1]:
+            continue
+        a, b = mid_g[:-1], mid_g[1:]
+        ab = b - a
+        l2 = np.maximum((ab * ab).sum(1), 1e-12)
+        t_raw = ((mid_d[:, None, :] - a[None, :, :]) * ab[None, :, :]).sum(2) / l2[None, :]
+        tc = np.clip(t_raw, 0.0, 1.0)
+        proj = a[None, :, :] + tc[..., None] * ab[None, :, :]
+        dd = dnp.hypot(*(mid_d[:, None, :] - proj).transpose(2, 0, 1))
+        si = np.argmin(dd, axis=1)
+        rr = np.arange(len(mid_d))
+        s_at = s_g[si] + tc[rr, si] * np.sqrt(l2[si])
+        s_ext = np.where((si == 0) & (t_raw[rr, 0] < 0.0), t_raw[rr, 0] * np.sqrt(l2[0]),
+                         np.where((si == len(ab) - 1) & (t_raw[rr, -1] > 1.0),
+                                  tot_g + (t_raw[rr, -1] - 1.0) * np.sqrt(l2[-1]), s_at))
+        z_at = z_g[si] + tc[rr, si] * (z_g[si + 1] - z_g[si])
+        tg_at = tang_g[si]
+        u_lat_g = np.c_[-tg_at[:, 1], tg_at[:, 0]]
+        lat_mid = ((mid_d - proj[rr, si]) * u_lat_g).sum(1)
+        par_dot = np.abs((td_row * tg_at).sum(1))
+        dz_abs = np.abs(z_arr - z_at)
+        active = ((s_ext >= -0.5) & (s_ext <= tot_g + 0.5) & (par_dot >= TRIM_ALONG_COS)
+                  & (np.abs(lat_mid) > max(2.0, hw_g)) & (dz_abs <= 0.35))
+        if not active.any():
+            continue
+        req_clear = hw_g + TRIM_GAP_M
+        for i in np.flatnonzero(active).tolist():
+            p_ref = proj[i, si[i]]
+            ul = u_lat_g[i]
+            sgn = 1.0 if float(lat_mid[i]) >= 0.0 else -1.0
+            lat_bl = float((left[i] - p_ref)[0] * ul[0] + (left[i] - p_ref)[1] * ul[1]) * sgn
+            lat_br = float((right[i] - p_ref)[0] * ul[0] + (right[i] - p_ref)[1] * ul[1]) * sgn
+            if lat_bl <= lat_br:
+                e_arr, lat_b = el_out, lat_bl
+            else:
+                e_arr, lat_b = er_out, lat_br
+            lat_e = float((e_arr[i] - p_ref)[0] * ul[0] + (e_arr[i] - p_ref)[1] * ul[1]) * sgn
+            gap = lat_e - req_clear
+            if lat_b > req_clear and 1e-4 < gap <= MEDIAN_NOSE_M:
+                e_arr[i] = e_arr[i] - ul * (sgn * gap)
     return el_out, er_out
 
 
@@ -5932,6 +6031,7 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
     bridgetypes.truss_members) in painted steel (TRUSS_STEEL). (positions, tris, uvs, materials, tri
     material index) or None. ground: the tile's ground carriageways (roads.build_tile cover_out) for the parapet
     test, drawn or not (with the roads painted into the ground the chunks have none). Pure."""
+    raw_edges = [c for c in _shown(chunks) + _shown(context) if layer_of(c) == "edge"]
     chunks, context = _slab_chunks(_shown(chunks)), _slab_chunks(_shown(context))
     junctions = _junction_surfaces(chunks, context, ground=ground)
     chunks, context = _smooth_steep_kinked_deck_chunks(chunks, context, junction_fids=junctions)
@@ -5946,9 +6046,9 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
         return None
     low_parapet_decks = set(low_parapet_decks or ())
     if parapets is None:
-        parapets = parapet_runs(chunks, context, _rb=rb, ground=ground, pads=pads)
+        parapets = parapet_runs(chunks, context, _rb=rb, ground=ground, pads=pads, extra_edges=raw_edges)
     else:
-        parapets = _trim_nose_parapet_runs(parapets, rb, cr_all, chunks, context, ground)
+        parapets = _trim_nose_parapet_runs(parapets, rb, cr_all, chunks, context, ground, extra_edges=raw_edges)
     parapets_by_deck = {}
     for parapet in parapets:
         parapets_by_deck.setdefault(parapet["deck"], []).append(parapet)
@@ -6061,6 +6161,7 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
                            skip={n for n, (_r, c) in enumerate(rb) if c.get("rch") or c.get("tunnel")},
                            stepped_out=stepped_medians)
     gr_corrs = _ground_corridors(ground)
+    seal_corrs = _ground_corridors(list(chunks) + list(context) + list(ground))
     under_lines = []
     for (ul, ur, _uv, _um, _uly, uz), _uc in _pier_clearance_ribbons(list(chunks) + list(ground)):
         umid = (ul + ur) * 0.5
@@ -6096,6 +6197,8 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
         # changing no faster than REACH_SLOPE along it; over an exit's union (P2b) to its outer edge
         el = left + u * _sheet_max(rl, sl)[:, None]
         er = right - u * _sheet_max(rr, sr)[:, None]
+        if seal_corrs and not c.get("tunnel"):
+            el, er = _seal_deck_gore_to_ground(left, right, el, er, z, seal_corrs)
         if gr_corrs and not c.get("tunnel"):
             el, er = _clamp_deck_reach_over_ground(left, right, el, er, z, gr_corrs)
         zl = active_field.at(el) if active_field is not None else z
@@ -6486,19 +6589,25 @@ def _tie_parallel_stepped_decks(pp, tt, uu, mm, top_mi, side_mi):
                     if not can_top:
                         ns = _tri_norm(ta_i, tb_i, tc_i)
                         if ns is not None and float(ns[2]) > 0.65:
-                            # Close the underside of nearly-horizontal concrete seam caps so they are not hollow tabs.
-                            pts_bot = pp[np.array([ta_i, tb_i, tc_i], np.int64)] - np.array([0.0, 0.0, 0.45])
+                            # Close sloped concrete seam caps down below the lowest top vertex so no hollow overhang fails soffit closure.
+                            pts_top = pp[np.array([ta_i, tb_i, tc_i], np.int64)]
+                            z_bot = float(pts_top[:, 2].min()) - 0.45
+                            pts_bot = np.column_stack([pts_top[:, :2], np.full(3, z_bot, np.float64)])
                             ib0, ib1, ib2 = nv_cur, nv_cur + 1, nv_cur + 2
                             nv_cur += 3
                             extra_p.append(pts_bot)
                             extra_uv.append(np.array([[0.0, 0.0], [0.1, 0.0], [0.0, 0.1]], np.float64))
-                            # Downward-facing triangle (cr[2] < 0)
                             cr_b = np.cross(pts_bot[1] - pts_bot[0], pts_bot[2] - pts_bot[0])
                             if float(cr_b[2]) > 0.0:
                                 extra_t.append(np.array([[ib0, ib2, ib1]], np.int64))
                             else:
                                 extra_t.append(np.array([[ib0, ib1, ib2]], np.int64))
                             extra_m.append(np.array([side_mi], np.int64))
+                            for (vt0, vt1), (vb0, vb1) in (((ta_i, tb_i), (ib0, ib1)),
+                                                           ((tb_i, tc_i), (ib1, ib2)),
+                                                           ((tc_i, ta_i), (ib2, ib0))):
+                                extra_t.append(np.array([[vt0, vt1, vb1], [vt0, vb1, vb0]], np.int64))
+                                extra_m.append(np.array([side_mi, side_mi], np.int64))
                 emitted_seam = True
         if not emitted_seam:
             b_a = p_a - np.array([0.0, 0.0, 0.22])
@@ -6978,21 +7087,43 @@ def _median_gaps(rb, context=(), skip=(), stepped_out=None):
     rb and context: [(ribbon, chunk)]; the context's pieces of the same deck (its fid: the deck going on in the tiles
     around) are not another deck (they had hidden every median at 0 m). skip: the indices of rb worked out elsewhere
     (None in their place: a chunk with its line's reach, _slab_reach); still edges for the others."""
-    edges = []                      # (owner, points (k, 3), its traffic's direction (k, 2))
+    edges = []                      # (owner, points (k, 3), traffic vec (k, 2), centerline (k, 2))
+    end_pts = {}
     for n, ((left, right, v, m, layer, z), c) in enumerate(rb):
         key = c.get("fid", ("own", n))
         tv = _travel_vec(left, right, c.get("tdir", 0))
-        edges.append((key, np.c_[left, z], tv))
-        edges.append((key, np.c_[right, z], tv))
+        mid_ = 0.5 * (left + right)
+        edges.append((key, np.c_[left, z], tv, mid_))
+        edges.append((key, np.c_[right, z], tv, mid_))
+        if len(mid_):
+            end_pts.setdefault(key, []).extend([(float(mid_[0, 0]), float(mid_[0, 1]), float(z[0])),
+                                                (float(mid_[-1, 0]), float(mid_[-1, 1]), float(z[-1]))])
     for k, ((left, right, v, m, layer, z), c) in enumerate(context):
         key = c.get("fid", ("ctx", k))
         tv = _travel_vec(left, right, c.get("tdir", 0))
-        edges.append((key, np.c_[left, z], tv))
-        edges.append((key, np.c_[right, z], tv))
+        mid_ = 0.5 * (left + right)
+        edges.append((key, np.c_[left, z], tv, mid_))
+        edges.append((key, np.c_[right, z], tv, mid_))
+        if len(mid_):
+            end_pts.setdefault(key, []).extend([(float(mid_[0, 0]), float(mid_[0, 1]), float(z[0])),
+                                                (float(mid_[-1, 0]), float(mid_[-1, 1]), float(z[-1]))])
     out = []
     for n, ((left, right, v, m, layer, z), c) in enumerate(rb):
         own = c.get("fid", ("own", n))
         mine = _travel_vec(left, right, c.get("tdir", 0))
+        my_mid = 0.5 * (left + right)
+        my_ends = end_pts.get(own, ())
+        sh_by_owner = {}
+        for o_key, o_ends in end_pts.items():
+            if o_key == own:
+                continue
+            pts_sh = []
+            for pa in my_ends:
+                for pb in o_ends:
+                    if abs(pa[2] - pb[2]) <= PARAPET_COVER_DZ and float(dnp.hypot(pa[0] - pb[0], pa[1] - pb[1])) <= JUNCTION_JOIN_M + 0.1:
+                        pts_sh.append((0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])))
+            if pts_sh:
+                sh_by_owner[o_key] = pts_sh
         sides, opps, hit_owners, overs, step_sides = [], [], [], [], []
         for E, out_ in ((np.c_[left, z], left - right), (np.c_[right, z], right - left)):
             g = np.zeros(len(E))
@@ -7003,7 +7134,7 @@ def _median_gaps(rb, context=(), skip=(), stepped_out=None):
             tan = np.gradient(E[:, :2], axis=0) if len(E) > 1 else np.zeros((len(E), 2))
             tan = tan / np.maximum(dnp.hypot(tan[:, 0], tan[:, 1]), 1e-9)[:, None]
             out_ = out_ / np.maximum(dnp.hypot(out_[:, 0], out_[:, 1]), 1e-9)[:, None]
-            for owner, O, tv in edges:
+            for owner, O, tv, O_mid in edges:
                 if owner == own or not len(O):
                     continue
                 # (only near ones: a cheap box test first)
@@ -7029,7 +7160,12 @@ def _median_gaps(rb, context=(), skip=(), stepped_out=None):
                 for ei in (0, -1):
                     if (j[ei] == 0 or j[ei] == len(O) - 1) and float((rel[ei] * out_[ei]).sum()) <= 0.5 * float(d[ei]):
                         ends[ei] = True
-                against = (mine * tv[j]).sum(1) < -0.5
+                front = ((O_mid[j] - my_mid) * out_).sum(1) > 0.0
+                near_sh = np.zeros(len(E), bool)
+                if owner in sh_by_owner:
+                    for vx, vy in sh_by_owner[owner]:
+                        near_sh |= dnp.hypot(my_mid[:, 0] - vx, my_mid[:, 1] - vy) <= 30.0
+                against = ((mine * tv[j]).sum(1) < -0.5) & front & ~near_sh
                 # (opposite traffic over each other's slab still gets its median barrier between them)
                 hit = ((d < MEDIAN_JOIN_M) & ((g == 0) | (d < g)) & (along <= np.maximum(MEDIAN_ALONG * d, MEDIAN_ALONG_M))
                        & (((rel * out_).sum(1) > -MEDIAN_INSIDE_M) | against) & ~ends)
@@ -7560,7 +7696,7 @@ def _separate_opposing_nose_edges(runs, rb):
     return adjusted
 
 
-def _trim_nose_parapet_runs(runs, rb, cr_all, chunks, context, ground):
+def _trim_nose_parapet_runs(runs, rb, cr_all, chunks, context, ground, extra_edges=()):
     """Clip nose=True gore/median parapet stations that intrude onto ground roads, shoulders, sidewalks, or partner decks."""
     if not runs or not any(r.get("nose") and int(r.get("deck", -1)) >= 0 for r in runs):
         return runs
@@ -7587,7 +7723,7 @@ def _trim_nose_parapet_runs(runs, rb, cr_all, chunks, context, ground):
 
     surf_strips = []
     edge_strips = []
-    for c in list(chunks) + list(context) + list(ground):
+    for c in list(chunks) + list(context) + list(ground) + list(extra_edges):
         if (c.get("deck") or c.get("tunnel") or c.get("rs_hide") or c.get("noslab")
                 or c.get("surface_ref") or c.get("tube_only") or c.get("drive") or "n" not in c):
             continue
@@ -7600,7 +7736,8 @@ def _trim_nose_parapet_runs(runs, rb, cr_all, chunks, context, ground):
             hw_val = (0.5 * w - 0.10) if w < GROUND_COVER_MIN_W else (0.5 * w - 0.02)
             st = _make_cover_strip(
                 pts[:, :2], pts[:, 2], np.full(len(pts), max(hw_val, 0.25), np.float64),
-                1.25, 0.25, meta=(bool(c.get("fixed")), c.get("fid"), w),
+                1.25, 0.25 if w >= GROUND_COVER_MIN_W else max(0.25, hw_val),
+                meta=(bool(c.get("fixed")), c.get("fid"), w),
             )
             if st is not None:
                 surf_strips.append(st)
@@ -7746,7 +7883,7 @@ def _trim_nose_parapet_runs(runs, rb, cr_all, chunks, context, ground):
     return out
 
 
-def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=()):
+def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=(), extra_edges=()):
     """Actual generated bridge parapets as XY centre lines plus the mesh geometry.
 
     Uses the same coverage masks, edge offsets, tunnel exclusion, and minimum-run rule as deck().
@@ -7756,6 +7893,7 @@ def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=()):
     if _rb is None and pads and isinstance(chunks, list) and not any(c.get("rs_face") for c in chunks):
         import roads
         chunks[:] = roads.clip_marks_outside_pads(chunks, pads, ground=ground)
+    raw_edges = list(extra_edges) + [c for c in _shown(chunks) + _shown(context) if layer_of(c) == "edge"]
     chunks, context = _slab_chunks(_shown(chunks)), _slab_chunks(_shown(context))
     junctions = _junction_surfaces(chunks, context, ground=ground)
     if _rb is None:
@@ -7763,9 +7901,10 @@ def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=()):
     cr_all = [(r, c) for r, c in ribbon_pairs(list(context)) if r[5] is not None]
     if _rb is None:
         dch = [c for c in chunks if c.get("deck")]
-        rb = trim_overlaps([(r, c) for r, c in ribbon_pairs(dch) if r[5] is not None], cr_all,
-                           junctions, coplanar=_coplanar_decks())
+        rb_in = _weld_collinear_deck_ribbons([(r, c) for r, c in ribbon_pairs(dch) if r[5] is not None], junctions)
+        rb = trim_overlaps(rb_in, cr_all, junctions, coplanar=_coplanar_decks(), min_dz=TRIM_DZ[0])
         rb, _ = _trim_parallel_deck_over_ground(rb, ground)
+        rb = _weld_collinear_deck_ribbons(rb, junctions)
     else:
         rb = _rb
     face_runs = [dict(run, deck=-1-i) for i, c in enumerate(chunks) for run in c.get("deck_runs", ())]
@@ -7779,6 +7918,8 @@ def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=()):
     cr = [r for r in ribbons(list(context)) if r[5] is not None]
     cov_ctx = [(r, c) for r, c in zip(cr, context)] + approaches
     covered = _parapet_cover([(r, c) for r, c in rb], cov_ctx)
+    g_items = [x for x in cov_ctx if not x[1].get("deck")]
+    ground_cov = _parapet_cover([(r, c) for r, c in rb], g_items) if g_items else None
     stepped_medians = []
     medians = _median_gaps([(r, c) for r, c in rb],
                            [(r, c) for r, c in zip(ribbons(list(context)), context)
@@ -7799,15 +7940,34 @@ def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=()):
         rl, rr, cl, cr_ = _cop_reach(c, rl, rr, cl, cr_)
         covered[n] = (covered[n][0] | cl, covered[n][1] | cr_)
         nose = (nl, nr)
+        if stepped_medians and stepped_medians[n] is not None:
+            st_l, st_r = stepped_medians[n]
+            if c.get("rch"):
+                seg_len = float(dnp.hypot(*np.diff(0.5 * (left + right), axis=0).T).sum()) if len(left) >= 2 else 0.0
+                w_nom = float(np.median(dnp.hypot(*(left - right).T))) if len(left) else 0.0
+                if seg_len > 1.6 * max(w_nom, 1.0):
+                    st_l = np.zeros(len(st_l), bool)
+                    st_r = np.zeros(len(st_r), bool)
+            if st_l.any():
+                rl = np.where(st_l, 0.0, rl)
+                sl = np.where(st_l, 0.0, sl)
+            if st_r.any():
+                rr = np.where(st_r, 0.0, rr)
+                sr = np.where(st_r, 0.0, sr)
         if len(pads):               # (none inside a junction pad: roads.deck_pads)
             import roads as _roads
             covered[n] = (covered[n][0] | _roads.pad_inside(pads, left, z=z),
                           covered[n][1] | _roads.pad_inside(pads, right, z=z))
         el = left + u * _sheet_max(rl, sl)[:, None]
         er = right - u * _sheet_max(rr, sr)[:, None]
+        if gr_corrs and not c.get("tunnel"):
+            el, er = _clamp_deck_reach_over_ground(left, right, el, er, z, gr_corrs)
         k = len(z)
-        for sgn, edge, inner, cov, nz in ((1, el, left, covered[n][0], nose[0]),
-                                          (-1, er, right, covered[n][1], nose[1])):
+        for side_i, (sgn, edge, inner, cov, nz) in enumerate((
+            (1, el, left, covered[n][0], nose[0]),
+            (-1, er, right, covered[n][1], nose[1]),
+        )):
+            g_cov = ground_cov[n][side_i] if ground_cov is not None else None
             i = 0
             while i < k:
                 if cov[i]:
@@ -7823,12 +7983,15 @@ def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=()):
                     # row, as it goes on to the cut in the other tile; dropped, the other tile's ended on the cut, its
                     # part's reach the same in both but the rows its cover changes between not: seamprobe, Fort Pitt)
                     # (full height to it, no end taper there: the other tile's run is full height at the cut)
-                    if a == 0 and c.get("ct0") is not None:
+                    # (never grow onto a point already covered by a ground carriageway crossing the approach)
+                    if a == 0 and c.get("ct0") is not None and (g_cov is None or not g_cov[1]):
                         b, grown = 1, True
-                    elif a == k - 1 and c.get("ct1") is not None:
+                    elif a == k - 1 and c.get("ct1") is not None and (g_cov is None or not g_cov[k - 2]):
                         a, grown = k - 2, True
                 run_len = float(dnp.hypot(*np.diff(edge[a:b + 1], axis=0).T).sum()) if b > a else 0.0
-                if b > a and (run_len >= PARAPET_MIN_M or a == 0 or b == k - 1):
+                # Drop short isolated median parapet pockets bounded on both ends by covered/stepped median edges.
+                is_isolated_median = bool(a > 0 and b < k - 1 and not grown and nz[a:b + 1].any())
+                if b > a and (run_len >= PARAPET_MIN_M or a == 0 or b == k - 1) and not (is_isolated_median and run_len < 14.0):
                     sl = slice(a, b + 1)
                     edge_run, inner_run = edge[sl], inner[sl]
                     mid_ = (left + right) / 2
@@ -7852,7 +8015,7 @@ def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=()):
                         "nose": bool(nz[sl].any()),     # (a gore nose's: a full barrier, never the low curb)
                     })
                 i = j + 1
-    return _trim_nose_parapet_runs(out, rb, cr_all, chunks, context, ground)
+    return _trim_nose_parapet_runs(out, rb, cr_all, chunks, context, ground, extra_edges=raw_edges)
 
 
 def _fit_column_dims(ht, hn, h_col):

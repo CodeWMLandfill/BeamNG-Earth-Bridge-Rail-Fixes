@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.9
+
+### Shoulder Raster Guards, Gore Seals, Profile Smoothing & Cache Pruning
+- Guards built road carriageways and outer shoulder bands against rasterized heightfield triangle encroachment (`_guard_built_carriageways_and_shoulders`), tightens spatial grid indexing in `_get_deck_ceil_cache` and `_joined_abuts_cache_get` (`grading`, `PLANS_FORMAT = 93`).
+- Avoids pulling ground-joined approach ends onto adjacent parallel decks in `_tie_beside`, smooths steep end-segment bridge profile cliffs in `_clamp_deck_segment_cliffs` and bounded `_lift_smooth`, uses `_concave_majorant` for steep-chord `curve_profile` fallbacks, and repairs acute shared-endpoint fork reaches in `_fix_shared_and_outer_deck_reach` (`roads`).
+- Seals V-gore voids beside adjoining same-level ground carriageways (`_seal_deck_gore_to_ground`), prevents wrong-way opposite median false hits across acute forks (`_median_gaps`), keeps `parapet_runs` aligned on stepped medians without floating overhangs or ground-crossing barrier stubs, trims overlapping ground markings beside elevated decks, closes sloped seam caps in `_tie_parallel_stepped_decks`, extrapolates cut deck slopes safely in `_reach_past`, and applies narrow-shoulder endcap clipping tolerances in `_trim_nose_parapet_runs` (`roadmesh`).
+
 ## v0.6.8
 
 ### Underpass Clearance, Deck Gore Trimming, Tunnel Portals & Pier Cap Fixes

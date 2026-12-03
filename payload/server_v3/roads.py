@@ -5527,7 +5527,7 @@ TIE_MEASURED_M = 0.5        # m: a part whose heights a source measured (roadz: 
                             # pulled measured ramps by I-395 1.6 and 4.9 m off the lidar's
 
 
-def _tie_beside(lines, zs, specs, measured=None):
+def _tie_beside(lines, zs, specs, measured=None, ground=None):
     """zs with each branch (a ramp, else the narrower part) that leaves or joins another part (its end on that part's
     deck) held at
     that part's height while their slabs are joined (TIE_*), eased into its own profile after. lines: (k, >= 2) per
@@ -5536,6 +5536,10 @@ def _tie_beside(lines, zs, specs, measured=None):
     pts = [np.asarray(ln, np.float64)[:, :2] for ln in lines]
     n = len(pts)
     arcs = [np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(p, axis=0).T))] if len(p) >= 2 else np.zeros(len(p)) for p in pts]
+    g_lines = ([g for k, v in ground.items() if k[1] == "g" for g in v]
+               if isinstance(ground, dict) else list(ground or ()))
+    g_ends = [np.asarray(g, np.float64)[idx, :2] for g in g_lines if len(g) >= 2 for idx in (0, -1)]
+    g_pts = np.asarray(g_ends, np.float64) if g_ends else np.zeros((0, 2), np.float64)
 
     def project(j, q):
         """(distance, height) of q on part j's line."""
@@ -5553,6 +5557,8 @@ def _tie_beside(lines, zs, specs, measured=None):
         on the ground from it) or a joint with another part (that part goes on at i's height there); only an end on
         j's own deck and on nothing else follows j."""
         p = pts[i][e]
+        if len(g_pts) and float(dnp.hypot(*(g_pts - p).T).min()) <= 1.5:
+            return True
         for k in range(n):
             if k in (i, j) or len(pts[k]) < 2:
                 continue
@@ -5566,6 +5572,8 @@ def _tie_beside(lines, zs, specs, measured=None):
         wi = float(specs[i].width)
         for e in (0, -1):
             p = pts[i][e]
+            if len(g_pts) and float(dnp.hypot(*(g_pts - p).T).min()) <= 1.5:
+                continue
             best = None
             for j in range(n):
                 if j == i or len(pts[j]) < 2:
@@ -6315,11 +6323,12 @@ def _deck_profile(lines, ground_fn, crossings, clear, grade, lift, levels, width
     """deck_profile's solve (crest as there, used as given)."""
     zs = deck_profile_once(lines, ground_fn, crossings, clear, grade, lift, pins=pins, crest=crest, fast=fast)
     n_road = len(crossings)
+    base_clear = DECK_ROAD_CLEAR if clear is None else clear
     if levels is None or len(lines) < 2:
-        return zs
+        min_f = _twin_min_floors(lines, zs, crossings, base_clear) if crossings else None
+        return _clamp_deck_segment_cliffs(lines, zs, min_floors=min_f, max_grade=0.155, trigger_grade=0.19)
     arcs = [np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(ln[:, :2], axis=0).T))] for ln in lines]
     over = _deck_crossings(lines)
-    base_clear = DECK_ROAD_CLEAR if clear is None else clear
     def _clr(lo_idx):
         if level_clear is None or level_clear[lo_idx] is None:
             return float(base_clear)
@@ -6344,9 +6353,12 @@ def _deck_profile(lines, ground_fn, crossings, clear, grade, lift, levels, width
             zs = _ease(lines, zs, ground_fn, lift)
         if widths is not None and not _no_merge():
             min_f = _twin_min_floors(lines, zs, crossings, base_clear)
+            zs = _clamp_deck_segment_cliffs(lines, zs, min_floors=min_f, max_grade=0.155, trigger_grade=0.19)
             zs = _level_twins(lines, zs, ground_fn, widths, levels=levels, specs=specs, pins=pins,
                               lift=DECK_CLEAR if lift is None else lift, min_floors=min_f)
-        return zs
+        else:
+            min_f = _twin_min_floors(lines, zs, crossings, base_clear) if crossings else None
+        return _clamp_deck_segment_cliffs(lines, zs, min_floors=min_f, max_grade=0.155, trigger_grade=0.19)
     # curve mode: one round. Its grades carry a requirement along the line to the parts joined to it whatever their
     # level, so a ramp under the upper deck rose with it and lifted it again each round (the Morrison Bridge 21 ->
     # 41 m over the Willamette, 2026-10-19)
@@ -6435,10 +6447,65 @@ def _deck_profile(lines, ground_fn, crossings, clear, grade, lift, levels, width
                       for hi, sh, lo, sl, clr_k in extra_pairs] if extra_pairs else extra
         min_f = _twin_min_floors(lines, zs, list(crossings) + extra_twin, base_clear)
         max_c = _twin_max_ceilings(lines, zs, extra_pairs, base_clear, widths=widths) if extra_pairs else None
+        zs = _clamp_deck_segment_cliffs(lines, zs, min_floors=min_f, max_grade=0.155, trigger_grade=0.19)
         zs = _level_twins(lines, zs, ground_fn, widths, levels=levels, specs=specs, pins=pins,
                           lift=DECK_CLEAR if lift is None else lift, min_floors=min_f, exclude=stack_pairs,
                           max_ceilings=max_c)
-    return zs
+    return _clamp_deck_segment_cliffs(lines, zs, min_floors=min_f if widths is not None and not _no_merge() else None,
+                                      max_grade=0.155, trigger_grade=0.19)
+
+
+def _clamp_deck_segment_cliffs(lines, zs, min_floors=None, max_grade=0.155, trigger_grade=None):
+    """Smooth localized grade spikes or end-segment cliffs above trigger_grade while keeping endpoints pinned."""
+    trig = max_grade if trigger_grade is None else float(trigger_grade)
+    out = []
+    for idx, (ln, z_in) in enumerate(zip(lines, zs)):
+        z = np.asarray(z_in, dtype=np.float64).copy()
+        xy = np.asarray(ln, dtype=np.float64)[:, :2]
+        if len(z) < 3 or len(xy) != len(z) or not np.isfinite(z).all():
+            out.append(z)
+            continue
+        ds = np.maximum(dnp.hypot(*np.diff(xy, axis=0).T), 1e-3)
+        chord_g = abs(float(z[-1] - z[0])) / max(float(ds.sum()), 1e-3)
+        eff_trig = max(trig, chord_g + 0.01)
+        eff_grade = max(max_grade, chord_g + 0.01)
+        if float(np.max(np.abs(np.diff(z)) / ds)) <= eff_trig:
+            out.append(z)
+            continue
+        fl = None if min_floors is None else min_floors[idx]
+        step = eff_grade * ds
+        lo = z.copy()
+        hi = z.copy()
+        for k in range(len(z) - 1):
+            lo[k + 1] = max(lo[k] - step[k], -np.inf if fl is None else float(fl[k + 1]))
+            hi[k + 1] = hi[k] + step[k]
+        lo_b = z.copy()
+        hi_b = z.copy()
+        for k in range(len(z) - 2, -1, -1):
+            lo_b[k] = max(lo_b[k + 1] - step[k], -np.inf if fl is None else float(fl[k]))
+            hi_b[k] = hi_b[k + 1] + step[k]
+        lo_env = np.maximum(lo, lo_b)
+        hi_env = np.minimum(hi, hi_b)
+        w = z.copy()
+        for _ in range(48):
+            prev = w.copy()
+            nxt = w.copy()
+            for k in range(1, len(w) - 1):
+                w_nbr = (prev[k - 1] * ds[k] + prev[k + 1] * ds[k - 1]) / (ds[k - 1] + ds[k])
+                vk = float(np.clip(w_nbr, min(lo_env[k], hi_env[k]), max(lo_env[k], hi_env[k])))
+                lo_k = max(prev[k - 1] - step[k - 1], prev[k + 1] - step[k])
+                hi_k = min(prev[k - 1] + step[k - 1], prev[k + 1] + step[k])
+                if lo_k <= hi_k:
+                    vk = float(np.clip(vk, lo_k, hi_k))
+                elif fl is not None:
+                    vk = max(vk, float(fl[k]))
+                nxt[k] = vk
+            w = nxt
+            if float(np.max(np.abs(w - prev))) < 1e-5:
+                break
+        w[0], w[-1] = float(z[0]), float(z[-1])
+        out.append(w)
+    return out
 
 
 def _stack_under_z(lines, zs, arcs, widths, hi, sh, lo, sl):
@@ -7050,8 +7117,7 @@ def curve_profile(s, g, req, z0, zL, g0=0.0, gL=0.0, max_grade=None, lift=None, 
             cap_arr = np.asarray(cap_in, np.float64)
             base_f = np.where(np.isfinite(cap_arr) & (cap_arr >= line), np.minimum(base_f, cap_arr), base_f)
         base_f[0], base_f[-1] = z0, zL
-        sm = _smooth_pinned_arc(s, base_f, min(DECK_SIGMA, max(L / 4.0, 2.0)))
-        out = np.maximum(sm, base_f)
+        out = np.maximum(_concave_majorant(s, base_f), base_f)
         if cap_in is not None:
             cap_arr = np.asarray(cap_in, np.float64)
             out = np.where(np.isfinite(cap_arr) & (cap_arr >= line), np.minimum(out, cap_arr), out)
@@ -7455,6 +7521,20 @@ def _ease(lines, zs, ground_fn, lift=None):
 DECK_RIDGE_GRADE_CAP = 0.40     # a steep-chord deck climbs no steeper than this to clear ground the abutments cannot reach
 
 
+def _concave_majorant(s, pts):
+    """Upper concave envelope of `(s, pts)` evaluated at stations `s`. Pure."""
+    keep = []
+    for i in range(len(s)):
+        while len(keep) >= 2:
+            a, b = keep[-2], keep[-1]
+            if (pts[b] - pts[a]) * (s[i] - s[a]) <= (pts[i] - pts[a]) * (s[b] - s[a]) + 1e-12:
+                keep.pop()
+            else:
+                break
+        keep.append(i)
+    return np.interp(s, s[keep], pts[keep])
+
+
 def _steep_hull(s, ground, req, z0, zL, pin0, pin1, grade, cap_grade=None):
     """The taut profile from z0 to zL over the ground or its envelope (m, per arc s; req: the clearance requirements, held to what
     DECK_STEEP_GRADE out of a pinned end reaches) for a deck whose abutment chord is steep: the least concave
@@ -7479,16 +7559,7 @@ def _steep_hull(s, ground, req, z0, zL, pin0, pin1, grade, cap_grade=None):
     f = np.maximum(f, np.minimum(np.asarray(req, np.float64), np.maximum(line, reach)))
     pts = np.maximum(np.minimum(f, capt), line)
     pts[0], pts[-1] = z0, zL
-    keep = []
-    for i in range(n):
-        while len(keep) >= 2:
-            a, b = keep[-2], keep[-1]
-            if (pts[b] - pts[a]) * (s[i] - s[a]) <= (pts[i] - pts[a]) * (s[b] - s[a]) + 1e-12:
-                keep.pop()
-            else:
-                break
-        keep.append(i)
-    return np.interp(s, s[keep], pts[keep])
+    return _concave_majorant(s, pts)
 
 
 
@@ -7520,12 +7591,18 @@ def _lift_smooth(s, z, floor, iters=8):
         return np.maximum(np.minimum(levels, cap), levels - DECK_CLEAR)
     fg = bounded_floor(g, dnp.interp(g, s, floor))
     fs = bounded_floor(s, floor)
+    L = float(g[-1])
+    cap_g = max(0.145, abs(float(z[-1] - z[0])) / max(float(s[-1]), 1e-3) + 0.005)
+    end_ceil_g = np.maximum(zg, np.minimum(z[0] + cap_g * g, z[-1] + cap_g * (L - g)))
+    fg_reach = np.minimum(fg, end_ceil_g)
+    end_cap = np.minimum(z[0] + cap_g * s, z[-1] + cap_g * (s[-1] - s))
+    fs_reach = np.minimum(fs, np.maximum(z, end_cap))
     r = int(LIFT_EASE_M // 2)
     inner = np.ones(len(g), bool)
     inner[0] = inner[-1] = False
-    if not (fg[inner] > zg[inner] + 0.01).any() and not (fs[1:-1] > z[1:-1] + 0.01).any():
+    if not (fg_reach[inner] > zg[inner] + 0.01).any() and not (fs_reach[1:-1] > z[1:-1] + 0.01).any():
         out = np.array(z)
-        out[1:-1] = np.maximum(out[1:-1], np.maximum(fs, dnp.interp(s, g, fg))[1:-1])
+        out[1:-1] = np.maximum(out[1:-1], np.maximum(fs_reach, dnp.interp(s, g, fg_reach))[1:-1])
         return out
     # The metre grid can straddle a terrain peak sampled at a mapped vertex.
     # Feed each original requirement into both bracketing grid points before
@@ -7537,20 +7614,19 @@ def _lift_smooth(s, z, floor, iters=8):
     at_right = np.abs(g[hi] - source) < 1e-9
     lo = np.where(at_right, hi, left)
     hi = np.where(at_left, left, hi)
-    want = np.maximum(fg - zg, 0.0)
-    source_want = np.maximum(fs[1:-1] - z[1:-1], 0.0)
+    want = np.maximum(fg_reach - zg, 0.0)
+    source_want = np.maximum(fs_reach[1:-1] - z[1:-1], 0.0)
     np.maximum.at(want, lo, source_want)
     np.maximum.at(want, hi, source_want)
-    L = float(g[-1])
     addition = np.zeros_like(zg)
     end_r = (g > L - r) & inner
     end_l = (g < r) & inner
     for _ in range(iters):
         cone = _tents(g, np.where(inner, want, -np.inf), LIFT_GRADE)
         tgt = np.maximum(cone, 0.0)
-        # Taper a decaying lift tent to 0 at an end whenever an interior peak lifts the end past local end requests.
-        taper_r = bool(tgt[-1] > float(np.max(want[end_r]) if end_r.any() else 0.0) + 1e-3)
-        taper_l = bool(tgt[0] > float(np.max(want[end_l]) if end_l.any() else 0.0) + 1e-3)
+        # Taper end additions when tgt overshoots the actual end-zone requirement; otherwise smooth onto end plateau.
+        taper_r = bool(end_r.any() and tgt[-1] > float(want[end_r].max()) + 1e-3)
+        taper_l = bool(end_l.any() and tgt[0] > float(want[end_l].max()) + 1e-3)
         if taper_r:
             ray_r = np.maximum.accumulate(np.where(inner, want / np.maximum(L - g, 1e-6), 0.0)) * (L - g)
             tgt = np.where(cone > ray_r, np.maximum(ray_r, 0.0), tgt)
@@ -7561,10 +7637,11 @@ def _lift_smooth(s, z, floor, iters=8):
         pad_r = -tgt[-2:-r - 2:-1] if (taper_r and len(tgt) > r + 1) else np.full(r, tgt[-1])
         ext = np.r_[pad_l, tgt, pad_r]
         addition = np.maximum(dnp.convolve(ext, np.ones(2 * r + 1) / (2 * r + 1), mode="valid"), 0.0)
+        addition = np.minimum(addition, end_ceil_g - zg)
         addition[0], addition[-1] = 0.0, 0.0
         zz = zg + addition
-        short = np.where(inner, fg - zz, 0.0)
-        source_short = np.maximum(fs[1:-1] - z[1:-1] - dnp.interp(source, g, addition), 0.0)
+        short = np.where(inner, fg_reach - zz, 0.0)
+        source_short = np.maximum(fs_reach[1:-1] - z[1:-1] - dnp.interp(source, g, addition), 0.0)
         if max(short.max(), source_short.max()) <= 0.01:
             break
         increase = np.maximum(short, 0.0)
@@ -7576,7 +7653,11 @@ def _lift_smooth(s, z, floor, iters=8):
     out = z + dnp.interp(s, g, addition)
     out[0], out[-1] = z[0], z[-1]
     ff = np.maximum(fs, dnp.interp(s, g, fg))
-    out[1:-1] = np.maximum(out[1:-1], ff[1:-1])
+    cap_g = max(0.145, abs(float(z[-1] - z[0])) / max(float(s[-1]), 1e-3) + 0.005)
+    end_cap = np.minimum(z[0] + cap_g * s, z[-1] + cap_g * (s[-1] - s))
+    req = np.minimum(ff, end_cap)
+    req[0], req[-1] = z[0], z[-1]
+    out[1:-1] = np.maximum(out[1:-1], _tents(s, req, cap_g)[1:-1])
     return out
 
 
@@ -12293,7 +12374,7 @@ class BridgeProfiles:
         reqs = {} if (roadshape.PROFILE and self.STRUCTURES) else None     # (v2 P3a's shadow: what the solve asked)
         zs = self._solve(comp, pool, ground) if reqs is None else self._solve(comp, pool, ground, req_out=reqs)
         zs = _tie_beside([pool[k][1] for k in comp], zs, [pool[k][0] for k in comp],     # (ramps beside their road)
-                         [k in tl.measured for k in comp])
+                         [k in tl.measured for k in comp], ground=ground)
         # STAGED until every read the chain depends on is done: the parts' piers (_precommit: the ground under them)
         # and the chain's structure (_structure: the cells round it) can still read something short, and a part
         # published before them was taken by a reader or an adopter in another thread as complete (review,
@@ -20454,12 +20535,100 @@ def _deck_reach(decks, shifted, walks, width_of, sheet, exact, joints=()):
                                        {"fid": f}) for a, b, f in pieces], (), {f: tok for f in joints} or None)
         for (a, b, _f), ((left, right, *_r), _c) in zip(pieces, cut):
             st[a:b, 4:6], st[a:b, 6:8] = left, right
+    st_in = st
+    soff_in = np.asarray(soff, np.int64)
     st, soff = fast._ef.deck_reach(
         np.ascontiguousarray(st), np.asarray(soff, np.int64), hide, np.array(owner, np.int64),
         np.array(tdir, np.float64), np.array([x0 - w, y0 - w, x1 + w, y1 + w], np.float64),
         np.ascontiguousarray(np.concatenate(far) if far else np.zeros((0, 2))), np.array(far_off, np.int64),
         np.array(far_part, np.int64), np.array(far_side, np.float64), prm)
+    st = _fix_shared_and_outer_deck_reach(st, soff, st_in, soff_in, pts, owner, tdir, hide)
     return {i: st[int(soff[q]):int(soff[q + 1])] for q, i in enumerate(order) if soff[q + 1] - soff[q] >= 2}
+
+
+def _fix_shared_and_outer_deck_reach(st, soff, st_in, soff_in, pts, owner, tdir, hide):
+    """Correct deck_reach rows corrupted by acute shared-endpoint forks or outer-edge opposite hits."""
+    nq = len(pts)
+    if nq < 2 or not len(st):
+        return st
+    shared_vtx = {}
+    for i in range(nq):
+        pi = pts[i]
+        if len(pi) < 2:
+            continue
+        for j in range(i + 1, nq):
+            if owner[i] == owner[j]:
+                continue
+            pj = pts[j]
+            if len(pj) < 2:
+                continue
+            for pa in (pi[0], pi[-1]):
+                for pb in (pj[0], pj[-1]):
+                    if (abs(float(pa[2] - pb[2])) <= roadmesh.PARAPET_COVER_DZ
+                            and float(dnp.hypot(pa[0] - pb[0], pa[1] - pb[1])) <= roadmesh.JUNCTION_JOIN_M + 0.1):
+                        v = (0.5 * (float(pa[0]) + float(pb[0])), 0.5 * (float(pa[1]) + float(pb[1])))
+                        shared_vtx.setdefault(i, []).append(v)
+                        shared_vtx.setdefault(j, []).append(v)
+    fix_parts = set(shared_vtx.keys())
+    for q in range(nq):
+        a, b = int(soff[q]), int(soff[q + 1])
+        if b - a >= 2 and (float(st[a:b, 1].min()) < -1e-4 or float(st[a:b, 2].min()) < -1e-4):
+            fix_parts.add(q)
+    if not fix_parts:
+        return st
+    st = np.array(st, np.float64, copy=True)
+    bboxes = [(p[:, :2].min(0), p[:, :2].max(0)) for p in pts]
+    pad_m = roadmesh.MEDIAN_JOIN_M + 4.0
+    zero_s = {}
+    for q in sorted(fix_parts):
+        a0, b0 = int(soff_in[q]), int(soff_in[q + 1])
+        a1, b1 = int(soff[q]), int(soff[q + 1])
+        if b0 - a0 < 2 or (b0 - a0) != (b1 - a1):
+            continue
+        lo_q, hi_q = bboxes[q]
+        sub_q = st_in[a0:b0]
+        rb_q = ((sub_q[:, 4:6], sub_q[:, 6:8], sub_q[:, 0], "bne_bridge_asphalt", "base", sub_q[:, 3]),
+                {"fid": ("p", owner[q]), "tdir": float(tdir[q])})
+        ctx_rbs = []
+        for p in range(nq):
+            if p == q or owner[p] == owner[q]:
+                continue
+            ap, bp = int(soff_in[p]), int(soff_in[p + 1])
+            if bp - ap < 2:
+                continue
+            lo_p, hi_p = bboxes[p]
+            if (hi_p < lo_q - pad_m).any() or (lo_p > hi_q + pad_m).any():
+                continue
+            sub_p = st_in[ap:bp]
+            zp = np.where(hide[ap:bp], 1e9, sub_p[:, 3])
+            ctx_rbs.append(((sub_p[:, 4:6], sub_p[:, 6:8], sub_p[:, 0], "bne_bridge_asphalt", "base", zp),
+                            {"fid": ("p", owner[p]), "tdir": float(tdir[p])}))
+        if not ctx_rbs:
+            continue
+        med_q = roadmesh._median_gaps([rb_q], ctx_rbs)[0]
+        hq = hide[a0:b0]
+        if hq.any():
+            med_q = tuple(np.where(hq, False if a.dtype == bool else 0.0, a) for a in med_q)
+        k_q = b0 - a0
+        zf = zero_s.get(k_q)
+        if zf is None:
+            zf = zero_s[k_q] = np.zeros(k_q, np.float64)
+        rl_py, rr_py, cl_py, cr_py, nl_py, nr_py = roadmesh._slab_reach(
+            rb_q[1], sub_q[:, 0], med_q, zf, zf, roadmesh.PARAPET_W, sub_q[:, 4:6], sub_q[:, 6:8])
+        st_q = st[a1:b1]
+        near_sh = np.zeros(k_q, bool)
+        for vx, vy in shared_vtx.get(q, ()):
+            near_sh |= dnp.hypot(sub_q[:, 1] - vx, sub_q[:, 2] - vy) <= 35.0
+        fix_l = (near_sh | ((st_q[:, 1] < -1e-4) & (rl_py >= -1e-4))) & ~hq
+        fix_r = (near_sh | ((st_q[:, 2] < -1e-4) & (rr_py >= -1e-4))) & ~hq
+        if fix_l.any() or fix_r.any():
+            st_q[:, 1] = np.where(fix_l, rl_py, st_q[:, 1])
+            st_q[:, 2] = np.where(fix_r, rr_py, st_q[:, 2])
+            f_arr = st_q[:, 3].astype(np.int64)
+            f_arr = np.where(fix_l, (f_arr & ~5) | (cl_py.astype(np.int64) * 1) | (nl_py.astype(np.int64) * 4), f_arr)
+            f_arr = np.where(fix_r, (f_arr & ~10) | (cr_py.astype(np.int64) * 2) | (nr_py.astype(np.int64) * 8), f_arr)
+            st_q[:, 3] = f_arr.astype(np.float64)
+    return st
 
 
 REACH_STATION_DZ = 2.0     # m: a deck chunk's node is on its line's pass this near its own height (_station_at_height)
