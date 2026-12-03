@@ -13916,10 +13916,18 @@ class TunnelProfiles(BridgeProfiles):
                 last.setdefault(nd, tail)
         nodes_xy = np.asarray([ends_xy[q] for q in range(n)], np.float64)
         approach = np.zeros(n, bool)
+        max_pin_r = max(float(CHAIN_PORTAL_M), float(CHAIN_END_M))
+        nx0 = float(nodes_xy[:, 0].min()) - max_pin_r
+        ny0 = float(nodes_xy[:, 1].min()) - max_pin_r
+        nx1 = float(nodes_xy[:, 0].max()) + max_pin_r
+        ny1 = float(nodes_xy[:, 1].max()) + max_pin_r
         for gk, lns in (ground or {}).items():
             for ln in lns:
                 ln = np.asarray(ln, np.float64).reshape(-1, 2)
                 if len(ln) < 2:
+                    continue
+                if float(ln[:, 0].max()) < nx0 or float(ln[:, 0].min()) > nx1 or \
+                        float(ln[:, 1].max()) < ny0 or float(ln[:, 1].min()) > ny1:
                     continue
                 de = np.minimum(dnp.hypot(*(nodes_xy - ln[0]).T), dnp.hypot(*(nodes_xy - ln[-1]).T))
                 approach |= de < (CHAIN_PORTAL_M if gk[0] in own else CHAIN_END_M)

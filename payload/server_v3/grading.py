@@ -11689,7 +11689,7 @@ class _Planner:
             self._feather_open_abut_approaches(e, n, out, plans, lift, keep=keep)
             self._guard_lower_built_road_burial(e, n, out, plans, lift, keep=keep, under_br=under_br_raw)
             _guard_built_carriageways_and_shoulders(e, n, out, plans, lift, keep=keep, under_br=under_br_raw)
-            self._seat_joined_abut_approaches(e, n, out, plans, lift, keep=keep, under_br=under_br)
+            self._seat_joined_abut_approaches(e, n, out, plans, lift, keep=keep, under_br=under_br, pack=pack)
         return out.reshape(shape)
 
     def road_band(self, lat, lon, reach, planned_only=False):
@@ -12660,27 +12660,21 @@ class _Planner:
                     nv = float(dnp.hypot(float(v[0]), float(v[1])))
                     return (float(v[0]) / nv, float(v[1]) / nv) if nv > 1e-6 else None
 
+                end_tans = [(_end_tangent_out(d_a[0], 0), _end_tangent_out(d_a[0], 1)) for d_a in decks]
                 for i_c, d_ic in enumerate(decks):
-                    xy_ic = d_ic[0]
                     L_ic = float(d_ic[4])
                     for side_ic, (ei_c, oi_c) in enumerate(((6, 7), (7, 6))):
                         if math.isfinite(d_ic[ei_c]):
                             continue
-                        p_ic = xy_ic[0] if side_ic == 0 else xy_ic[-1]
-                        # Find nearest forward-reachable anchored endpoints via Dijkstra from (i_c, side_ic).
                         import heapq
                         pq = []
                         seen_e = {}
+                        best_d = {}
+                        u_ic = end_tans[i_c][side_ic]
                         for j_c, ej_c, oj_c in deck_nbrs[i_c][side_ic]:
                             side_jc = 0 if ej_c == 6 else 1
-                            xy_jc = decks[j_c][0]
-                            p_jc = xy_jc[0] if side_jc == 0 else xy_jc[-1]
-                            if float(dnp.hypot(float(p_ic[0] - p_jc[0]), float(p_ic[1] - p_jc[1]))) > 2.5:
-                                continue
-                            u_ic = _end_tangent_out(xy_ic, side_ic)
-                            u_jc = _end_tangent_out(xy_jc, side_jc)
+                            u_jc = end_tans[j_c][side_jc]
                             if u_ic is not None and u_jc is not None:
-                                # Moving into j_c from side_jc travels opposite to outward tangent u_jc.
                                 dot_fwd = -(u_ic[0] * u_jc[0] + u_ic[1] * u_jc[1])
                                 if dot_fwd < 0.0:
                                     continue
@@ -12689,7 +12683,10 @@ class _Planner:
                             else:
                                 far_side = 1 - side_jc
                                 L_jc = float(decks[j_c][4])
-                                heapq.heappush(pq, (L_jc, j_c, far_side, float(decks[j_c][oj_c]), math.isfinite(decks[j_c][oj_c])))
+                                st_n = (j_c, far_side)
+                                if L_jc < best_d.get(st_n, float("inf")):
+                                    best_d[st_n] = L_jc
+                                    heapq.heappush(pq, (L_jc, j_c, far_side, float(decks[j_c][oj_c]), math.isfinite(decks[j_c][oj_c])))
                         anchors = []
                         while pq:
                             dist_e, k_e, s_e, z_e, is_fin = heapq.heappop(pq)
@@ -12702,24 +12699,21 @@ class _Planner:
                             if st_k in seen_e and seen_e[st_k] <= dist_e:
                                 continue
                             seen_e[st_k] = dist_e
-                            xy_ke = decks[k_e][0]
-                            p_ke = xy_ke[0] if s_e == 0 else xy_ke[-1]
-                            u_ke = _end_tangent_out(xy_ke, s_e)
+                            u_ke = end_tans[k_e][s_e]
                             for m_e, em_e, om_e in deck_nbrs[k_e][s_e]:
                                 side_me = 0 if em_e == 6 else 1
-                                xy_me = decks[m_e][0]
-                                p_me = xy_me[0] if side_me == 0 else xy_me[-1]
-                                if float(dnp.hypot(float(p_ke[0] - p_me[0]), float(p_ke[1] - p_me[1]))) > 2.5:
-                                    continue
-                                u_me = _end_tangent_out(xy_me, side_me)
+                                u_me = end_tans[m_e][side_me]
                                 if u_ke is not None and u_me is not None and -(u_ke[0] * u_me[0] + u_ke[1] * u_me[1]) < 0.0:
                                     continue
                                 if math.isfinite(decks[m_e][em_e]):
                                     heapq.heappush(pq, (dist_e, m_e, side_me, float(decks[m_e][em_e]), True))
                                 else:
                                     far_m = 1 - side_me
-                                    L_me = float(decks[m_e][4])
-                                    heapq.heappush(pq, (dist_e + L_me, m_e, far_m, float(decks[m_e][om_e]), math.isfinite(decks[m_e][om_e])))
+                                    nd = dist_e + float(decks[m_e][4])
+                                    st_m = (m_e, far_m)
+                                    if nd < best_d.get(st_m, float("inf")):
+                                        best_d[st_m] = nd
+                                        heapq.heappush(pq, (nd, m_e, far_m, float(decks[m_e][om_e]), math.isfinite(decks[m_e][om_e])))
                         if anchors:
                             w_acc = z_acc = d_acc = 0.0
                             for dist_a, za in anchors:
@@ -13563,9 +13557,9 @@ class _Planner:
                 p_sig,
                 round(lift_f, 4),
             )
-            cached = getattr(self, "_open_abuts_cache", None)
-            if cached is not None and cached[0] == ac_sig:
-                return cached[1]
+            cached = self._lru_cache_get("_open_abuts_cache", ac_sig)
+            if cached is not None:
+                return cached
             cov_vals = list(self.covers.values())
             extra_plans = [p for plist in cells_d.values() for _f, p in plist]
         raw = [(xy2, nhw - 6.0) for xy2, nhw in _Planner._dedup_bridge_covers(cov_vals, 6.5)]
@@ -13649,7 +13643,7 @@ class _Planner:
                     abuts.append((float(pt[0]), float(pt[1]), ux, uy, float(hw_slab), z_ab))
         res = abuts if abuts else None
         with self.lock:
-            self._open_abuts_cache = (ac_sig, res)
+            self._lru_cache_put("_open_abuts_cache", ac_sig, res, maxsize=128)
         return res
 
     def _feather_open_abut_approaches(self, e, n, out, plans, lift, keep=None):
@@ -13795,7 +13789,7 @@ class _Planner:
                         best[hi] = np.maximum(best[hi], ceil_h)
         return best
 
-    def _joined_abuts_cache_get(self, plans, lift):
+    def _joined_abuts_cache_get(self, plans, lift, pack=None):
         """Cached [(p_ab (2,), u_out (2,), hw_eff, z_ab_ro), ...] for ground-joined bridge abutments."""
         with self.lock:
             cov_sig = tuple(sorted((k, len(v)) for k, v in self.covers.items()))
@@ -13911,7 +13905,7 @@ class _Planner:
                 pts_ab = np.array([c[0] for c in cands], np.float64)
                 la_ab, lo_ab, _ = self.frame.enu_to_geodetic(pts_ab[:, 0], pts_ab[:, 1], 0.0)
                 base_ab = np.asarray(self.elev(la_ab, lo_ab), np.float64)
-                z_ro = np.asarray(grade_points(pts_ab[:, 0], pts_ab[:, 1], base_ab, plans, lift), np.float64)
+                z_ro = np.asarray(grade_points(pts_ab[:, 0], pts_ab[:, 1], base_ab, pack if pack is not None else plans, lift), np.float64)
                 for (p0, u, hw_eff, matched_z), z_ab in zip(cands, z_ro):
                     if not np.isfinite(z_ab):
                         continue
@@ -13947,9 +13941,9 @@ class _Planner:
             self._lru_cache_put("_joined_abuts_cache", ac_sig, res)
         return res
 
-    def _seat_joined_abut_approaches(self, e, n, out, plans, lift, keep=None, under_br=None):
+    def _seat_joined_abut_approaches(self, e, n, out, plans, lift, keep=None, under_br=None, pack=None):
         """Keep terrain along joined bridge abutments within gentle approach grade to prevent abutment steps."""
-        abuts = self._joined_abuts_cache_get(plans, lift)
+        abuts = self._joined_abuts_cache_get(plans, lift, pack=pack)
         if not abuts or not len(e):
             return
         eligible = np.ones(len(e), dtype=bool)

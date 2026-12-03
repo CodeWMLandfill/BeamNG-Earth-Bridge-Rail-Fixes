@@ -766,13 +766,19 @@ def _clear_of_roads(foot, road_lines, gap):
         a, b = arr[i], arr[(i + 1) % len(arr)]
         for f in (0.0, 0.25, 0.5, 0.75):
             samples.append(a + f * (b - a))
+    fx0, fy0 = float(arr[:, 0].min()), float(arr[:, 1].min())
+    fx1, fy1 = float(arr[:, 0].max()), float(arr[:, 1].max())
     for item in road_lines or ():
         ln, half = _as_road(item)
         ln = np.asarray(ln, np.float64)
         if ln.ndim != 2 or len(ln) < 2:
             continue
         need = float(gap) if half is None else max(float(gap), anchor_road_gap(half))
-        if min(_seg_dist(q, ln[:, :2]) for q in samples) < need:
+        l2 = ln[:, :2]
+        if float(l2[:, 0].max()) < fx0 - need or float(l2[:, 0].min()) > fx1 + need or \
+                float(l2[:, 1].max()) < fy0 - need or float(l2[:, 1].min()) > fy1 + need:
+            continue
+        if min(_seg_dist(q, l2) for q in samples) < need:
             return False
     return True
 
