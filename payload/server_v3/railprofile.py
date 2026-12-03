@@ -235,8 +235,10 @@ def _propagate_switch_lifts(rails, off, z0, z1, inside):
                             rhs[fb] += cond * v_z[va]
                 v_z[free] = dnp.solve(A, rhs)
             else:
-                # Iterative harmonic relaxation fallback for very large components.
-                v_adj = [[] for _ in range(nf)]
+                # Vectorized iterative harmonic relaxation fallback for very large components.
+                eu = []
+                ev = []
+                ec = []
                 rhs = np.zeros(nf, np.float64)
                 diag = np.zeros(nf, np.float64)
                 for va, vb, cond in segs:
@@ -244,22 +246,35 @@ def _propagate_switch_lifts(rails, off, z0, z1, inside):
                     if fa is not None:
                         diag[fa] += cond
                         if fb is not None:
-                            v_adj[fa].append((fb, cond))
+                            eu.append(fa)
+                            ev.append(fb)
+                            ec.append(cond)
                         else:
                             rhs[fa] += cond * v_z[vb]
                     if fb is not None:
                         diag[fb] += cond
                         if fa is not None:
-                            v_adj[fb].append((fa, cond))
+                            eu.append(fb)
+                            ev.append(fa)
+                            ec.append(cond)
                         else:
                             rhs[fb] += cond * v_z[va]
+                inv_d = 1.0 / np.maximum(diag, 1e-12)
                 x = np.full(nf, float(np.mean(list(v_pin.values()))), np.float64)
-                for _ in range(400):
-                    nx = rhs.copy()
-                    for fi, nbrs in enumerate(v_adj):
-                        for fj, cond in nbrs:
-                            nx[fi] += cond * x[fj]
-                    x = nx / np.maximum(diag, 1e-12)
+                if eu:
+                    eu_a = np.asarray(eu, np.int64)
+                    ev_a = np.asarray(ev, np.int64)
+                    ec_a = np.asarray(ec, np.float64)
+                    for it in range(400):
+                        nx = rhs.copy()
+                        np.add.at(nx, eu_a, ec_a * x[ev_a])
+                        nx *= inv_d
+                        if (it & 15) == 15 and float(np.max(np.abs(nx - x))) < 1e-8:
+                            x = nx
+                            break
+                        x = nx
+                else:
+                    x = rhs * inv_d
                 v_z[free] = x
 
         # Preserve any higher existing bridge envelope (e.g. underpass clearance) without dropping below v_z.

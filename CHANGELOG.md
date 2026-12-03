@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.10
+
+### Active Shoulder Guards, Inland Water Clearance, Gore Aprons & Rail Speedup
+- Vectorizes large-component harmonic relaxation in `railprofile._propagate_switch_lifts` to eliminate dense urban rail-yard stalls (`railprofile`).
+- Separates active vs demoted owner ceilings in `_guard_lower_built_road_burial` and `_guard_built_carriageways_and_shoulders`, expands direction-aligned cover matching in `_open_abuts_cache_get._match_ab`, adds a `12 m` outer cut batter plus `4.5 m` lateral skirt taper in `_apply_under_deck_bounds`, copies water surfaces into approach evaluation with `WATER_MAX_LIFT = 4.0` and `_water_kept_others` stub exclusion (`grading`, `PLANS_FORMAT = 94`).
+- Clips roadside gutters cleanly to surviving sidewalk runs (`_clip_gutter_to_walks`), uses water surface height and `WATER_SURFACE_CLEAR_M = 1.0` for unnavigable river spans in `BridgeProfiles._water`, preserves bank-to-bank crossings across carved channels via `_steep_bank_top`, and isolates foreign tunnel approaches cleanly in `_other_ground_roads` (`roads`).
+- Excludes transition aprons from `_trim_parallel_deck_over_ground` and clamps ground-to-apron trims tightly to `deck_outer` (`roadmesh`).
+
 ## v0.6.9
 
 ### Shoulder Raster Guards, Gore Seals, Profile Smoothing & Cache Pruning

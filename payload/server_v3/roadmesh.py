@@ -3148,7 +3148,10 @@ def _trim_parallel_ground_past_decks(rbc, context=()):
                 lat_l = float((l_cur[i] - p_ref)[0] * ul[0] + (l_cur[i] - p_ref)[1] * ul[1]) * sgn
                 lat_r = float((r_cur[i] - p_ref)[0] * ul[0] + (r_cur[i] - p_ref)[1] * ul[1]) * sgn
                 w_row = float(dnp.hypot(*(l_cur[i] - r_cur[i])))
+                lat_mid_i = abs(float(lat_mid[i]))
                 if is_mapped and float(dz_abs[i]) <= 0.35:
+                    lim_hit = deck_outer
+                elif c_g.get("apron") and float(dz_abs[i]) <= 0.35 and lat_mid_i < hw_d + PARAPET_W + 2.0:
                     lim_hit = deck_outer
                 else:
                     lim_hit = req_clear if float(dz_abs[i]) > 0.12 else low_clear
@@ -3157,12 +3160,12 @@ def _trim_parallel_ground_past_decks(rbc, context=()):
                         keep_mark[i] = False
                     continue
                 if lat_l < lim_hit and lat_r > lat_l + 0.5:
-                    push = min(req_clear - lat_l, 0.72 * w_row)
+                    push = min(lim_hit - lat_l, 0.72 * w_row)
                     if push > 1e-4:
                         l_cur[i] = l_cur[i] + ul * (sgn * push)
                         changed = True
                 elif lat_r < lim_hit and lat_l > lat_r + 0.5:
-                    push = min(req_clear - lat_r, 0.72 * w_row)
+                    push = min(lim_hit - lat_r, 0.72 * w_row)
                     if push > 1e-4:
                         r_cur[i] = r_cur[i] + ul * (sgn * push)
                         changed = True
@@ -3333,7 +3336,7 @@ def _trim_parallel_deck_over_ground(rb, ground=()):
     below TRIM_DZ[0], keeping both the deck slab and road skin off the adjoining ground road."""
     if not rb or not ground:
         return list(rb), set()
-    gr_corrs = _ground_corridors(ground)
+    gr_corrs = _ground_corridors([c_g for c_g in ground if not c_g.get("apron")])
     if not gr_corrs:
         return list(rb), set()
     out = []

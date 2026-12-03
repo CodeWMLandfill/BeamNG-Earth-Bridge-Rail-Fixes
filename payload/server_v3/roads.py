@@ -10828,6 +10828,40 @@ def _override_ground(base_fn, overrides):
     return ground_on
 
 
+WATER_SURFACE_CLEAR_M = 1.0   # m minimum clearance above inland water surface when nav == 0
+
+
+def _clip_gutter_to_walks(pts, sw_runs, margin):
+    """Split gutter polyline `pts` to maximal contiguous runs within `margin` of surviving `(fid, side)` sidewalks."""
+    if not sw_runs or len(pts) < 2:
+        return []
+    xy = np.asarray(pts, np.float64)[:, :2]
+    ok = np.zeros(len(xy), bool)
+    for sw_pts, sw_w in sw_runs:
+        if len(sw_pts) < 2:
+            continue
+        lim = max(float(margin), float(sw_w) + GUTTER["w"] + 0.5)
+        d = _seg_dist(xy, sw_pts[:-1, :2], sw_pts[1:, :2])
+        ok |= (d.min(axis=1) <= lim)
+    if ok.all():
+        return [pts]
+    if not ok.any():
+        return []
+    out = []
+    i = 0
+    while i < len(ok):
+        if not ok[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(ok) and ok[j + 1]:
+            j += 1
+        if j > i:
+            out.append(pts[i:j + 1])
+        i = j + 1
+    return out
+
+
 class BridgeProfiles:
     """Deck heights per bridge part for one anchor frame, each chain resolved once from all of it, so
     every tile gets the same deck (2026-10-11: computed per tile from the tile's cells, a chain's
@@ -10848,13 +10882,15 @@ class BridgeProfiles:
 
     def _water(self, lines, nav=0.0, depth=None, channel=0.0):
         """Clearance requirements over water (deck_profile_once crossings with their own clearance): every
-        WATER_STEP_M along each wet run of each line, water_clear of the run's length over the ground there; over a
-        run of NAV_RUN_M or more at least nav (m: the bridge's navigation clearance, bridgetypes.nav_clearance) plus
-        the slab and girders under the road."""
+        WATER_STEP_M along each wet run of each line, water_clear of the run's length over the ground (and finite
+        inland water surface) there; over a run of NAV_RUN_M or more at least nav (m: the bridge's navigation
+        clearance, bridgetypes.nav_clearance) plus the slab and girders under the road."""
         out = []
         if self.wet is None:
             return out
         under = DECK_FULL_DEPTH if depth is None else float(depth)
+        sea_obj = getattr(self.wet, "__self__", None)
+        water_fn = getattr(self, "water", None)
         for k, ln in enumerate(lines):
             xy = np.asarray(ln, np.float64)[:, :2]
             if len(xy) < 2:
@@ -10866,6 +10902,13 @@ class BridgeProfiles:
                 continue
             g = self._ground(xy)
             sea = self.frame.geodetic_to_enu(la, lo, np.zeros(len(la)))[2]
+            w_enu = None
+            if hasattr(sea_obj, "water") or water_fn is not None:
+                res = sea_obj.water(la, lo, True) if hasattr(sea_obj, "water") else water_fn(la, lo)
+                wlv = np.asarray(res[1], np.float64)
+                ok_w = np.isfinite(wlv)
+                if ok_w.any():
+                    w_enu = np.where(ok_w, self.frame.geodetic_to_enu(la, lo, np.where(ok_w, wlv, 0.0))[2], -np.inf)
             i = 0
             while i < len(w):
                 if not w[i]:
@@ -10876,12 +10919,17 @@ class BridgeProfiles:
                     j += 1
                 c = water_clear(s[j] - s[i] + (s[1] - s[0]))
                 base = g
+                if w_enu is not None:
+                    w_run = np.where(w & np.isfinite(w_enu) & (w_enu > -1e8), w_enu, -np.inf)
+                    base = np.maximum(g, w_run)
+                    if nav <= 0 and float(w_run[i:j + 1].max()) > -1e8:
+                        c = max(c, min(under, WATER_SURFACE_CLEAR_M))
                 if nav > 0:
                     # the inventory's clearance decides over the share-of-span rule, from the water's surface (sea
                     # level) not the carved bed: a causeway's 100 m channel bridge with 3.8 m of clearance was asked
                     # for 15 m over a 3 m deep bed and humped to its grade cap (the Sunshine Skyway causeway, 2026-10-27)
                     c = nav + under if s[j] - s[i] >= NAV_RUN_M else min(c, nav + under)
-                    base = np.maximum(g, sea)
+                    base = np.maximum(base, sea)
                 run = s[j] - s[i]
                 # the nav clearance holds over the channel only: the main span (channel m: NBI item 48) over the
                 # run's deepest water, else the middle half of the run; outside it the clearance asked eases off at the
@@ -10896,12 +10944,69 @@ class BridgeProfiles:
                     c0, c1 = mid - channel / 2, mid + channel / 2
                 else:
                     c0, c1 = s[i] + run / 4, s[j] - run / 4
-                for sc in np.arange(s[i], s[j] + 1e-6, WATER_STEP_M):
+                step_w = min(WATER_STEP_M, max(2.0, DECK_ROAD_HALF))
+                scs = [min(float(sc), float(s[j])) for sc in np.arange(s[i], s[j] + 1e-9, step_w)]
+                if scs[-1] < float(s[j]) - 1e-3:
+                    scs.append(float(s[j]))
+                for sc in scs:
                     out_by = max(0.0, c0 - sc, sc - c1)
                     cc = max(c_low, c - DECK_DESIGN_GRADE * out_by) if nav > 0 else c
                     out.append((k, float(sc), float(dnp.interp(sc, s, base)), cc))
                 i = j + 1
         return out
+
+    @staticmethod
+    def _steep_bank_top(end_pt, gl_lines, ground_fn, max_lookback_m=25.0, min_drop_m=1.5, min_grade=0.35):
+        """Return bank crest height when a connected ground road plunges steeply into a carved channel abutment."""
+        best = None
+        for g in gl_lines:
+            ga = np.asarray(g, np.float64)
+            if ga.ndim != 2 or len(ga) < 2:
+                continue
+            ga = ga[:, :2]
+            d0 = float(dnp.hypot(ga[0, 0] - end_pt[0], ga[0, 1] - end_pt[1]))
+            d1 = float(dnp.hypot(ga[-1, 0] - end_pt[0], ga[-1, 1] - end_pt[1]))
+            if min(d0, d1) > LANDING_ROAD_M:
+                continue
+            walk = ga if d0 <= d1 else ga[::-1]
+            pts = [walk[0]]
+            s_cum = [0.0]
+            acc = 0.0
+            for k in range(1, len(walk)):
+                seg = float(dnp.hypot(walk[k, 0] - walk[k - 1, 0], walk[k, 1] - walk[k - 1, 1]))
+                if seg <= 1e-6:
+                    continue
+                if acc + seg > max_lookback_m:
+                    t_clip = (max_lookback_m - acc) / seg
+                    pts.append(walk[k - 1] + t_clip * (walk[k] - walk[k - 1]))
+                    s_cum.append(max_lookback_m)
+                    break
+                acc += seg
+                pts.append(walk[k])
+                s_cum.append(acc)
+            if len(pts) < 2:
+                continue
+            z_pts = np.asarray(ground_fn(np.asarray(pts, np.float64)), np.float64)
+            if not np.isfinite(z_pts).all():
+                continue
+            z0 = float(z_pts[0])
+            for j in range(1, len(z_pts)):
+                dz = float(z_pts[j]) - z0
+                dist = max(float(s_cum[j]), 1.0)
+                if dz < min_drop_m or (dz / dist) < min_grade:
+                    continue
+                if j == len(z_pts) - 1:
+                    cand = float(z_pts[j])
+                else:
+                    ds_next = max(float(s_cum[j + 1] - s_cum[j]), 1.0)
+                    if (float(z_pts[j + 1]) - float(z_pts[j])) / ds_next <= 0.22:
+                        cand = float(z_pts[j])
+                    else:
+                        continue
+                if best is None or cand > best:
+                    best = cand
+                break
+        return best
 
     def _landing_ground(self, lines, gl):
         """self._ground with each loose end of the chain (lines) that stands over water and has no ground road (gl)
@@ -10909,7 +11014,7 @@ class BridgeProfiles:
         pier, mapped as a bridge out to where the ferry route starts. Held at its abutment's ground, the sea bed, the
         Lodingen quay's two linkspans fell 7 m in their 20 m (60 %) into the fjord (GitHub #1067, 68.420 N 15.994 E).
         self._ground itself when there is no such end."""
-        if self.wet is None or not LANDING_ON or not lines:
+        if not LANDING_ON or not lines:
             return self._ground
         ends = [np.asarray(ln, np.float64)[i, :2] for ln in lines if len(ln) >= 2 for i in (0, -1)]
         q = np.round(np.asarray(ends) / 0.5).astype(np.int64)
@@ -10920,17 +11025,51 @@ class BridgeProfiles:
         road_pts = [np.asarray(g, np.float64)[:, :2] for g in gl if len(g)]
         road_pts = np.concatenate(road_pts) if road_pts else np.zeros((0, 2))
         keep = []
+        bank_cands = []
         for p in loose:
-            if len(road_pts) and float(dnp.hypot(*(road_pts - p).T).min()) <= LANDING_ROAD_M:
-                continue                    # (a road goes on from it: an abutment)
-            la, lo, _ = self.frame.enu_to_geodetic(np.array([p[0]]), np.array([p[1]]), 0.0)
-            depth = self.wet(la, lo)
-            if depth is None or not float(np.asarray(depth, np.float64).ravel()[0]) > 0.5:
-                continue
-            sea = float(self.frame.geodetic_to_enu(la, lo, np.zeros(1))[2][0])
-            g = float(np.asarray(self._ground(np.asarray([p], np.float64)), np.float64)[0])
-            if sea + LANDING_FREEBOARD_M > g + 0.05:
-                keep.append((float(p[0]), float(p[1]), sea + LANDING_FREEBOARD_M))
+            has_road = bool(len(road_pts) and float(dnp.hypot(*(road_pts - p).T).min()) <= LANDING_ROAD_M)
+            if not has_road:
+                if self.wet is None:
+                    continue
+                la, lo, _ = self.frame.enu_to_geodetic(np.array([p[0]]), np.array([p[1]]), 0.0)
+                depth = self.wet(la, lo)
+                if depth is None or not float(np.asarray(depth, np.float64).ravel()[0]) > 0.5:
+                    continue
+                sea = float(self.frame.geodetic_to_enu(la, lo, np.zeros(1))[2][0])
+                g = float(np.asarray(self._ground(np.asarray([p], np.float64)), np.float64)[0])
+                if sea + LANDING_FREEBOARD_M > g + 0.05:
+                    keep.append((float(p[0]), float(p[1]), sea + LANDING_FREEBOARD_M))
+            else:
+                z_bank = self._steep_bank_top(p, gl, self._ground)
+                if z_bank is not None:
+                    g_end = float(np.asarray(self._ground(np.asarray([p], np.float64)), np.float64)[0])
+                    if z_bank > g_end + 0.05:
+                        bank_cands.append((float(p[0]), float(p[1]), g_end, z_bank))
+        if bank_cands:
+            # Lift carved-bank abutments only when the bridge spans a depressed channel or water,
+            # preserving monotonic hillside bridges.
+            span_pts = np.concatenate([
+                np.asarray(ln, np.float64)[np.linspace(0, len(ln) - 1, min(9, len(ln)), dtype=int), :2]
+                for ln in lines if len(ln) >= 2
+            ], axis=0)
+            span_g = np.asarray(self._ground(span_pts), np.float64)
+            span_wet = False
+            if self.wet is not None and len(span_pts):
+                la_s, lo_s, _ = self.frame.enu_to_geodetic(span_pts[:, 0], span_pts[:, 1], 0.0)
+                dep_s = self.wet(la_s, lo_s)
+                if dep_s is not None and float(np.nanmax(np.asarray(dep_s, np.float64))) > 0.2:
+                    span_wet = True
+            end_refs = {
+                (round(float(px), 3), round(float(py), 3)): zb for px, py, _ge, zb in bank_cands
+            }
+            low_ref = min(
+                end_refs.get((round(float(p[0]), 3), round(float(p[1]), 3)),
+                             float(np.asarray(self._ground(np.asarray([p], np.float64)), np.float64)[0]))
+                for p in loose
+            )
+            if span_wet or (len(span_g) and float(np.nanmin(span_g)) <= low_ref - 1.0):
+                for px, py, _ge, zb in bank_cands:
+                    keep.append((px, py, zb))
         if not keep:
             return self._ground
         ks = np.asarray(keep, np.float64)
@@ -16187,11 +16326,13 @@ def mouth_drop(tunnels, cell_fn, frame, la, lo, box):
     return d.reshape(la.shape) if d.any() else None
 
 
-def _other_ground_roads(parts, cells, frame, open_parts=()):
-    """Ground carriageways [(fid, half_width, xy)] belonging to features other than parts and not joined to ends."""
+def _other_ground_roads(parts, cells, frame, open_parts=(), include_open=False):
+    """Ground carriageways [(fid, half_width, xy)] belonging to features other than parts and not joined to ends.
+    When include_open=True, returns all built ground segments and open_parts without global own/end filtering."""
     all_p = list(parts) + list(open_parts)
-    own = {str(p[0]).split("#")[0] for p in all_p} | {_tunnel_road(p[0]) for p in all_p}
-    ends = np.array([np.asarray(p[2], np.float64)[k, :2] for p in all_p for k in (0, -1) if len(p[2])], np.float64)
+    own = set() if include_open else ({str(p[0]).split("#")[0] for p in all_p} | {_tunnel_road(p[0]) for p in all_p})
+    ends = (np.zeros((0, 2), np.float64) if include_open
+            else np.array([np.asarray(p[2], np.float64)[k, :2] for p in all_p for k in (0, -1) if len(p[2])], np.float64))
     others = []
     for feats in cells:
         if feats is None or len(feats) == 0:
@@ -16210,14 +16351,21 @@ def _other_ground_roads(parts, cells, frame, open_parts=()):
                                      float(np.min(dnp.hypot(*(ends - xy[-1]).T)))) < HOLE_JOIN_M:
                     continue            # (its approach: the mouth is cut into it)
                 others.append((fid, sp.width / 2, xy))
+    if include_open:
+        for op in open_parts:
+            fid_op, sp_op, xy_op = op[0], op[1], np.asarray(op[2], np.float64)
+            if sp_op is None or len(xy_op) < 2:
+                continue
+            others.append((_tunnel_road(fid_op), float(sp_op.width) / 2.0, xy_op[:, :2]))
     return others
 
 
 def _point_in_open_tunnel_mouth(px, py, zu, parts, heights, mouths=None, square=0.0):
-    """True when (px, py, zu) lies inside an open portal mouth opening (within LOW_HOLE_M + square of an open end
+    """True when (px, py, zu) lies inside an open portal mouth opening (within LOW_HOLE_M + 0.5*square of an open end
     and below the portal frame height th + LOW_PORTAL_UP) so grazing cliff roads do not re-bury open mouths."""
     import roadmesh
     tol_s = LOW_HOLE_M + max(float(square), LOW_HOLE_STEP)
+    out_tol = LOW_HOLE_M + (0.5 * float(square) if square > 0.0 else 0.0)
     end_pts = []
     if mouths is None:
         for fid, _sp, xy, _zf, _lon in parts:
@@ -16242,15 +16390,22 @@ def _point_in_open_tunnel_mouth(px, py, zu, parts, heights, mouths=None, square=
         p0, p1 = xy_a[:-1], xy_a[1:]
         sv = p1 - p0
         sl2 = np.maximum(sv[:, 0] * sv[:, 0] + sv[:, 1] * sv[:, 1], 1e-12)
-        t = np.clip(((px - p0[:, 0]) * sv[:, 0] + (py - p0[:, 1]) * sv[:, 1]) / sl2, 0.0, 1.0)
+        t_raw = ((px - p0[:, 0]) * sv[:, 0] + (py - p0[:, 1]) * sv[:, 1]) / sl2
+        t = np.clip(t_raw, 0.0, 1.0)
         proj = p0 + t[:, None] * sv
         dx_m, dy_m = proj[:, 0] - px, proj[:, 1] - py
         d2 = dx_m * dx_m + dy_m * dy_m
         k = int(np.argmin(d2))
-        cw_half = spec.width / 2.0 + roadmesh.TUNNEL_SHOULDER + (0.5 * float(square) if square > 0.0 else 0.0)
+        cw_half = spec.width / 2.0 + HOLE_ROAD_MARGIN
         if float(d2[k]) > cw_half * cw_half:
             continue
         seg_len = np.sqrt(np.maximum(sl2, 0.0))
+        if k == 0 and float(t_raw[0]) < 0.0:
+            if not m0 or -float(t_raw[0]) * float(seg_len[0]) > out_tol:
+                continue
+        if k == len(sv) - 1 and float(t_raw[k]) > 1.0:
+            if not m1 or (float(t_raw[k]) - 1.0) * float(seg_len[k]) > out_tol:
+                continue
         s_cum = np.r_[0.0, np.cumsum(seg_len)]
         total = float(s_cum[-1])
         s_at = float(s_cum[k] + t[k] * seg_len[k])
@@ -16261,6 +16416,52 @@ def _point_in_open_tunnel_mouth(px, py, zu, parts, heights, mouths=None, square=
         th = float((heights or {}).get(fid, roadmesh.TUNNEL_H))
         if float(zu) < fz_at + th + roadmesh.LOW_PORTAL_UP + 0.1:
             return True
+    return False
+
+
+def _foreign_ground_hit(px, py, zu, parts, heights, ground_roads, mouths=None, square=0.0, open_parts=(),
+                        matching_out=None):
+    """True when (px, py) hits a ground road outside any tunnel part whose own bore/mouth encloses (px, py, zu)."""
+    matched_ids = set()
+    matched_ends = []
+    matched_parts = []
+    for p in parts:
+        pfid = p[0]
+        if (_point_in_tunnel_bore(px, py, zu, [p], heights)
+                or _point_in_open_tunnel_mouth(px, py, zu, [p], heights, mouths=mouths, square=square)):
+            matched_ids.add(str(pfid).split("#")[0])
+            matched_ids.add(_tunnel_road(pfid))
+            matched_parts.append(p)
+            pxy = np.asarray(p[2], np.float64)
+            if len(pxy):
+                matched_ends.append(pxy[0, :2])
+                matched_ends.append(pxy[-1, :2])
+    if not matched_ids:
+        return True
+    for op in open_parts:
+        if _tunnel_road(op[0]) in matched_ids:
+            oxy = np.asarray(op[2], np.float64)
+            if len(oxy):
+                matched_ends.append(oxy[0, :2])
+                matched_ends.append(oxy[-1, :2])
+    for gid, ghw, gxy in ground_roads:
+        ab = gxy[1:] - gxy[:-1]
+        l2 = np.maximum(ab[:, 0] * ab[:, 0] + ab[:, 1] * ab[:, 1], 1e-12)
+        t = np.clip(((px - gxy[:-1, 0]) * ab[:, 0] + (py - gxy[:-1, 1]) * ab[:, 1]) / l2, 0.0, 1.0)
+        proj = gxy[:-1] + t[:, None] * ab
+        d2 = (px - proj[:, 0]) ** 2 + (py - proj[:, 1]) ** 2
+        if float(d2.min()) > (ghw + HOLE_ROAD_MARGIN) ** 2:
+            continue
+        if str(gid) in matched_ids:
+            continue
+        if matched_ends and any(
+            float(dnp.hypot(*(gxy[gk] - me))) < HOLE_JOIN_M
+            for gk in (0, -1) for me in matched_ends
+        ):
+            continue
+        return True
+    if matching_out is not None:
+        matching_out.extend(matched_parts)
     return False
 
 
@@ -16325,18 +16526,24 @@ def _block_arch_raise(tunnels, cell_fn, frame, la, lo, z, box):
                              allow_full=True, handover_parts=_subsea_of(tunnels) if MOUTH_HANDOVER else None)
         changed = np.flatnonzero(out_arr != z_arr)
         if len(changed):
-            others = _other_ground_roads(parts, cells, frame, open_parts=open_p)
+            others = _other_ground_roads(parts, cells, frame, open_parts=open_p, include_open=True)
             if others:
                 import fast
                 oth = fast.Others(others)
                 mouths_m = getattr(tunnels, "mouths", None)
+                handover_p = _subsea_of(tunnels) if MOUTH_HANDOVER else None
                 for idx in changed:
                     px, py, zu = float(e_arr[idx]), float(n_arr[idx]), float(z_arr[idx])
-                    if _point_in_tunnel_bore(px, py, zu, parts, hmap) or \
-                            _point_in_open_tunnel_mouth(px, py, zu, parts, hmap, mouths_m):
-                        continue
                     if not oth.clear((px, py), None, HOLE_ROAD_MARGIN):
-                        out_arr[idx] = zu
+                        m_parts = []
+                        if _foreign_ground_hit(px, py, zu, parts, hmap, others, mouths=mouths_m,
+                                               open_parts=open_p, matching_out=m_parts):
+                            out_arr[idx] = zu
+                        elif m_parts:
+                            own_z = arch_raise(m_parts, hmap, np.array([px], np.float64), np.array([py], np.float64),
+                                               np.array([zu], np.float64), mouths_m, allow_full=True,
+                                               handover_parts=handover_p)
+                            out_arr[idx] = float(own_z[0])
         return out_arr.reshape(np.shape(z))
     except Exception as ex:         # no raise rather than no block (a network error quietly; a bug where it shows)
         (log.debug if isinstance(ex, OSError) else log.warning)("arch raise: %s: %s", type(ex).__name__, ex)
@@ -16448,7 +16655,7 @@ def spare_carriageways(mask, parts, cells, frame, cx, cy, square, u=None, height
     its lanes (GitHub #450, the A-7 near Malaga, a 2 m drop at the edge of a carriageway beside an underpass's mouth)."""
     # Keep bore interiors below tunnel ceilings cut so parallel frontage shoulders never bury a portal.
     import fast
-    others = _other_ground_roads(parts, cells, frame, open_parts=open_parts)
+    others = _other_ground_roads(parts, cells, frame, open_parts=open_parts, include_open=True)
     if not others:
         return mask
     oth = fast.Others(others)
@@ -16459,9 +16666,8 @@ def spare_carriageways(mask, parts, cells, frame, cx, cy, square, u=None, height
     for iy, ix in zip(*np.nonzero(mask)):
         px, py = x0 + ix * square, y0 + iy * square
         if not oth.clear((px, py), None, HOLE_ROAD_MARGIN):
-            if u is not None and (_point_in_tunnel_bore(px, py, u[iy, ix], parts, heights)
-                                  or _point_in_open_tunnel_mouth(px, py, u[iy, ix], parts, heights,
-                                                                 mouths=mouths_m, square=square)):
+            if u is not None and not _foreign_ground_hit(px, py, u[iy, ix], parts, heights, others,
+                                                         mouths=mouths_m, square=square, open_parts=open_parts):
                 continue
             out[iy, ix] = False
     return out
@@ -21664,6 +21870,8 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
                         ch_g["_gore_mark"] = True
                     chunks.append(ch_g)
     runs_near = []                              # sidewalk runs near the tile, before clipping (walks: below)
+    walk_runs = {}                              # surviving sidewalk runs per (fid, side) for gutter trim
+    walk_sides = set()                          # (fid, side) that had a sidewalk emitted before its gutter
     # a parking aisle lies in a paved lot (painted asphalt: surface.photo_lots): no gravel edge along it (a dirt strip
     # stood across the asphalt between the stall rows, Canton, 2026-10-28)
     lot_aisles = {fid for fid, (f, i, sp) in seen.items()
@@ -21928,6 +22136,8 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
             if (walk or gutter) and (fid, side) in inner:
                 continue                        # facing a traffic island: no sidewalk there
             if walk and walks is not None:
+                if side is not None:
+                    walk_sides.add((fid, side))
                 footway = look.get("footway")
                 detached = footway is not None and footway.setback > 0.
                 path_cuts = ([(mapped[:, :2], max(2.9, .5 * (w + style.width)))
@@ -21948,6 +22158,8 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
                                               "median": bool(look.get("median")),
                                               "open": (not _on_box(run[0], near), not _on_box(run[-1], near)),
                                               **({"footway": footway} if footway is not None else {})})
+                            if side is not None:
+                                walk_runs.setdefault((fid, side), []).append((run[:, :2], float(w)))
                 continue
             if walks is not None and gutter:     # gutters end where their curb turns
                 gcuts = jcuts.get((fid, side), [])
@@ -21971,6 +22183,10 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
                 edge_blockers if look.get("kind") == "edge" else blockers
             if look.get("kind") in ("centre", "lane", "edge"):
                 lines_by = line_blockers
+            sw_back = walk_runs.get((fid, side)) if (walks is not None and gutter and side is not None
+                                                     and (fid, side) in walk_sides) else None
+            if walks is not None and gutter and side is not None and (fid, side) in walk_sides and not sw_back:
+                continue                        # sidewalk was wiped (e.g. narrow median): drop orphaned gutter
             for piece in pieces:
                 # (a dash, or a line's end in this tile, is short by nature: dropped as a stub, the 1 m dashes of a
                 # Swedish edge line went from every tile with a second road, and a dash from every tile border)
@@ -21978,10 +22194,15 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
                     DASH_MIN_M if look.get("dash") else min(MIN_PIECE_M, _length(piece) * 0.9)
                 if french_paint:              # (PR #505: French paint keeps its short blocks, cut at its own continuations)
                     keep_m, lines_by = .02, paint_blockers
-                for run in cut_outside(piece, wb if walk else lines_by, 0.5 if walk or look.get("dash") else 2.0, keep_m):
-                    for c in split(densify(simplify(run))):
-                        if len(c) >= 2:
-                            chunks.append(_chunk(look, w, c))
+                cut_by = wb if (walk or gutter) else lines_by
+                tol = 0.5 if (walk or gutter or look.get("dash")) else 2.0
+                for run in cut_outside(piece, cut_by, tol, keep_m):
+                    pts_r = densify(simplify(run))
+                    sub_runs = _clip_gutter_to_walks(pts_r, sw_back, 1.5) if sw_back is not None else [pts_r]
+                    for sr in sub_runs:
+                        for c in split(sr):
+                            if len(c) >= 2:
+                                chunks.append(_chunk(look, w, c))
     if wear and roads:                          # road wear (roadwear.py): pieces of the road mesh, cut at the other
         import roadwear                         # carriageways but a road's straight continuation and a ramp's merge
         spec_of = {f: sp for f, sp, _, _ in roads}
