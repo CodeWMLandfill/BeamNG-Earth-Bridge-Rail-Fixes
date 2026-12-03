@@ -19202,7 +19202,7 @@ def _bridge_chunks(frame, bseen, elev, exact, bridges=None, cells=None, walks=No
                        if np.isfinite(z).all()]
             if ctx_expanded:
                 tgt_ctx = {d[0] for d in got}
-                walks, shift_of, width_of = context_of(cells, trim_fids=tgt_ctx)
+                walks, shift_of, width_of = context_of(cells, trim_fids=tgt_ctx, solved_parts=got)
         dd = getattr(bridges, "depth_of", None)
         # (BNE_ROADSHAPE=sheet: the forks from their own wider input, never drawn: _sheet_window_parts)
         # (no cost where no fork can touch the tile: every tile a fork reaches draws its one-way branch)
@@ -19210,7 +19210,8 @@ def _bridge_chunks(frame, bseen, elev, exact, bridges=None, cells=None, walks=No
                 if roadshape.SHEET and any(_travel(sp) != 0 for _f, sp, _p, _l in got) else None)
         if walk_trim_fn is not None:
             tgt_walks = {d[0] for d in got} | ({d[0] for d in wide} if wide else set())
-            walks = walk_trim_fn(walks, cells, tgt_walks) if tgt_walks else {}
+            solved_for_trim = (list(got) + list(wide)) if wide else got
+            walks = walk_trim_fn(walks, cells, tgt_walks, solved_parts=solved_for_trim) if tgt_walks else {}
         pf = getattr(bridges, "profiled_ids", None) if roadshape.PROFILE_BUILT and wide is not None else None
         pf = pf() if pf is not None else None
         covered, face_chunks = {}, []
@@ -19230,7 +19231,7 @@ def _bridge_chunks(frame, bseen, elev, exact, bridges=None, cells=None, walks=No
                              bridges.parts(full_cells, bbox) if np.isfinite(z).all()]
                 if context_of:
                     if getattr(context_of, "_supports_trim_fids", False):
-                        context = context_of(full_cells, trim_fids={p[0] for p in parts})
+                        context = context_of(full_cells, trim_fids={p[0] for p in parts}, solved_parts=parts)
                     else:
                         context = context_of(full_cells)
                 else:
@@ -21631,7 +21632,8 @@ def _cornered(jcuts, roads):
     return out
 
 
-def _trim_walks_over_ground_roads(frame, deck_walk, bseen, ground_roads, elev, bridges=None, target_fids=None):
+def _trim_walks_over_ground_roads(frame, deck_walk, bseen, ground_roads, elev, bridges=None, target_fids=None,
+                                  solved_parts=None):
     """Trim or drop overhanging bridge deck sidewalks that encroach horizontally into a parallel lower ground
     carriageway's vertical headroom (< 6.0 m above its top surface)."""
     if not deck_walk or (not ground_roads and len(bseen) < 2):
@@ -21642,6 +21644,21 @@ def _trim_walks_over_ground_roads(frame, deck_walk, bseen, ground_roads, elev, b
         w_fids = [fid for fid, (_wm, sides) in deck_walk.items() if sides and fid in bseen]
     if not w_fids:
         return deck_walk
+    solved_by_fid = {}
+    solved_box_of = {}
+    if solved_parts is not None:
+        for _fid, _sp, p_xyz, _lon in solved_parts:
+            pa = np.asarray(p_xyz, np.float64)
+            if pa.ndim != 2 or len(pa) < 2 or pa.shape[1] < 3:
+                continue
+            sfid = str(_fid)
+            pxy, pz = pa[:, :2], pa[:, 2]
+            solved_by_fid.setdefault(sfid, []).append((pxy, pz))
+            xlo, ylo = float(pxy[:, 0].min()), float(pxy[:, 1].min())
+            xhi, yhi = float(pxy[:, 0].max()), float(pxy[:, 1].max())
+            prev = solved_box_of.get(sfid)
+            solved_box_of[sfid] = (xlo, ylo, xhi, yhi) if prev is None else (
+                min(prev[0], xlo), min(prev[1], ylo), max(prev[2], xhi), max(prev[3], yhi))
     raw_rings = {}
     raw_boxes = {}
 
@@ -21669,7 +21686,9 @@ def _trim_walks_over_ground_roads(frame, deck_walk, bseen, ground_roads, elev, b
 
     w_boxes = {}
     for wfid in w_fids:
-        _rlist, box_w = _raw_of(wfid)
+        box_w = solved_box_of.get(wfid)
+        if box_w is None:
+            _rlist, box_w = _raw_of(wfid)
         if box_w is None:
             continue
         wm = deck_walk[wfid][0]
@@ -21711,8 +21730,9 @@ def _trim_walks_over_ground_roads(frame, deck_walk, bseen, ground_roads, elev, b
         active_wfids.update(hits_w)
 
     if len(bseen) >= 2:
-        for bfid in bseen:
-            _rlist, box_b = _raw_of(bfid)
+        b_iter = (bfid for bfid in solved_box_of if bfid in bseen) if solved_parts is not None else bseen
+        for bfid in b_iter:
+            box_b = solved_box_of[bfid] if bfid in solved_box_of else _raw_of(bfid)[1]
             if box_b is None:
                 continue
             bx0, by0, bx1, by1 = box_b
@@ -21725,11 +21745,14 @@ def _trim_walks_over_ground_roads(frame, deck_walk, bseen, ground_roads, elev, b
         return deck_walk
 
     need_fids = active_wfids | active_other_bfids
-    part_z = {}
-    if bridges is not None and need_fids:
-        bcells = list({id(bseen[fid][0]): bseen[fid][0] for fid in need_fids}.values())
+    part_z = {fid: solved_by_fid[fid] for fid in need_fids if fid in solved_by_fid}
+    fetch_fids = need_fids - set(part_z)
+    if bridges is not None and fetch_fids:
+        for fid in fetch_fids:
+            _raw_of(fid)
+        bcells = list({id(bseen[fid][0]): bseen[fid][0] for fid in fetch_fids}.values())
         if bcells:
-            nboxes = [raw_boxes[fid] for fid in need_fids if fid in raw_boxes]
+            nboxes = [raw_boxes[fid] for fid in fetch_fids if fid in raw_boxes]
             if nboxes:
                 qbox = (min(b[0] for b in nboxes) - 30.0, min(b[1] for b in nboxes) - 30.0,
                         max(b[2] for b in nboxes) + 30.0, max(b[3] for b in nboxes) + 30.0)
@@ -21738,13 +21761,13 @@ def _trim_walks_over_ground_roads(frame, deck_walk, bseen, ground_roads, elev, b
                 except (TypeError, ValueError):
                     has_feat = False
                 if has_feat:
-                    feat_ids = {roadsys.feature(fid) for fid in need_fids}
+                    feat_ids = {roadsys.feature(fid) for fid in fetch_fids}
                     br_rows = bridges.parts(bcells, qbox, features=feat_ids)
                 else:
                     br_rows = bridges.parts(bcells, qbox)
                 for pfid, _psp, pxy, pz, _plon in br_rows:
                     sfid = str(pfid)
-                    if sfid in need_fids:
+                    if sfid in fetch_fids:
                         part_z.setdefault(sfid, []).append((np.asarray(pxy, np.float64)[:, :2], np.asarray(pz, np.float64)))
 
     rings_by_fid = {}
@@ -22071,23 +22094,25 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
             ctx_cache[cid] = got_c
         return got_c
 
-    def bridge_context(source_cells, trim_fids=None):
+    def bridge_context(source_cells, trim_fids=None, solved_parts=None):
         # Eligibility must use the same complete source cells as the incident profiles.
         ew, cb = _ctx_bseen(source_cells)
-        trimmed = _trim_walks_over_ground_roads(frame, ew, cb, roads, elev, bridges, target_fids=trim_fids)
+        trimmed = _trim_walks_over_ground_roads(frame, ew, cb, roads, elev, bridges,
+                                                target_fids=trim_fids, solved_parts=solved_parts)
         return (trimmed, deck_shift_fn(frame, source_cells, urban_fn, widths, left_hand),
                 deck_width_fn(frame, source_cells))
 
     bridge_context._supports_trim_fids = True
 
-    def _walk_trim_for_tile(walks_cur, active_cells, tgt_fids):
+    def _walk_trim_for_tile(walks_cur, active_cells, tgt_fids, solved_parts=None):
         if not walks_cur or (tgt_fids is not None and not tgt_fids):
             return {} if tgt_fids is not None else walks_cur
         if active_cells is not cells and active_cells is not None:
             _ew, cur_bseen = _ctx_bseen(active_cells)
         else:
             cur_bseen = bseen
-        return _trim_walks_over_ground_roads(frame, walks_cur, cur_bseen, roads, elev, bridges, target_fids=tgt_fids)
+        return _trim_walks_over_ground_roads(frame, walks_cur, cur_bseen, roads, elev, bridges,
+                                             target_fids=tgt_fids, solved_parts=solved_parts)
 
     bridge_out = []                             # (BNE_ROADSYS=surface: today's deck chunks its faces stand in for)
     for ch in _bridge_chunks(frame, bseen, elev, (x0, y0, x1, y1), bridges, cells, deck_walk, deck_shift, deck_width,
