@@ -6637,7 +6637,9 @@ def _twin_max_ceilings(lines, zs, extra_pairs, default_clear, widths=None):
         return None
     ceilings = [None] * len(lines)
     pts = [None] * len(lines)
-    arcs = [None] * len(lines)
+    segs = [None] * len(lines)
+    lo_b = [None] * len(lines)
+    hi_b = [None] * len(lines)
     pair_clr = {}
     for hi, _sh, lo, _sl, clr_k in extra_pairs:
         hi, lo = int(hi), int(lo)
@@ -6651,26 +6653,21 @@ def _twin_max_ceilings(lines, zs, extra_pairs, default_clear, widths=None):
         if not np.isfinite(zs[hi]).all() or not np.isfinite(zs[lo]).all() or len(lines[hi]) < 2 or len(lines[lo]) < 1:
             continue
         if pts[hi] is None:
-            pts[hi] = np.asarray(lines[hi], np.float64)[:, :2]
-            arcs[hi] = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(pts[hi], axis=0).T))]
+            p_hi = np.asarray(lines[hi], np.float64)[:, :2]
+            pts[hi] = p_hi
+            segs[hi] = _prep_poly_segs(p_hi)
+            lo_b[hi] = p_hi.min(0)
+            hi_b[hi] = p_hi.max(0)
         if pts[lo] is None:
             pts[lo] = np.asarray(lines[lo], np.float64)[:, :2]
         if ceilings[lo] is None:
             ceilings[lo] = np.full(len(pts[lo]), np.inf, np.float64)
-        P = pts[hi][:-1]
-        ab = pts[hi][1:] - P
-        L2 = np.maximum((ab * ab).sum(1), 1e-12)
         q = pts[lo]
-        t = np.clip(((q[:, None, :] - P[None]) * ab[None]).sum(2) / L2[None], 0.0, 1.0)
-        near = P[None] + t[..., None] * ab[None]
-        dist = dnp.hypot(*(q[:, None, :] - near).transpose(2, 0, 1))
-        seg_h = np.argmin(dist, axis=1)
-        d_min = dist[np.arange(len(q)), seg_h]
-        t_h = t[np.arange(len(q)), seg_h]
+        reach = (0.5 * (float(widths[hi]) + float(widths[lo])) + 1.0) if widths is not None else (DECK_ROAD_HALF + 2.0)
+        d_min, seg_h, t_h = _nearest_poly_segs(q, segs[hi], reach, lo_b[hi], hi_b[hi])
         zh = np.asarray(zs[hi], np.float64)
         zh_near = zh[seg_h] + t_h * (zh[seg_h + 1] - zh[seg_h])
         zl = np.asarray(zs[lo], np.float64)
-        reach = (0.5 * (float(widths[hi]) + float(widths[lo])) + 1.0) if widths is not None else (DECK_ROAD_HALF + 2.0)
         mask = (d_min <= reach) & (zh_near > zl + 1.0)
         if mask.any():
             ceilings[lo][mask] = np.minimum(ceilings[lo][mask], np.maximum(zl[mask], zh_near[mask] - clr))

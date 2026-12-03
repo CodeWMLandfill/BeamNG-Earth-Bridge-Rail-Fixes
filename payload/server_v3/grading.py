@@ -6697,10 +6697,9 @@ class _Planner:
         b_segs = []
         for bi_s, b_xy in enumerate(blines):
             b_lo_s, b_hi_s = b_boxes[bi_s]
-            b_ab_s = np.diff(b_xy, axis=0)
-            b_ab2_s = np.maximum((b_ab_s * b_ab_s).sum(1), 1e-12)
+            b_seg_s = roadsmod._prep_poly_segs(b_xy)
             b_segs.append((float(b_lo_s[0]), float(b_lo_s[1]), float(b_hi_s[0]), float(b_hi_s[1]),
-                           b_xy, b_ab_s, b_ab2_s, float(uniq[bi_s][2])))
+                           b_lo_s, b_hi_s, b_seg_s, float(uniq[bi_s][2])))
         plan_rh = {}
         for f_p, p_p in plans:
             if f_p not in plan_rh:
@@ -6795,7 +6794,7 @@ class _Planner:
             s_samp_ln = np.arange(0.0, L_ln + 0.5, 4.0)
             r_pts = np.c_[dnp.interp(s_samp_ln, s, xy[:, 0]), dnp.interp(s_samp_ln, s, xy[:, 1])]
             r_px, r_py = r_pts[:, 0], r_pts[:, 1]
-            for bi, (bx0, by0, bx1, by1, b_xy, b_ab, b_ab2, b_hw) in cand_bs:
+            for bi, (bx0, by0, bx1, by1, b_lo_s, b_hi_s, b_seg_s, b_hw) in cand_bs:
                 reach_ov = b_hw + rhalf_i
                 a_e, b_e, sb_arr = edges[bi]
                 L_b = float(sb_arr[-1])
@@ -6805,16 +6804,8 @@ class _Planner:
                     continue
                 sub_idx = np.flatnonzero(in_box)
                 sub_pts = r_pts[sub_idx]
-                t_b = np.clip(((sub_pts[:, None, 0] - b_xy[None, :-1, 0]) * b_ab[None, :, 0]
-                               + (sub_pts[:, None, 1] - b_xy[None, :-1, 1]) * b_ab[None, :, 1]) / b_ab2[None],
-                              0.0, 1.0)
-                nx_b = b_xy[None, :-1, 0] + t_b * b_ab[None, :, 0]
-                ny_b = b_xy[None, :-1, 1] + t_b * b_ab[None, :, 1]
-                dd_b = dnp.hypot(sub_pts[:, None, 0] - nx_b, sub_pts[:, None, 1] - ny_b)
-                bk_b = np.argmin(dd_b, axis=1)
-                row_b = np.arange(len(sub_pts))
-                d_b = dd_b[row_b, bk_b]
-                s_b_pts = sb_arr[bk_b] + t_b[row_b, bk_b] * (sb_arr[bk_b + 1] - sb_arr[bk_b])
+                d_b, bk_b, t_b_min = roadsmod._nearest_poly_segs(sub_pts, b_seg_s, reach_ov, b_lo_s, b_hi_s)
+                s_b_pts = sb_arr[bk_b] + t_b_min * (sb_arr[bk_b + 1] - sb_arr[bk_b])
                 d_left_pts = (float(d_abut_node[a_e]) + s_b_pts) if deg[a_e] <= 2 else np.full(len(sub_pts), np.inf)
                 d_right_pts = (float(d_abut_node[b_e]) + (L_b - s_b_pts)) if deg[b_e] <= 2 else np.full(len(sub_pts), np.inf)
                 d_free_pts = np.minimum(d_left_pts, d_right_pts)
