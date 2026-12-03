@@ -3992,6 +3992,42 @@ class _Planner:
                 urban_fn = getattr(getattr(veg_mod, "surface", None), "urban", None) if veg_mod is not None else None
         return urban_fn, lh_br
 
+    @staticmethod
+    def _crosses_higher_built_plan(xy, open_rank, base_plans):
+        """True when open-tunnel polyline xy intersects a built surface road plan with strictly higher rank."""
+        xy2 = np.asarray(xy, np.float64)[:, :2]
+        if len(xy2) < 2 or not base_plans:
+            return False
+        ox0, oy0 = float(xy2[:, 0].min()), float(xy2[:, 1].min())
+        ox1, oy1 = float(xy2[:, 0].max()), float(xy2[:, 1].max())
+        pa = xy2[:-1]
+        pr = xy2[1:] - pa
+        for _bf, bp in base_plans:
+            if not _plan_is_built(bp) or getattr(bp, "open_tunnel", False):
+                continue
+            if int(getattr(bp, "rank", GRADE_RANK_NONE)) <= open_rank:
+                continue
+            bxy = np.asarray(bp.xy, np.float64)[:, :2]
+            if len(bxy) < 2:
+                continue
+            bx = getattr(bp, "bbox", None)
+            if bx is not None:
+                if bx[2] < ox0 or bx[0] > ox1 or bx[3] < oy0 or bx[1] > oy1:
+                    continue
+            elif bxy[:, 0].max() < ox0 or bxy[:, 0].min() > ox1 or bxy[:, 1].max() < oy0 or bxy[:, 1].min() > oy1:
+                continue
+            qb = bxy[:-1]
+            qt = bxy[1:] - qb
+            den = pr[:, None, 0] * qt[None, :, 1] - pr[:, None, 1] * qt[None, :, 0]
+            d0 = qb[None, :, 0] - pa[:, None, 0]
+            d1 = qb[None, :, 1] - pa[:, None, 1]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                u = (d0 * qt[None, :, 1] - d1 * qt[None, :, 0]) / den
+                v = (d0 * pr[:, None, 1] - d1 * pr[:, None, 0]) / den
+            if np.any((np.abs(den) >= 1e-12) & (u >= 0.0) & (u <= 1.0) & (v >= 0.0) & (v <= 1.0)):
+                return True
+        return False
+
     def _make_cell(self, key):
         """(plans, keeps, covers, opens, stage) of cell key, or None when its roads could not be fetched: its roads'
         plans (_road_stage) and its tunnels' (their open sections and mouths), the tunnels as the process's tunnel
@@ -4011,15 +4047,19 @@ class _Planner:
             covered = {f.rsplit("#", 1)[0] for f, _s, _xy, _z, k in secs if k}
             for fid, spec, xy, z, k in secs:
                 if k == 0:
+                    p_rank = grade_rank(spec)
+                    uncovered = fid.rsplit("#", 1)[0] not in covered
+                    if uncovered and self._crosses_higher_built_plan(xy, p_rank, base):
+                        continue
                     p = Plan(xy, z, spec.width / 2 + shoulder(spec), road_half=spec.width / 2)
-                    p.rank = grade_rank(spec)
+                    p.rank = p_rank
                     p._built = p.rank >= GRADE_RANK_BUILT
                     # (a tunnel part open all along, no cover anywhere over it: the map's underpass under a deck or lid
                     # the elevation leaves out. A road crossing it is that deck, mapped on the ground over the tunnel:
                     # it eases onto the held carriageway whatever its class, gradebins OPEN_TUNNEL (Kennedybruecke in
                     # Vienna: a bus lane stepped 1.2 m down to it, GitHub #1169). An open stretch by a portal is a real
                     # trench, the roads beside it on the cover: they keep their ground)
-                    p.open_tunnel = OPEN_TUNNEL_EASE and fid.rsplit("#", 1)[0] not in covered
+                    p.open_tunnel = OPEN_TUNNEL_EASE and uncovered
                     plans.append((fid + TUNNEL_TAG, p))
             if roadsmod.UNDERWATER_BOX:
                 plans = self._approach_plans(plans, self._approach_profiles(key))
@@ -11677,7 +11717,7 @@ class _Planner:
                 keep &= ~race       # (a racetrack over the tunnel: its surface, the tube dug under it, racedig)
             out[keep] = base.ravel()[keep]
         if not roads_only:
-            self._clamp_open_tunnels(keys, e, n, out, lift)
+            self._clamp_open_tunnels(keys, e, n, out, lift, spare=keep, plans=plans, base=base.ravel())
         if pinned and PROFILE_PINS is not None and not roads_only and not planned_only:
             # (BNE_ROADSHAPE=profile, P3b: the second stage, the joint profile's approach ground: _pin_field)
             d = self._pin_field(lat.ravel(), lon.ravel(), e, n, out, lift)
@@ -12082,7 +12122,7 @@ class _Planner:
             except Exception:
                 return None
             res = [(xy, np.asarray(self.frame.enu_to_geodetic(xy[:, 0], xy[:, 1], z)[2], np.float64),
-                    sp.width / 2 + shoulder(sp)) for _fid, sp, xy, z, *_ in parts]
+                    sp.width / 2 + shoulder(sp), int(grade_rank(sp))) for _fid, sp, xy, z, *_ in parts]
         if otp_b.n:
             revisit.fault(here=True)
         if otp_b.lidar:
@@ -12092,9 +12132,10 @@ class _Planner:
                 self._lru_cache_put("_open_tun_cache", otp_sig, res, maxsize=128)
         return res
 
-    def _clamp_open_tunnels(self, keys, e, n, out, lift, spare=None):
+    def _clamp_open_tunnels(self, keys, e, n, out, lift, spare=None, plans=None, base=None):
         """Clamp terrain inside open-tunnel plans (kind == 0) down to the solved tunnel floor + lift so higher
-        adjacent road banks or plan-set blending cannot bury open tunnel carriageways."""
+        adjacent road banks or plan-set blending cannot bury open tunnel carriageways, while sparing covered
+        over-tunnel ground and crossing higher-ranked built surface road carriageways."""
         if not len(e):
             return
         emin, emax = float(e.min()), float(e.max())
@@ -12113,11 +12154,16 @@ class _Planner:
                         sig = self._tun_dedup_key(fid_part, p)
                         if sig not in seen:
                             seen.add(sig)
-                            open_items.append((p.xy, p.z, float(getattr(p, "road_half", p.half))))
+                            open_items.append((p.xy, p.z, float(getattr(p, "road_half", p.half)),
+                                               int(getattr(p, "rank", GRADE_RANK_NONE))))
         if not open_items:
             return
         lift_f = float(lift)
-        for xy, pz, hw in open_items:
+        spare_by_rank = {}
+        out_snap = out.copy() if (plans and base is not None) else None
+        for item in open_items:
+            xy, pz, hw = item[0], item[1], item[2]
+            open_rank = int(item[3]) if len(item) >= 4 else GRADE_RANK_NONE
             xy = np.asarray(xy, np.float64)
             pz = np.asarray(pz, np.float64)
             if len(xy) < 2 or len(pz) != len(xy):
@@ -12137,6 +12183,30 @@ class _Planner:
             ok_seg = l2 > 1e-12
             if not ok_seg.any():
                 continue
+            item_spare = spare
+            if plans and open_rank > GRADE_RANK_NONE:
+                hi_mask = spare_by_rank.get(open_rank)
+                if hi_mask is None and open_rank not in spare_by_rank:
+                    higher = [p for p in plans if _plan_is_built(p)
+                              and not getattr(p, "open_tunnel", False)
+                              and int(getattr(p, "rank", GRADE_RANK_NONE)) > open_rank]
+                    if higher:
+                        on_core = self._on_plans(e, n, higher, core=True)
+                        if out_snap is not None:
+                            on_half = self._on_plans(e, n, higher, core=False)
+                            if on_half is not None:
+                                flat_surf = (out_snap - base) <= 0.50
+                                unraised = on_half & flat_surf
+                                hi_mask = unraised if on_core is None else (on_core | unraised)
+                            else:
+                                hi_mask = on_core
+                        else:
+                            hi_mask = on_core
+                    spare_by_rank[open_rank] = hi_mask
+                else:
+                    hi_mask = spare_by_rank[open_rank]
+                if hi_mask is not None:
+                    item_spare = hi_mask if item_spare is None else (item_spare | hi_mask)
             ax, ay = ax[ok_seg], ay[ok_seg]
             dx, dy, l2 = dx[ok_seg], dy[ok_seg], l2[ok_seg]
             z0, dz = pz[:-1][ok_seg], pz[1:][ok_seg] - pz[:-1][ok_seg]
@@ -12162,8 +12232,8 @@ class _Planner:
                 best = np.argmin(d2, axis=1)
                 row = np.arange(len(ch))
                 hit = d2[row, best] <= hw2
-                if spare is not None:
-                    hit &= ~spare[ch]
+                if item_spare is not None:
+                    hit &= ~item_spare[ch]
                 if hit.any():
                     hi = ch[hit]
                     bh = best[hit]
