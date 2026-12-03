@@ -13095,13 +13095,19 @@ class _Planner:
                                    _sb=s_br, _sl=slen, _L=max(L_br, 1e-6), _z0=z0, _z1=z1,
                                    _use_t=use_terrain, _frame=self.frame, _elev=self.elev, _lf=lift_f):
                             qxy = np.asarray(qxy, np.float64).reshape(-1, 2)
-                            tq = np.clip(((qxy[:, 0:1] - _ax[None, :]) * _dx[None, :]
-                                          + (qxy[:, 1:2] - _ay[None, :]) * _dy[None, :]) / _l2[None, :], 0.0, 1.0)
-                            d2q = dnp.sq(qxy[:, 0:1] - (_ax[None, :] + tq * _dx[None, :])) + \
-                                dnp.sq(qxy[:, 1:2] - (_ay[None, :] + tq * _dy[None, :]))
-                            jb = np.argmin(d2q, axis=1)
-                            sq = _sb[jb] + tq[np.arange(len(qxy)), jb] * _sl[jb]
-                            zl = _z0 + (sq / _L) * (_z1 - _z0)
+                            nq = len(qxy)
+                            if not nq:
+                                return np.empty(0, np.float64)
+                            zl = np.empty(nq, np.float64)
+                            for i0 in range(0, nq, 128):
+                                sub = qxy[i0:i0 + 128]
+                                tq = np.clip(((sub[:, 0:1] - _ax[None, :]) * _dx[None, :]
+                                              + (sub[:, 1:2] - _ay[None, :]) * _dy[None, :]) / _l2[None, :], 0.0, 1.0)
+                                d2q = dnp.sq(sub[:, 0:1] - (_ax[None, :] + tq * _dx[None, :])) + \
+                                    dnp.sq(sub[:, 1:2] - (_ay[None, :] + tq * _dy[None, :]))
+                                jb = np.argmin(d2q, axis=1)
+                                sq = _sb[jb] + tq[np.arange(len(sub)), jb] * _sl[jb]
+                                zl[i0:i0 + 128] = _z0 + (sq / _L) * (_z1 - _z0)
                             if _use_t:
                                 la_t, lo_t, _ = _frame.enu_to_geodetic(qxy[:, 0], qxy[:, 1], 0.0)
                                 gzt = np.asarray(_elev(la_t, lo_t), np.float64).reshape(-1) + _lf

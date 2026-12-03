@@ -21,6 +21,7 @@ flagged as bridge / tunnel or off ground level are left out), the navgraph.
 """
 import json
 import functools
+import inspect
 import logging
 import math
 import collections
@@ -12513,7 +12514,7 @@ class BridgeProfiles:
                     out.append((k, float(at), lo, nav + under))
         return out
 
-    def _parts_todo_list(self, cells_feats, box):
+    def _parts_todo_list(self, cells_feats, box, features=None):
         """[(((fid, j), feats, i))] of non-replaced bridge parts in cells_feats near box."""
         x0, y0, x1, y1 = box
         replaced = _replaced_in(cells_feats)
@@ -12528,6 +12529,8 @@ class BridgeProfiles:
                 fid = str(feats.ids[i])
                 if fid in replaced:
                     continue
+                if features is not None and roadsys.feature(fid) not in features:
+                    continue
                 for j, ring in _keyed(self.keys_of, self.parts_of, feats, i):
                     if (fid, j) in queued:          # a feature in several of the cells: once (2026-10-17: every
                         continue                    # part came once per cell it is in, decks made 2-3 times over)
@@ -12538,9 +12541,9 @@ class BridgeProfiles:
                     todo.append(((fid, j), feats, i))
         return todo
 
-    def parts(self, cells_feats, box):
+    def parts(self, cells_feats, box, features=None):
         """[(fid, spec, xy, z, lon)] of the bridge parts in these cells that come near box."""
-        todo = self._parts_todo_list(cells_feats, box)
+        todo = self._parts_todo_list(cells_feats, box, features=features)
         return BridgeProfiles.parts_todo(self, todo)      # (the whole parts: TunnelProfiles splits them)
 
     def parts_shaped(self, cells_feats, box):
@@ -21575,10 +21578,59 @@ def _trim_walks_over_ground_roads(frame, deck_walk, bseen, ground_roads, elev, b
     carriageway's vertical headroom (< 6.0 m above its top surface)."""
     if not deck_walk or (not ground_roads and len(bseen) < 2):
         return deck_walk
+    w_fids = [fid for fid, (_wm, sides) in deck_walk.items() if sides and fid in bseen]
+    if not w_fids:
+        return deck_walk
+    raw_rings = {}
+    raw_boxes = {}
+
+    def _raw_of(bfid):
+        if bfid in raw_rings:
+            return raw_rings[bfid], raw_boxes.get(bfid)
+        bf, bi, _bsp = bseen[bfid]
+        rlist = []
+        minx = miny = math.inf
+        maxx = maxy = -math.inf
+        for r0 in bridge_parts(bf, bi):
+            ex, ey = mapgeom.enu_xy(bf, frame, r0)
+            if len(ex) >= 2:
+                xy_b = np.column_stack([ex, ey])
+                rlist.append(xy_b)
+                xlo, ylo = float(xy_b[:, 0].min()), float(xy_b[:, 1].min())
+                xhi, yhi = float(xy_b[:, 0].max()), float(xy_b[:, 1].max())
+                minx, miny = min(minx, xlo), min(miny, ylo)
+                maxx, maxy = max(maxx, xhi), max(maxy, yhi)
+        raw_rings[bfid] = rlist
+        box_b = (minx, miny, maxx, maxy) if rlist else None
+        if box_b is not None:
+            raw_boxes[bfid] = box_b
+        return rlist, box_b
+
+    w_boxes = {}
+    for wfid in w_fids:
+        _rlist, box_w = _raw_of(wfid)
+        if box_w is None:
+            continue
+        wm = deck_walk[wfid][0]
+        bw = float(bseen[wfid][2].width) * 0.5
+        pad = bw + float(wm) + 15.0
+        w_boxes[wfid] = (box_w[0] - pad, box_w[1] - pad, box_w[2] + pad, box_w[3] + pad)
+    if not w_boxes:
+        return deck_walk
+
+    active_wfids = set()
+    active_other_bfids = set()
     g_items = []
     for gfid, gspec, gpts, _glon in ground_roads:
         ga = np.asarray(gpts, np.float64)
         if len(ga) < 2:
+            continue
+        glo = ga[:, :2].min(0)
+        ghi = ga[:, :2].max(0)
+        gx0, gy0, gx1, gy1 = float(glo[0]), float(glo[1]), float(ghi[0]), float(ghi[1])
+        hits_w = [wfid for wfid, (wx0, wy0, wx1, wy1) in w_boxes.items()
+                  if gfid != wfid and not (gx1 < wx0 or gx0 > wx1 or gy1 < wy0 or gy0 > wy1)]
+        if not hits_w:
             continue
         seg_g = np.diff(ga[:, :2], axis=0)
         gl = dnp.hypot(seg_g[:, 0], seg_g[:, 1])
@@ -21595,37 +21647,56 @@ def _trim_walks_over_ground_roads(frame, deck_walk, bseen, ground_roads, elev, b
         gu = seg_g / np.maximum(gl, 1e-9)[:, None]
         g_items.append((gfid, float(gspec.width) * 0.5, ga, ga[:, :2].min(0), ga[:, :2].max(0),
                         np.vstack([gu, gu[-1:]])))
+        active_wfids.update(hits_w)
+
+    if len(bseen) >= 2:
+        for bfid in bseen:
+            _rlist, box_b = _raw_of(bfid)
+            if box_b is None:
+                continue
+            bx0, by0, bx1, by1 = box_b
+            for wfid, (wx0, wy0, wx1, wy1) in w_boxes.items():
+                if bfid != wfid and not (bx1 < wx0 or bx0 > wx1 or by1 < wy0 or by0 > wy1):
+                    active_wfids.add(wfid)
+                    active_other_bfids.add(bfid)
+
+    if not active_wfids:
+        return deck_walk
+
+    need_fids = active_wfids | active_other_bfids
     part_z = {}
-    if bridges is not None:
-        bcells = list({id(bf): bf for bf, _bi, _sp in bseen.values()}.values())
+    if bridges is not None and need_fids:
+        bcells = list({id(bseen[fid][0]): bseen[fid][0] for fid in need_fids}.values())
         if bcells:
-            xs_b, ys_b = [], []
-            for _gf, _ghw, ga, _lo, _hi, _gu in g_items:
-                xs_b.extend([float(ga[:, 0].min()), float(ga[:, 0].max())])
-                ys_b.extend([float(ga[:, 1].min()), float(ga[:, 1].max())])
-            for bf, bi, _bsp in bseen.values():
-                for r0 in bridge_parts(bf, bi):
-                    ex, ey = mapgeom.enu_xy(bf, frame, r0)
-                    if len(ex):
-                        xs_b.extend([float(ex.min()), float(ex.max())])
-                        ys_b.extend([float(ey.min()), float(ey.max())])
-            if xs_b:
-                qbox = (min(xs_b) - 30.0, min(ys_b) - 30.0, max(xs_b) + 30.0, max(ys_b) + 30.0)
-                for pfid, _psp, pxy, pz, _plon in bridges.parts(bcells, qbox):
-                    part_z.setdefault(str(pfid), []).append((np.asarray(pxy, np.float64)[:, :2], np.asarray(pz, np.float64)))
+            nboxes = [raw_boxes[fid] for fid in need_fids if fid in raw_boxes]
+            if nboxes:
+                qbox = (min(b[0] for b in nboxes) - 30.0, min(b[1] for b in nboxes) - 30.0,
+                        max(b[2] for b in nboxes) + 30.0, max(b[3] for b in nboxes) + 30.0)
+                try:
+                    has_feat = "features" in inspect.signature(bridges.parts).parameters
+                except (TypeError, ValueError):
+                    has_feat = False
+                if has_feat:
+                    feat_ids = {roadsys.feature(fid) for fid in need_fids}
+                    br_rows = bridges.parts(bcells, qbox, features=feat_ids)
+                else:
+                    br_rows = bridges.parts(bcells, qbox)
+                for pfid, _psp, pxy, pz, _plon in br_rows:
+                    sfid = str(pfid)
+                    if sfid in need_fids:
+                        part_z.setdefault(sfid, []).append((np.asarray(pxy, np.float64)[:, :2], np.asarray(pz, np.float64)))
+
     rings_by_fid = {}
-    for bfid, (bf, bi, bsp) in bseen.items():
+    for bfid in need_fids:
+        bf, bi, bsp = bseen[bfid]
         rings_b = []
         if bfid in part_z:
             rings_b = part_z[bfid]
         else:
-            for r0 in bridge_parts(bf, bi):
-                ex, ey = mapgeom.enu_xy(bf, frame, r0)
-                xy_b = np.column_stack([ex, ey])
-                if len(xy_b) >= 2:
-                    la_b, lo_b, _ = frame.enu_to_geodetic(xy_b[:, 0], xy_b[:, 1], 0.0)
-                    zb = np.asarray(frame.geodetic_to_enu(la_b, lo_b, np.asarray(elev(la_b, lo_b), np.float64))[2], np.float64)
-                    rings_b.append((xy_b, zb))
+            for xy_b in raw_rings.get(bfid, ()):
+                la_b, lo_b, _ = frame.enu_to_geodetic(xy_b[:, 0], xy_b[:, 1], 0.0)
+                zb = np.asarray(frame.geodetic_to_enu(la_b, lo_b, np.asarray(elev(la_b, lo_b), np.float64))[2], np.float64)
+                rings_b.append((xy_b, zb))
         if rings_b:
             rings_by_fid[bfid] = rings_b
             bhw = float(bsp.width) * 0.5
@@ -21650,8 +21721,12 @@ def _trim_walks_over_ground_roads(frame, deck_walk, bseen, ground_roads, elev, b
     if not g_items:
         return deck_walk
     out = dict(deck_walk)
-    for fid, (wm, sides) in list(out.items()):
-        if fid not in bseen or not sides:
+    for fid in active_wfids:
+        entry = out.get(fid)
+        if not entry:
+            continue
+        wm, sides = entry
+        if not sides:
             continue
         bf, bi, bsp = bseen[fid]
         bw = float(bsp.width) * 0.5
