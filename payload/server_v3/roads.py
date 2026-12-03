@@ -14825,32 +14825,49 @@ class TunnelProfiles(BridgeProfiles):
                     hi_x, hi_y = float(ln2[:, 0].max()) + reach, float(ln2[:, 1].max()) + reach
                     over_lines.append((fid_b, False, ln2, reach, lo_x, lo_y, hi_x, hi_y, None))
         if self.frame is not None and self.cell_fn is not None and comp:
-            br_cells = {}
+            reach_b = 4.0 + TUNNEL_ROAD_CLEAR_M
+            t_boxes = []
             for k_c in comp:
-                xy_c = np.asarray(pool[k_c][1], np.float64)
-                if len(xy_c) < 2:
+                if k_c not in floors:
                     continue
-                for pt_c in (xy_c[0, :2], xy_c[len(xy_c) // 2, :2], xy_c[-1, :2]):
-                    for ck in self._cells_near(pt_c, 30.0):
-                        br_cells[str(ck)] = ck
-            seen_br = set()
-            for ck in br_cells.values():
-                for b_xy in self._cell_feature_lines("_cell_bridges_cache", bridge_specs, bridge_parts, ck):
-                    if len(b_xy) < 2:
-                        continue
-                    bk = (round(float(b_xy[0, 0]), 1), round(float(b_xy[0, 1]), 1), len(b_xy))
-                    if bk in seen_br:
-                        continue
-                    seen_br.add(bk)
-                    reach_b = 4.0 + TUNNEL_ROAD_CLEAR_M
-                    ge_b = np.asarray(self._ends_ground(b_xy[[0, -1]]), np.float64).reshape(2)
-                    depth_b = deck_depth(geom_span([b_xy]))
-                    over_lines.append((
-                        "", True, b_xy, reach_b,
-                        float(b_xy[:, 0].min()) - reach_b, float(b_xy[:, 1].min()) - reach_b,
-                        float(b_xy[:, 0].max()) + reach_b, float(b_xy[:, 1].max()) + reach_b,
-                        (ge_b, depth_b),
+                xy_t = np.asarray(pool[k_c][1], np.float64)[:, :2]
+                if len(xy_t) >= 2:
+                    t_boxes.append((
+                        float(xy_t[:, 0].min()) - reach_b, float(xy_t[:, 1].min()) - reach_b,
+                        float(xy_t[:, 0].max()) + reach_b, float(xy_t[:, 1].max()) + reach_b,
                     ))
+            if t_boxes:
+                br_cells = {}
+                for k_c in comp:
+                    xy_c = np.asarray(pool[k_c][1], np.float64)
+                    if len(xy_c) < 2:
+                        continue
+                    for pt_c in (xy_c[0, :2], xy_c[len(xy_c) // 2, :2], xy_c[-1, :2]):
+                        for ck in self._cells_near(pt_c, 30.0):
+                            br_cells[str(ck)] = ck
+                seen_br = set()
+                cand_br = []
+                for ck in br_cells.values():
+                    for b_xy in self._cell_feature_lines("_cell_bridges_cache", bridge_specs, bridge_parts, ck):
+                        if len(b_xy) < 2:
+                            continue
+                        bk = (round(float(b_xy[0, 0]), 1), round(float(b_xy[0, 1]), 1), len(b_xy))
+                        if bk in seen_br:
+                            continue
+                        seen_br.add(bk)
+                        bx0, by0 = float(b_xy[:, 0].min()), float(b_xy[:, 1].min())
+                        bx1, by1 = float(b_xy[:, 0].max()), float(b_xy[:, 1].max())
+                        if not any(bx1 >= tx0 and bx0 <= tx1 and by1 >= ty0 and by0 <= ty1 for tx0, ty0, tx1, ty1 in t_boxes):
+                            continue
+                        cand_br.append((b_xy, bx0 - reach_b, by0 - reach_b, bx1 + reach_b, by1 + reach_b))
+                if cand_br:
+                    end_pts = np.vstack([b_xy[[0, -1]] for b_xy, *_ in cand_br])
+                    all_ge = np.asarray(self._ends_ground(end_pts), np.float64).reshape(len(cand_br), 2)
+                    for (b_xy, lo_bx, lo_by, hi_bx, hi_by), ge_b in zip(cand_br, all_ge):
+                        over_lines.append((
+                            "", True, b_xy, reach_b, lo_bx, lo_by, hi_bx, hi_by,
+                            (ge_b, deck_depth(geom_span([b_xy]))),
+                        ))
         if not over_lines:
             return over_masks
         caps, pins = {}, {}

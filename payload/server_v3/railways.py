@@ -302,14 +302,14 @@ def _lift_decks_over_graded(frame, rails, zbs, zgs, underpasses, ground, levels=
                     req[over] = np.maximum(req[over], z_under + UNDERPASS_CLEAR_M + DECK_D - BALLAST_H)
             for (r_xy, r_arc, r_hw, r_lv, _r_veh, r_z), r_box in zip(road_decks, road_deck_boxes):
                 if r_lv < tier_lv - 0.5 and _box_pad_overlap(rail_boxes[n], r_box, r_hw + rail_half + 1.0):
-                    dist, s_on, _ = _polyline_overlap(xy, r_xy)
+                    dist, s_on, _ = _polyline_overlap(xy, r_xy, max_dist=r_hw + rail_half + 1.0)
                     over = dist <= r_hw + rail_half + 0.5
                     if over.any():
                         z_r_at = dnp.interp(s_on[over], r_arc, r_z)
                         req[over] = np.maximum(req[over], z_r_at + UNDERPASS_CLEAR_M + DECK_D - BALLAST_H)
             for l_xy, l_arc, l_hw, l_box, l_z in solved_rail_decks:
                 if _box_pad_overlap(rail_boxes[n], l_box, l_hw + rail_half + 1.0):
-                    dist, s_on, _ = _polyline_overlap(xy, l_xy)
+                    dist, s_on, _ = _polyline_overlap(xy, l_xy, max_dist=l_hw + rail_half + 1.0)
                     over = dist <= l_hw + rail_half + 0.5
                     if over.any():
                         z_l_at = dnp.interp(s_on[over], l_arc, l_z)
@@ -2473,61 +2473,106 @@ def _box_pad_overlap(a, b, pad):
     return not (a[2] + pad < b[0] or a[0] - pad > b[2] or a[3] + pad < b[1] or a[1] - pad > b[3])
 
 
-def _polyline_overlap(xy, line):
+def _polyline_overlap(xy, line, max_dist=None):
+    """Nearest distance, along-line arc length, and unit-tangent |cos| from each xy vertex to `line`.
+    When `max_dist` is given, vertices or segments beyond `max_dist` bbox separation may keep dist=inf."""
     xy = np.asarray(xy, np.float64)[:, :2]
     line = np.asarray(line, np.float64)[:, :2]
-    s = _arc(line)
     n_xy = len(xy)
     dist = np.full(n_xy, np.inf)
     along_s = np.zeros(n_xy)
     cos_a = np.zeros(n_xy)
+    if not n_xy or len(line) < 2:
+        return dist, along_s, cos_a
+    if max_dist is not None:
+        x0, y0 = float(xy[:, 0].min()), float(xy[:, 1].min())
+        x1, y1 = float(xy[:, 0].max()), float(xy[:, 1].max())
+        lx0, ly0 = float(line[:, 0].min()), float(line[:, 1].min())
+        lx1, ly1 = float(line[:, 0].max()), float(line[:, 1].max())
+        if x1 + max_dist < lx0 or lx1 + max_dist < x0 or y1 + max_dist < ly0 or ly1 + max_dist < y0:
+            return dist, along_s, cos_a
+        pt_idx = np.flatnonzero(
+            (xy[:, 0] >= lx0 - max_dist) & (xy[:, 0] <= lx1 + max_dist)
+            & (xy[:, 1] >= ly0 - max_dist) & (xy[:, 1] <= ly1 + max_dist)
+        )
+        if not len(pt_idx):
+            return dist, along_s, cos_a
+    else:
+        pt_idx = np.arange(n_xy)
+    s = _arc(line)
+    ab = np.diff(line, axis=0)
+    segs_len = np.hypot(ab[:, 0], ab[:, 1])
+    valid = np.flatnonzero(segs_len >= 1e-6)
+    if max_dist is not None and len(valid):
+        va = line[valid]
+        vb = line[valid + 1]
+        sx0 = np.minimum(va[:, 0], vb[:, 0])
+        sx1 = np.maximum(va[:, 0], vb[:, 0])
+        sy0 = np.minimum(va[:, 1], vb[:, 1])
+        sy1 = np.maximum(va[:, 1], vb[:, 1])
+        keep_v = (sx1 >= x0 - max_dist) & (sx0 <= x1 + max_dist) & (sy1 >= y0 - max_dist) & (sy0 <= y1 + max_dist)
+        valid = valid[keep_v]
+    if not len(valid):
+        return dist, along_s, cos_a
     t_rail = np.gradient(xy, axis=0) if n_xy >= 2 else np.zeros_like(xy)
     t_rail_n = np.maximum(dnp.norm(t_rail, axis=1), 1e-9)
-    if n_xy and len(line) >= 2:
-        ab = np.diff(line, axis=0)
-        segs_len = np.hypot(ab[:, 0], ab[:, 1])
-        valid = np.flatnonzero(segs_len >= 1e-6)
-        if len(valid):
-            ax = line[valid, 0]
-            ay = line[valid, 1]
-            dx = ab[valid, 0]
-            dy = ab[valid, 1]
-            slens = segs_len[valid]
-            inv_l2 = 1.0 / (slens * slens)
-            ux = dx / slens
-            uy = dy / slens
-            sv = s[valid]
-            px = xy[:, 0:1]
-            py = xy[:, 1:2]
-            tx0 = t_rail[:, 0]
-            ty0 = t_rail[:, 1]
-            best_d2 = np.full(n_xy, np.inf)
-            for k in range(0, len(valid), 128):
-                axk, ayk = ax[k:k + 128], ay[k:k + 128]
-                dxk, dyk = dx[k:k + 128], dy[k:k + 128]
-                vx = px - axk
-                vy = py - ayk
-                t = np.clip((vx * dxk + vy * dyk) * inv_l2[k:k + 128], 0.0, 1.0)
-                ex = vx - t * dxk
-                ey = vy - t * dyk
-                d2 = ex * ex + ey * ey
-                j_min = np.argmin(d2, axis=1)
-                row_d2 = d2[np.arange(n_xy), j_min]
-                upd = row_d2 < best_d2
-                if upd.any():
-                    u_rows = np.flatnonzero(upd)
-                    j_u = j_min[u_rows]
-                    g_u = k + j_u
-                    t_u = t[u_rows, j_u]
-                    best_d2[u_rows] = row_d2[u_rows]
-                    along_s[u_rows] = sv[g_u] + t_u * slens[g_u]
-                    cos_a[u_rows] = np.abs(tx0[u_rows] * ux[g_u] + ty0[u_rows] * uy[g_u]) / t_rail_n[u_rows]
-            dist = np.sqrt(best_d2)
+    ax = line[valid, 0]
+    ay = line[valid, 1]
+    bx = line[valid + 1, 0]
+    by = line[valid + 1, 1]
+    dx = ab[valid, 0]
+    dy = ab[valid, 1]
+    slens = segs_len[valid]
+    inv_l2 = 1.0 / (slens * slens)
+    ux = dx / slens
+    uy = dy / slens
+    sv = s[valid]
+    tx0 = t_rail[:, 0]
+    ty0 = t_rail[:, 1]
+    best_d2 = np.full(n_xy, np.inf)
+    for k in range(0, len(valid), 128):
+        axk, ayk = ax[k:k + 128], ay[k:k + 128]
+        bxk, byk = bx[k:k + 128], by[k:k + 128]
+        if max_dist is not None:
+            cx0 = min(float(axk.min()), float(bxk.min())) - max_dist
+            cx1 = max(float(axk.max()), float(bxk.max())) + max_dist
+            cy0 = min(float(ayk.min()), float(byk.min())) - max_dist
+            cy1 = max(float(ayk.max()), float(byk.max())) + max_dist
+            sub = pt_idx[
+                (xy[pt_idx, 0] >= cx0) & (xy[pt_idx, 0] <= cx1)
+                & (xy[pt_idx, 1] >= cy0) & (xy[pt_idx, 1] <= cy1)
+            ]
+            if not len(sub):
+                continue
+        else:
+            sub = pt_idx
+        dxk, dyk = dx[k:k + 128], dy[k:k + 128]
+        px = xy[sub, 0:1]
+        py = xy[sub, 1:2]
+        vx = px - axk
+        vy = py - ayk
+        t = np.clip((vx * dxk + vy * dyk) * inv_l2[k:k + 128], 0.0, 1.0)
+        ex = vx - t * dxk
+        ey = vy - t * dyk
+        d2 = ex * ex + ey * ey
+        j_min = np.argmin(d2, axis=1)
+        row_d2 = d2[np.arange(len(sub)), j_min]
+        upd = row_d2 < best_d2[sub]
+        if upd.any():
+            u_loc = np.flatnonzero(upd)
+            u_rows = sub[u_loc]
+            j_u = j_min[u_loc]
+            g_u = k + j_u
+            t_u = t[u_loc, j_u]
+            best_d2[u_rows] = row_d2[u_loc]
+            along_s[u_rows] = sv[g_u] + t_u * slens[g_u]
+            cos_a[u_rows] = np.abs(tx0[u_rows] * ux[g_u] + ty0[u_rows] * uy[g_u]) / t_rail_n[u_rows]
+    dist[pt_idx] = np.sqrt(best_d2[pt_idx])
     return dist, along_s, cos_a
 
 
 def _shared_corridor_mask(xy, s_rail, rail_half, road_xy, road_hw):
-    dist, s_on, cos_a = _polyline_overlap(xy, road_xy)
+    dist, s_on, cos_a = _polyline_overlap(xy, road_xy, max_dist=float(road_hw) + float(rail_half) + SHARED_CORRIDOR_EXTRA_M + 0.5)
     par = (cos_a >= SHARED_CORRIDOR_COS) & (dist <= road_hw + rail_half + SHARED_CORRIDOR_EXTRA_M)
     if int(par.sum()) < 2:
         return None
@@ -2785,7 +2830,7 @@ def _bridge_context(frame, cells, box, reach, rails, ground, levels=None):
         for j, (r_xy, r_hw, r_lv, r_veh) in enumerate(road_bridges):
             if r_lv < lv_rail - 0.5:
                 if _box_pad_overlap(rb, rb_boxes[j], r_hw + rail_half + 1.0):
-                    dist, _, _ = _polyline_overlap(xy, r_xy)
+                    dist, _, _ = _polyline_overlap(xy, r_xy, max_dist=r_hw + rail_half + 1.0)
                     if (dist <= r_hw + rail_half + 0.5).any():
                         seed_idxs.add(j)
             elif r_veh and abs(r_lv - lv_rail) < 0.5:
@@ -2992,7 +3037,7 @@ def profile(rails, ground, underpasses=(), levels=None, context=None):
             for (r_xy, r_arc, r_hw, r_lv, r_veh, r_z), r_box in zip(road_decks, road_deck_boxes):
                 if r_lv < tier_lv - 0.5:
                     if _box_pad_overlap(rail_boxes[n], r_box, r_hw + rail_half + 1.0):
-                        dist, s_on, _ = _polyline_overlap(xy, r_xy)
+                        dist, s_on, _ = _polyline_overlap(xy, r_xy, max_dist=r_hw + rail_half + 1.0)
                         over = dist <= r_hw + rail_half + 0.5
                         if over.any():
                             z_r_at = dnp.interp(s_on[over], r_arc, r_z)
@@ -3007,7 +3052,7 @@ def profile(rails, ground, underpasses=(), levels=None, context=None):
                             shared_bridge.add(n)
             for l_xy, l_arc, l_hw, l_box, l_z in solved_rail_decks:
                 if _box_pad_overlap(rail_boxes[n], l_box, l_hw + rail_half + 1.0):
-                    dist, s_on, _ = _polyline_overlap(xy, l_xy)
+                    dist, s_on, _ = _polyline_overlap(xy, l_xy, max_dist=l_hw + rail_half + 1.0)
                     over = dist <= l_hw + rail_half + 0.5
                     if over.any():
                         z_l_at = dnp.interp(s_on[over], l_arc, l_z)

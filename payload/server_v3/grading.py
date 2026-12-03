@@ -15719,14 +15719,21 @@ def bridge_lifts(line, all_bridges, ground_lines, z_at, chain=None, rail_lines=(
     raw_ground = list(ground_lines)
     ground_lines = []
     orig_g_idx = []
+    g_boxes = []
     for gi_g, gl_g in enumerate(raw_ground):
         ga = np.asarray(gl_g, np.float64)[:, :2]
         if len(ga) < 2:
             continue
-        if float(ga[:, 0].max()) < gx0 or float(ga[:, 0].min()) > gx1 or float(ga[:, 1].max()) < gy0 or float(ga[:, 1].min()) > gy1:
+        gx_min, gx_max = float(ga[:, 0].min()), float(ga[:, 0].max())
+        if gx_max < gx0 or gx_min > gx1:
+            continue
+        gy_min, gy_max = float(ga[:, 1].min()), float(ga[:, 1].max())
+        if gy_max < gy0 or gy_min > gy1:
             continue
         ground_lines.append(gl_g)
         orig_g_idx.append(gi_g)
+        g_boxes.append((gx_min, gy_min, gx_max, gy_max))
+    g_box_arr = np.asarray(g_boxes, np.float64).reshape(-1, 4) if g_boxes else np.zeros((0, 4), np.float64)
     if classes is not None:
         classes = [classes[gi_g] if gi_g < len(classes) else None for gi_g in orig_g_idx]
     gends = np.array([[g[0][:2], g[-1][:2]] for g in ground_lines], np.float64).reshape(-1, 2) if ground_lines \
@@ -15810,15 +15817,41 @@ def bridge_lifts(line, all_bridges, ground_lines, z_at, chain=None, rail_lines=(
     # carriageway at the far abutment of its chain counted as a road under it and raised a residential bridge joined
     # to the chain 9.7 m, the trunk deck climbing 10 m in 20 m to it, US-24 near Buena Vista CO, 2026-10-27)
     more, more_z, more_rail = [], [], []
-    for part in (chain or ()):
-        part = np.asarray(part, np.float64)[:, :2]
+    chain_list = [np.asarray(part, np.float64)[:, :2] for part in (chain or ())]
+    cand_idx, cand_lines = [], []
+    for idx_p, part in enumerate(chain_list):
+        if len(part) >= 2 and len(ground_lines):
+            p_x0, p_y0 = float(part[:, 0].min()), float(part[:, 1].min())
+            p_x1, p_y1 = float(part[:, 0].max()), float(part[:, 1].max())
+            if bool(((g_box_arr[:, 2] >= p_x0 - gpad) & (g_box_arr[:, 0] <= p_x1 + gpad)
+                     & (g_box_arr[:, 3] >= p_y0 - gpad) & (g_box_arr[:, 1] <= p_y1 + gpad)).any()):
+                cand_idx.append(idx_p)
+                cand_lines.append(part)
+    got_by_idx = {}
+    if cand_lines:
+        if by is not None:
+            by_pg = [{} for _ in cand_lines]
+            for g, cs in enumerate(roadsmod._crossings_by(cand_lines, ground_lines)):
+                for c in cs:
+                    by_pg[int(c[0])].setdefault(g, []).append(c)
+            for ci, idx_p in enumerate(cand_idx):
+                sp = float(dnp.hypot(*np.diff(cand_lines[ci], axis=0).T).sum())
+                got_by_idx[idx_p] = [
+                    (c, ground_lines[g], g) for g, cs in by_pg[ci].items() for c in off_joint(cs, sp)
+                ]
+        else:
+            by_p = [[] for _ in cand_lines]
+            for c in tagged(cand_lines, ground_lines):
+                by_p[int(c[0])].append(c)
+            for ci, idx_p in enumerate(cand_idx):
+                sp = float(dnp.hypot(*np.diff(cand_lines[ci], axis=0).T).sum())
+                got_by_idx[idx_p] = [
+                    (c, None, c[3] if per else None) for c in off_joint(by_p[ci], sp)
+                ]
+    for idx_p, part in enumerate(chain_list):
         sp = float(dnp.hypot(*np.diff(part, axis=0).T).sum())
         pj = joined_ends(part)
-        if by is not None:
-            got = [(c, ground_lines[g], g) for g, cs in enumerate(roadsmod._crossings_by([part], ground_lines))
-                   for c in off_joint(cs, sp)]
-        else:
-            got = [(c, None, c[3] if per else None) for c in off_joint(tagged([part], ground_lines), sp)]
+        got = got_by_idx.get(idx_p, [])
         got = [(c, gl, g) for c, gl, g in got if (float(c[1]) >= APPROACH_MIN_CROSS_M or pj[0])
                and (float(c[1]) <= sp - APPROACH_MIN_CROSS_M or pj[1])]
         if per:
