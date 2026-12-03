@@ -6761,6 +6761,11 @@ def _deck_stacks(lines, levels, widths, step=STACK_SAMPLE_STEP_M, zs=None, pins=
             # was lifted 10 m over its twin, 2026-10-27). Same-level decks overlap within half-widths sum.
             if not same_lv:
                 reach -= 0.5 * min(float(widths[i]), float(widths[j]))
+            shared = [ei for ei in (0, -1) for ej in (0, -1) if dnp.hypot(*(pts[i][ei] - pts[j][ej])) < 0.5]
+            if same_lv and shared:
+                max_fork_dz = max(float(np.max(zs[i]) - np.min(zs[j])), float(np.max(zs[j]) - np.min(zs[i])))
+                if max_fork_dz < 3.5:
+                    continue
             qi_entry = q_cache.get(i)
             if qi_entry is None:
                 s = np.arange(0.0, arcs[i][-1], step)
@@ -6777,11 +6782,6 @@ def _deck_stacks(lines, levels, widths, step=STACK_SAMPLE_STEP_M, zs=None, pins=
             # falls back to the shared end at DECK_GRADE and lifted the upper part's end alone: a ramp of a higher
             # level started 2.2 m over the fork, a ledge across the lanes, I-83 in Baltimore 2026-10-21. None within
             # the distance it takes to fall away.)
-            shared = [ei for ei in (0, -1) for ej in (0, -1) if dnp.hypot(*(pts[i][ei] - pts[j][ej])) < 0.5]
-            if same_lv and shared:
-                max_fork_dz = max(float(np.max(zs[i]) - np.min(zs[j])), float(np.max(zs[j]) - np.min(zs[i])))
-                if max_fork_dz < 3.5:
-                    continue
             if same_lv:
                 if cross_by_pair is None:
                     cross_by_pair = {}
@@ -14297,6 +14297,21 @@ class TunnelProfiles(BridgeProfiles):
         hill_kinds = {}
         pre = {}
         solve_gl_index = _build_ground_end_index(ground)
+        portal_batch = []
+        portal_slices = {}
+        p_off = 0
+        for k in comp:
+            xy_k = np.asarray(pool[k][1], np.float64)
+            if len(xy_k) < 2 or k in underwater_floors:
+                continue
+            at_k = [e for e in (0, 1) if not np.isfinite(pins.get(k, (np.nan, np.nan))[e])]
+            if at_k:
+                pts_k = xy_k[[0, -1]][at_k]
+                portal_batch.append(pts_k)
+                portal_slices[k] = (p_off, p_off + len(at_k))
+                p_off += len(at_k)
+        portal_ge = (np.asarray(self._ends_ground(np.vstack(portal_batch)), np.float64)
+                     if portal_batch else np.zeros(0, np.float64))
         for k in comp:
             xy = np.asarray(pool[k][1], np.float64)
             if len(xy) < 2:
@@ -14311,7 +14326,8 @@ class TunnelProfiles(BridgeProfiles):
             at = [e for e in (0, 1) if underwater or not np.isfinite(pins.get(k, (np.nan, np.nan))[e])]
             ge = g[[0, -1]].copy()
             if at and not underwater:
-                ge[at] = np.asarray(self._ends_ground(xy[[0, -1]][at]), np.float64)
+                s0_p, s1_p = portal_slices[k]
+                ge[at] = portal_ge[s0_p:s1_p]
                 ge_orig = ge.copy()
                 for e in at:
                     pz_other = pins.get(k, (np.nan, np.nan))[1 - e]

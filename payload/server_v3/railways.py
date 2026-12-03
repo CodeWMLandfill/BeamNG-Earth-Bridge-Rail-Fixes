@@ -166,6 +166,7 @@ def point_ground(frame, elev, key=None):
                     memo.clear()
                 memo.put(np.ascontiguousarray(keys[miss]), np.ascontiguousarray(z, np.float64))
         return out
+    ground._memo_owner = getattr(elev, "__self__", elev)
     return ground
 
 
@@ -442,6 +443,7 @@ def grade_plans(frame, cells, box, elev, load=None):
                 memo.clear()
             memo.put(np.ascontiguousarray(keys[miss]), np.ascontiguousarray(z, np.float64))
         return out
+    ground._memo_owner = getattr(elev, "__self__", elev)
     pad = GRADE_HALF_M + 15.0
     out = []
     tunnels = tunnels + coarse_underpasses(frame, cells, box, rails, GRADE_REACH_M)
@@ -2760,9 +2762,10 @@ def _solve_road_bridge_components(frame, cells, road_bridges, seed_idxs, ground)
                    round(float(g[-1, 0]), 2), round(float(g[-1, 1]), 2)) for g in gl),
         )
         cached = None
+        memo_owner = getattr(ground, "_memo_owner", ground)
         try:
             with _ROAD_COMP_LOCK:
-                gmemo = _ROAD_COMP_MEMOS.get(ground)
+                gmemo = _ROAD_COMP_MEMOS.get(memo_owner)
                 if gmemo is not None:
                     cached = gmemo.get(ckey)
                     if cached is not None:
@@ -2795,10 +2798,10 @@ def _solve_road_bridge_components(frame, cells, road_bridges, seed_idxs, ground)
         if rb.complete:
             try:
                 with _ROAD_COMP_LOCK:
-                    gmemo = _ROAD_COMP_MEMOS.get(ground)
+                    gmemo = _ROAD_COMP_MEMOS.get(memo_owner)
                     if gmemo is None:
                         gmemo = OrderedDict()
-                        _ROAD_COMP_MEMOS[ground] = gmemo
+                        _ROAD_COMP_MEMOS[memo_owner] = gmemo
                     gmemo[ckey] = comp_tup
                     gmemo.move_to_end(ckey)
                     while len(gmemo) > _ROAD_COMP_MEMO_MAX:
