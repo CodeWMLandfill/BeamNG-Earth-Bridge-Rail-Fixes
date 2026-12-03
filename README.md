@@ -6,18 +6,18 @@ Fixes broken bridges, ramps, piers, divided highways, railway crossings, tunnel 
 
 ## Global Feature & Archetype Completion Metrics
 
-Global census snapshot and structural archetype verification across worldwide Overture Maps shards (`128 / 128` shards categorized, `100.0%`, snapshot at `2026-12-03T19:27:59Z`):
+Global census snapshot and structural archetype verification across worldwide Overture Maps shards (`128 / 128` shards categorized, `100.0%`, snapshot at `2026-12-03T20:27:06Z`):
 
 - **Global Shard Coverage:** `128 / 128` shards (`100.0%`) - **8,949,780** structures categorized worldwide
-- **Archetype Elimination Progress:** `216 / 2,615` structural archetypes cleared (`1` structures eliminated by archetype, `1,143,449` directly verified clean)
-- **Overall Feature Completion:** `1,143,450 / 8,949,780` (`12.78%`)
+- **Archetype Elimination Progress:** `216 / 2,615` structural archetypes cleared (`1` structures eliminated by archetype, `1,144,299` directly verified clean)
+- **Overall Feature Completion:** `1,144,300 / 8,949,780` (`12.79%`)
 
 | Category | Categorized | Verified Clean | Archetypes Cleared | Completion % |
 | --- | ---: | ---: | ---: | ---: |
-| Bridges | 5,838,328 | 438,038 | 60 / 1,244 | 7.50% |
-| Railways | 1,934,028 | 427,235 | 87 / 392 | 22.09% |
-| Tunnels | 1,177,424 | 278,176 | 69 / 979 | 23.63% |
-| **Combined Total** | **8,949,780** | **1,143,449** | **216 / 2,615** | **12.78%** |
+| Bridges | 5,838,328 | 438,256 | 60 / 1,244 | 7.51% |
+| Railways | 1,934,028 | 427,774 | 87 / 392 | 22.12% |
+| Tunnels | 1,177,424 | 278,269 | 69 / 979 | 23.63% |
+| **Combined Total** | **8,949,780** | **1,144,299** | **216 / 2,615** | **12.79%** |
 
 ## Before & After
 

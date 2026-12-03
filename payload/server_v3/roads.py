@@ -17353,6 +17353,52 @@ def _under_decks(xy, z, decks):
                                            *pack, float(WALL_DECK_OVER_M)), bool)
 
 
+def _on_same_level_decks(xy, z, decks, gap=0.0, skip=None):
+    """Which points xy (k, 2) at road heights z (k,) lie within gap of a non-tunnel bridge deck
+    at the road's own elevation (|z_deck - z| < WALL_DECK_OVER_M). Pure."""
+    xy = np.asarray(xy, np.float64).reshape(-1, 2)
+    z = np.asarray(z, np.float64)
+    if not len(xy) or not decks:
+        return np.zeros(len(xy), bool)
+    lo, hi = xy.min(0), xy.max(0)
+    a_list, b_list, az_list, bz_list, r_list = [], [], [], [], []
+    for ch in decks:
+        if not ch.get("deck") or ch.get("tunnel"):
+            continue
+        if skip is not None and ch.get("fid") == skip:
+            continue
+        pts = np.asarray(ch.get("n", ()), np.float64)
+        if pts.ndim != 2 or pts.shape[1] < 3 or len(pts) < 2:
+            continue
+        r = float(ch.get("w") or 0.0) / 2.0 + float(gap)
+        if r <= 0.0:
+            continue
+        if (pts[:, 0].max() + r < lo[0] or pts[:, 0].min() - r > hi[0]
+                or pts[:, 1].max() + r < lo[1] or pts[:, 1].min() - r > hi[1]):
+            continue
+        a_list.append(pts[:-1, :2])
+        b_list.append(pts[1:, :2])
+        az_list.append(pts[:-1, 2])
+        bz_list.append(pts[1:, 2])
+        r_list.append(np.full(len(pts) - 1, r, np.float64))
+    if not a_list:
+        return np.zeros(len(xy), bool)
+    a = np.concatenate(a_list)
+    b = np.concatenate(b_list)
+    az = np.concatenate(az_list)
+    bz = np.concatenate(bz_list)
+    reach = np.concatenate(r_list)
+    d = b - a
+    l2 = (d * d).sum(axis=1)
+    rel = xy[:, None, :] - a[None, :, :]
+    safe = np.maximum(l2, 1e-12)
+    t = np.where(l2 > 1e-12, np.clip((rel * d[None, :, :]).sum(axis=2) / safe[None, :], 0.0, 1.0), 0.0)
+    q = a[None, :, :] + t[:, :, None] * d[None, :, :]
+    dist = dnp.hypot(xy[:, None, 0] - q[:, :, 0], xy[:, None, 1] - q[:, :, 1])
+    zq = az[None, :] + t * (bz - az)[None, :]
+    return ((dist < reach[None, :]) & (np.abs(zq - z[:, None]) < WALL_DECK_OVER_M)).any(axis=1)
+
+
 _DECK_PACK = [(None, None)]     # [(the decks list, its packed arrays)]: one tile's walls ask with the same list
 
 
@@ -17533,11 +17579,14 @@ def _parapets(xy, z, out_n, rh, inside, steps, gs, others, own, decks, drop_m=No
         return []
     drop = (z[:, None] - gs[:, near]).max(axis=1) > (PARAPET_DROP_M if drop_m is None else drop_m)
     base = xy + out_n * (rh + PARAPET_OFF_M)
-    ok = drop & inside & ~_under_decks(base, z, decks) & ~_on_carriageways(base, others, 0.0)
+    ok = (drop & inside & ~_under_decks(base, z, decks)
+          & ~_on_carriageways(base, others, 0.0)
+          & ~_on_same_level_decks(base, z, decks, 0.0))
     # not across a road joining it (its junctions), nor where another road runs beside
     if ok.any():
         segs = others if isinstance(others, _Segs) else _Segs(others)
         ok &= ~segs.near(base, PARAPET_ROAD_GAP_M, skip=own)
+        ok &= ~_on_same_level_decks(base, z, decks, PARAPET_ROAD_GAP_M, skip=own)
     out, i = [], 0
     while i < len(ok):
         if not ok[i]:
@@ -17999,7 +18048,8 @@ def retaining_walls(frame, roads, elev, exact, decks=()):
             deck_ok = ~_under_decks(xy + out_n * core, z, decks)
         full = _wall_runs(gg - z) & deck_ok & ~bends
         # (no face standing on a carriageway: a hairpin's other leg, the same road, the Stelvio Pass 2026-10-21)
-        full &= ~_on_carriageways(xy + out_n * face[:, None], others, 0.0)
+        face_xy = xy + out_n * face[:, None]
+        full &= ~_on_carriageways(face_xy, others, 0.0) & ~_on_same_level_decks(face_xy, z, decks, 0.0)
         # (its ends lowered over WALL_TAPER_M toward the road, the whole wall's ends, not a tile edge's)
         taper = _taper(xy, full)
         cut = full & inside
