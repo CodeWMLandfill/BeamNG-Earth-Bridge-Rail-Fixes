@@ -5896,7 +5896,7 @@ def _twin_beside(entries, same_level=True, step=4.0):
     n = len(entries)
     if n < 2:
         return []
-    pts, arcs, tans, los, his = [], [], [], [], []
+    pts, arcs, tans, los, his, segs = [], [], [], [], [], []
     for ln, _w, _lv, _cls in entries:
         xy = np.asarray(ln, np.float64)[:, :2]
         pts.append(xy)
@@ -5905,6 +5905,7 @@ def _twin_beside(entries, same_level=True, step=4.0):
             tans.append(np.zeros((max(len(xy) - 1, 0), 2), np.float64))
             los.append(np.array([np.inf, np.inf]))
             his.append(np.array([-np.inf, -np.inf]))
+            segs.append(None)
             continue
         d = np.diff(xy, axis=0)
         ds = dnp.hypot(*d.T)
@@ -5912,6 +5913,7 @@ def _twin_beside(entries, same_level=True, step=4.0):
         tans.append(d / np.maximum(ds, 1e-9)[:, None])
         los.append(xy.min(0))
         his.append(xy.max(0))
+        segs.append(_prep_poly_segs(xy))
     pairs = []
     for i in range(n):
         if len(pts[i]) < 2 or float(arcs[i][-1]) < TWIN_OVERLAP_MIN_M:
@@ -5937,23 +5939,7 @@ def _twin_beside(entries, same_level=True, step=4.0):
         seg_i = np.clip(np.searchsorted(arcs[i], si, side="right") - 1, 0, len(tans[i]) - 1)
         ui = tans[i][seg_i]
         for j, reach in cand_js:
-            P = pts[j][:-1]
-            Q_end = pts[j][1:]
-            seg_lo = np.minimum(P, Q_end) - reach
-            seg_hi = np.maximum(P, Q_end) + reach
-            act = np.flatnonzero(~((seg_hi[:, 0] < los[i][0]) | (seg_lo[:, 0] > his[i][0])
-                                   | (seg_hi[:, 1] < los[i][1]) | (seg_lo[:, 1] > his[i][1])))
-            if not len(act):
-                continue
-            P_a = P[act]
-            ab = Q_end[act] - P_a
-            L2 = np.maximum((ab * ab).sum(1), 1e-12)
-            t = np.clip(((qi[:, None, :] - P_a[None]) * ab[None]).sum(2) / L2[None], 0.0, 1.0)
-            near = P_a[None] + t[..., None] * ab[None]
-            dist = dnp.hypot(*(qi[:, None, :] - near).transpose(2, 0, 1))
-            loc_j = np.argmin(dist, axis=1)
-            seg_j = act[loc_j]
-            dmin = dist[np.arange(len(qi)), loc_j]
+            dmin, seg_j, t_j = _nearest_poly_segs(qi, segs[j], reach, los[j], his[j])
             uj = tans[j][seg_j]
             cos = np.abs(ui[:, 0] * uj[:, 0] + ui[:, 1] * uj[:, 1])
             ok = (dmin <= reach) & (cos >= TWIN_PARALLEL_COS)
@@ -5961,12 +5947,14 @@ def _twin_beside(entries, same_level=True, step=4.0):
                 continue
             idx = np.flatnonzero(ok)
             span_i = float(si[idx[-1]] - si[idx[0]])
-            t_idx = t[idx, loc_j[idx]]
-            sj_at = arcs[j][seg_j[idx]] + t_idx * (arcs[j][seg_j[idx] + 1] - arcs[j][seg_j[idx]])
+            sj_idx = seg_j[idx]
+            t_idx = t_j[idx]
+            sj_at = arcs[j][sj_idx] + t_idx * (arcs[j][sj_idx + 1] - arcs[j][sj_idx])
             span_j = float(np.max(sj_at) - np.min(sj_at))
             if span_i < TWIN_OVERLAP_MIN_M or span_j < TWIN_OVERLAP_MIN_M:
                 continue
-            near_pt = near[idx, loc_j[idx]]
+            P_j, ab_j = segs[j][0], segs[j][1]
+            near_pt = P_j[sj_idx] + t_idx[:, None] * ab_j[sj_idx]
             off = (qi[idx, 0] - near_pt[:, 0]) * (-uj[idx, 1]) + (qi[idx, 1] - near_pt[:, 1]) * uj[idx, 0]
             drift = float(np.percentile(off, 90) - np.percentile(off, 10)) if len(off) >= 5 else float(np.ptp(off))
             if drift > TWIN_DRIFT_MAX_M:
@@ -14887,6 +14875,9 @@ class TunnelProfiles(BridgeProfiles):
         if not over_lines:
             return over_masks
         caps, pins = {}, {}
+        pending_cov = []
+        ghit_pts = []
+        ghit_off = 0
         for k in comp:
             if k not in floors:
                 continue
@@ -15015,22 +15006,33 @@ class TunnelProfiles(BridgeProfiles):
                 if g_hit.any() or (ov.any() and not br_open.any()):
                     cov_idx = np.flatnonzero(ov & ~br_open)
                     if len(cov_idx):
-                        z_cross = g[cov_idx].copy()
-                        if g_hit.any() and self.ends is not None:
-                            gi = np.flatnonzero(g_hit)
-                            ez = np.asarray(self._ends_ground(xy[gi]), np.float64)
-                            pos_in_cov = np.searchsorted(cov_idx, gi)
-                            z_cross[pos_in_cov] = np.minimum(z_cross[pos_in_cov], ez)
-                        for m_i, idx in enumerate(cov_idx):
-                            th_need = roadmesh.TUNNEL_H if (kinds[idx] == 2 and not chain_pins) else low_h
-                            zc = float(z_cross[m_i])
-                            if zc - floor_b[idx] < th_need + 0.05:
-                                cval = zc - (th_need + TUNNEL_SOIL_M)
-                                if cval < cap[idx]:
-                                    cap[idx] = cval
+                        gi = np.flatnonzero(g_hit) if (g_hit.any() and self.ends is not None) else None
+                        if gi is not None and len(gi):
+                            ghit_pts.append(xy[gi])
+                            sl_g = (ghit_off, ghit_off + len(gi))
+                            ghit_off += len(gi)
+                        else:
+                            sl_g = None
+                        pending_cov.append((cap, floor_b, kinds, low_h, g, cov_idx, gi, sl_g))
             caps[k] = cap
             pins[k] = pin
             over_masks[k] = br_open if n >= 2 else ov
+        if pending_cov:
+            all_ez = (np.asarray(self._ends_ground(np.vstack(ghit_pts)), np.float64)
+                      if ghit_pts else np.zeros(0, np.float64))
+            for cap, floor_b, kinds, low_h, g, cov_idx, gi, sl_g in pending_cov:
+                z_cross = g[cov_idx].copy()
+                if sl_g is not None:
+                    ez = all_ez[sl_g[0]:sl_g[1]]
+                    pos_in_cov = np.searchsorted(cov_idx, gi)
+                    z_cross[pos_in_cov] = np.minimum(z_cross[pos_in_cov], ez)
+                for m_i, idx in enumerate(cov_idx):
+                    th_need = roadmesh.TUNNEL_H if (kinds[idx] == 2 and not chain_pins) else low_h
+                    zc = float(z_cross[m_i])
+                    if zc - floor_b[idx] < th_need + 0.05:
+                        cval = zc - (th_need + TUNNEL_SOIL_M)
+                        if cval < cap[idx]:
+                            cap[idx] = cval
         if not any(len(caps[k]) and float((floors[k] - caps[k]).max()) > 1e-3 for k in caps):
             return over_masks
         node_fmin, node_cap = {}, {}
