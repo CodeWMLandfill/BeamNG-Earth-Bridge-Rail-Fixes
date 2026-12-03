@@ -5916,10 +5916,7 @@ def _twin_beside(entries, same_level=True, step=4.0):
         if len(pts[i]) < 2 or float(arcs[i][-1]) < TWIN_OVERLAP_MIN_M:
             continue
         wi, lvi, clsi = float(entries[i][1]), entries[i][2], entries[i][3]
-        si = np.arange(0.0, float(arcs[i][-1]) + 1e-9, step)
-        qi = np.c_[dnp.interp(si, arcs[i], pts[i][:, 0]), dnp.interp(si, arcs[i], pts[i][:, 1])]
-        seg_i = np.clip(np.searchsorted(arcs[i], si, side="right") - 1, 0, len(tans[i]) - 1)
-        ui = tans[i][seg_i]
+        cand_js = []
         for j in range(i + 1, n):
             if len(pts[j]) < 2 or float(arcs[j][-1]) < TWIN_OVERLAP_MIN_M:
                 continue
@@ -5931,14 +5928,31 @@ def _twin_beside(entries, same_level=True, step=4.0):
             reach = 0.5 * (wi + wj) + TWIN_TOUCH_M
             if (his[i] + reach < los[j]).any() or (his[j] + reach < los[i]).any():
                 continue
+            cand_js.append((j, reach))
+        if not cand_js:
+            continue
+        si = np.arange(0.0, float(arcs[i][-1]) + 1e-9, step)
+        qi = np.c_[dnp.interp(si, arcs[i], pts[i][:, 0]), dnp.interp(si, arcs[i], pts[i][:, 1])]
+        seg_i = np.clip(np.searchsorted(arcs[i], si, side="right") - 1, 0, len(tans[i]) - 1)
+        ui = tans[i][seg_i]
+        for j, reach in cand_js:
             P = pts[j][:-1]
-            ab = pts[j][1:] - P
+            Q_end = pts[j][1:]
+            seg_lo = np.minimum(P, Q_end) - reach
+            seg_hi = np.maximum(P, Q_end) + reach
+            act = np.flatnonzero(~((seg_hi[:, 0] < los[i][0]) | (seg_lo[:, 0] > his[i][0])
+                                   | (seg_hi[:, 1] < los[i][1]) | (seg_lo[:, 1] > his[i][1])))
+            if not len(act):
+                continue
+            P_a = P[act]
+            ab = Q_end[act] - P_a
             L2 = np.maximum((ab * ab).sum(1), 1e-12)
-            t = np.clip(((qi[:, None, :] - P[None]) * ab[None]).sum(2) / L2[None], 0.0, 1.0)
-            near = P[None] + t[..., None] * ab[None]
+            t = np.clip(((qi[:, None, :] - P_a[None]) * ab[None]).sum(2) / L2[None], 0.0, 1.0)
+            near = P_a[None] + t[..., None] * ab[None]
             dist = dnp.hypot(*(qi[:, None, :] - near).transpose(2, 0, 1))
-            seg_j = np.argmin(dist, axis=1)
-            dmin = dist[np.arange(len(qi)), seg_j]
+            loc_j = np.argmin(dist, axis=1)
+            seg_j = act[loc_j]
+            dmin = dist[np.arange(len(qi)), loc_j]
             uj = tans[j][seg_j]
             cos = np.abs(ui[:, 0] * uj[:, 0] + ui[:, 1] * uj[:, 1])
             ok = (dmin <= reach) & (cos >= TWIN_PARALLEL_COS)
@@ -5946,11 +5960,12 @@ def _twin_beside(entries, same_level=True, step=4.0):
                 continue
             idx = np.flatnonzero(ok)
             span_i = float(si[idx[-1]] - si[idx[0]])
-            sj_at = arcs[j][seg_j[idx]] + t[idx, seg_j[idx]] * (arcs[j][seg_j[idx] + 1] - arcs[j][seg_j[idx]])
+            t_idx = t[idx, loc_j[idx]]
+            sj_at = arcs[j][seg_j[idx]] + t_idx * (arcs[j][seg_j[idx] + 1] - arcs[j][seg_j[idx]])
             span_j = float(np.max(sj_at) - np.min(sj_at))
             if span_i < TWIN_OVERLAP_MIN_M or span_j < TWIN_OVERLAP_MIN_M:
                 continue
-            near_pt = near[idx, seg_j[idx]]
+            near_pt = near[idx, loc_j[idx]]
             off = (qi[idx, 0] - near_pt[:, 0]) * (-uj[idx, 1]) + (qi[idx, 1] - near_pt[:, 1]) * uj[idx, 0]
             drift = float(np.percentile(off, 90) - np.percentile(off, 10)) if len(off) >= 5 else float(np.ptp(off))
             if drift > TWIN_DRIFT_MAX_M:
@@ -10134,20 +10149,30 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
     offs_f = np.linspace(-0.5 * span_w, 0.5 * span_w, n_foot)
     rad_face = np.maximum(rad - 0.5 * roadmesh.PIER_T, 0.0) if len(A) else rad
 
-    def _pose_and_elev(sc):
+    _pose_memo = {}
+
+    def _pose_geom(sc):
         p = np.array([dnp.interp(sc, s, xy[:, 0]), dnp.interp(sc, s, xy[:, 1])])
         j = min(int(np.searchsorted(s, sc)), len(s) - 1)
         t = xy[j] - xy[max(j - 1, 0)]
         t = t / max(float(dnp.hypot(*t)), 1e-9)
         nrm = np.array([-t[1], t[0]])
         zt = float(dnp.interp(sc, s, z)) - under
-        g = float(ground_fn(p[None])[0])
+        return p, t, nrm, zt
+
+    wet_any = bool(wet_runs is not None and wet_runs[0].any())
+
+    def _finish_pose(sc, p, t, nrm, zt, g):
         if not np.isfinite(g) or zt - g < PIER_MIN_CLEAR:
             return None
         zb = g - roadmesh.FOOTING_M
-        if wet_runs is not None:
+        if wet_any:
             w, ss = wet_runs
-            k = int(np.argmin(np.abs(ss - sc)))
+            k = int(np.searchsorted(ss, sc))
+            if k >= len(ss):
+                k = len(ss) - 1
+            elif k > 0 and abs(float(ss[k - 1] - sc)) <= abs(float(ss[k] - sc)):
+                k -= 1
             if w[k]:
                 a = k
                 while a > 0 and w[a - 1]:
@@ -10160,12 +10185,44 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
                 zb = g - PIER_IN_WATER_M
         return p, t, nrm, zt, zb, g
 
+    def _prefetch_grid(grid_sc):
+        missing = []
+        for sc in grid_sc:
+            k_sc = round(float(sc), 6)
+            if k_sc not in _pose_memo:
+                missing.append((k_sc, float(sc), _pose_geom(float(sc))))
+        if not missing:
+            return
+        pts = np.vstack([geom[0] for _k, _sc, geom in missing])
+        gs = np.asarray(ground_fn(pts), np.float64).reshape(-1)
+        for (k_sc, sc_v, (p, t, nrm, zt)), g_v in zip(missing, gs):
+            _pose_memo[k_sc] = _finish_pose(sc_v, p, t, nrm, zt, float(g_v))
+
+    def _pose_and_elev(sc):
+        k_sc = round(float(sc), 6)
+        if k_sc in _pose_memo:
+            return _pose_memo[k_sc]
+        p, t, nrm, zt = _pose_geom(float(sc))
+        g = float(ground_fn(p[None])[0])
+        res = _finish_pose(float(sc), p, t, nrm, zt, g)
+        _pose_memo[k_sc] = res
+        return res
+
     def _try_full(sc):
         pe = _pose_and_elev(sc)
         if pe is None:
             return None
         p, t, nrm, zt, zb, _g = pe
         foot = p[None] + offs_f[:, None] * nrm[None]
+        if len(A):
+            fast.require(0, "points_near_segments")
+            if np.asarray(fast._ef.points_near_segments(foot, A, B, rad)).any():
+                return None
+            ht_min = roadmesh.PIER_T / 2.0
+            hn_min = (float(width) / 2.0 - 1.8 + roadmesh.PIER_COLUMN / 2.0) if width > roadmesh.PIER_BENT_W else (0.5 * pw)
+            dists_min, _ = _rect_ab_dists(A, B, p, t, nrm, ht_min, hn_min)
+            if (dists_min < raw_h + PIER_EDGE_CLEAR_M).any():
+                return None
         g_foot = np.asarray(ground_fn(foot), np.float64).reshape(-1)
         if not len(g_foot) or not np.isfinite(g_foot).all() or zt - float(np.max(g_foot)) < PIER_MIN_CLEAR:
             return None
@@ -10174,17 +10231,15 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
         ht_b = roadmesh.PIER_T / 2.0 + 0.5 * grow
         hn_b = (float(width) / 2.0 - 1.8 + roadmesh.PIER_COLUMN / 2.0) if width > roadmesh.PIER_BENT_W else (0.5 * pw + grow)
         if len(A):
-            fast.require(0, "points_near_segments")
-            if np.asarray(fast._ef.points_near_segments(foot, A, B, rad)).any():
-                return None
             h_pier = max(zt - float(np.min(g_foot)), 0.0)
             u_ext = max(0.5 * roadmesh.PIER_T + 0.30, 0.5 * roadmesh.PIER_T + roadmesh.PIER_TAPER * h_pier)
             foot_faces = np.vstack([foot - u_ext * t[None], foot + u_ext * t[None]])
             if np.asarray(fast._ef.points_near_segments(foot_faces, A, B, rad_face)).any():
                 return None
-            dists, _ = _rect_ab_dists(A, B, p, t, nrm, ht_b, hn_b)
-            if (dists < raw_h + PIER_EDGE_CLEAR_M).any():
-                return None
+            if grow > 0.0:
+                dists, _ = _rect_ab_dists(A, B, p, t, nrm, ht_b, hn_b)
+                if (dists < raw_h + PIER_EDGE_CLEAR_M).any():
+                    return None
         if has_obs:
             z_cap_bot = zt - roadmesh.PIER_CAP_H
             if _pier_hits_z_obs(obs, p, t, nrm, ht_b, hn_b, zb - 0.30, z_cap_bot + 0.30, zt,
@@ -10413,6 +10468,7 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
             hi_s = min(L - 0.28 * span, L * (i + 0.48) / n)
             if hi_s >= lo_s:
                 grid = np.arange(lo_s, hi_s + 0.25, 0.5)
+                _prefetch_grid(grid)
                 by_dist = sorted(grid.tolist(), key=lambda v: abs(v - target_s))
                 for sc in by_dist:
                     placed = _try_full(sc)
@@ -10452,6 +10508,7 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
                     continue
                 mid_s = 0.5 * (s_a + s_b)
                 grid = np.arange(lo_s, hi_s + 0.1, 0.5)
+                _prefetch_grid(grid)
                 by_dist = sorted(grid.tolist(), key=lambda v: abs(v - mid_s))
                 ins, ins_s = None, None
                 for sc in by_dist:
@@ -13192,23 +13249,33 @@ def _short_piece(s, gc, f, k, oc, fc, pinned):
     return _shallow_full_low(s, gc, f, k)
 
 
-def _ground_lines_near(xy, ground):
-    """The ground roads' lines of ground ({(fid, "g"): [lines]}) with an end within CHAIN_END_M of the line xy's box,
-    in the keys' order. Their ends are tested all at once: line by line, six small numpy calls each, a chain's 4,690
-    lines made this 17 % of a road tile in central Sydney (171 calls, 2026-11-15). Pure."""
+def _build_ground_end_index(ground):
+    """Pre-pack ground lines and their endpoint array once for repeated _ground_lines_near queries."""
     lines = [np.asarray(ln, np.float64).reshape(-1, 2) for gk, lns in sorted((ground or {}).items()) if gk[1] == "g"
              for ln in lns if len(ln) >= 2]
     if not lines:
-        return lines
-    lo, hi = xy.min(axis=0) - CHAIN_END_M, xy.max(axis=0) + CHAIN_END_M
+        return None
     ends = np.empty((len(lines), 2, 2), np.float64)
     for k, ln in enumerate(lines):
         ends[k, 0], ends[k, 1] = ln[0], ln[-1]
+    return lines, ends
+
+
+def _ground_lines_near(xy, ground, gl_index=None):
+    """The ground roads' lines of ground ({(fid, "g"): [lines]}) with an end within CHAIN_END_M of the line xy's box,
+    in the keys' order. Their ends are tested all at once: line by line, six small numpy calls each, a chain's 4,690
+    lines made this 17 % of a road tile in central Sydney (171 calls, 2026-11-15). Pure."""
+    if gl_index is None:
+        gl_index = _build_ground_end_index(ground)
+        if gl_index is None:
+            return []
+    lines, ends = gl_index
+    lo, hi = xy.min(axis=0) - CHAIN_END_M, xy.max(axis=0) + CHAIN_END_M
     near = ((ends >= lo) & (ends <= hi)).all(axis=2).any(axis=1)
     return [ln for ln, keep in zip(lines, near.tolist()) if keep]
 
 
-def tunnel_side_ground(xy, s, g, spec, gfn, ground=None):
+def tunnel_side_ground(xy, s, g, spec, gfn, ground=None, gl_index=None):
     """(left, right): the ground beside a tunnel line xy (k, 2; arc s, the ground over it g) as the burial reads it
     (tunnel_sections' sides), or None: not a road buried under flat ground (BURY_CLASSES, BURY_ON). Read with gfn(points
     (m, 2)) BURY_SIDE_M past the carriageway's edges and BURY_SIDE_N times every BURY_SIDE_STEP_M on: the nearest
@@ -13229,7 +13296,7 @@ def tunnel_side_ground(xy, s, g, spec, gfn, ground=None):
     step = nrm[:, None, :] * off[None, :, None]
     gl = np.asarray(gfn((xy[:, None, :] + step).reshape(-1, 2)), np.float64)
     gr = np.asarray(gfn((xy[:, None, :] - step).reshape(-1, 2)), np.float64)
-    lines = _ground_lines_near(xy, ground)
+    lines = _ground_lines_near(xy, ground, gl_index=gl_index)
     pts = np.concatenate(lines) if lines else np.zeros((0, 2))
     starts = np.r_[0, np.cumsum([len(ln) for ln in lines])].astype(np.int64)
     sl, sr = fast._ef.tunnel_side_ground(
@@ -13868,6 +13935,7 @@ class TunnelProfiles(BridgeProfiles):
         nk = _EndJoin(CHAIN_JOIN_M)     # (wider than the chain's own 0.5 m: Troms?'s roundabout pieces end ~1 m apart)
         ea, eb, starts, ss, gs, ends_xy = [], [], [0], [], [], {}
         sls, srs = [], []
+        pin_gl_index = _build_ground_end_index(ground)
         for k in keys:
             xy = np.asarray(pool[k][1], np.float64)[:, :2]
             a, b = nk(xy[0]), nk(xy[-1])
@@ -13877,7 +13945,7 @@ class TunnelProfiles(BridgeProfiles):
             eb.append(b)
             ss.append(np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy, axis=0).T))])
             gs.append(np.asarray(gfn(xy), np.float64))
-            sd = tunnel_side_ground(xy, ss[-1], gs[-1], pool[k][0], gfn, ground)
+            sd = tunnel_side_ground(xy, ss[-1], gs[-1], pool[k][0], gfn, ground, gl_index=pin_gl_index)
             sls.append(sd[0] if sd is not None else np.full(len(xy), np.nan))
             srs.append(sd[1] if sd is not None else np.full(len(xy), np.nan))
             starts.append(starts[-1] + len(xy))
@@ -14125,6 +14193,7 @@ class TunnelProfiles(BridgeProfiles):
         buried_parts = set()
         hill_kinds = {}
         pre = {}
+        solve_gl_index = _build_ground_end_index(ground)
         for k in comp:
             xy = np.asarray(pool[k][1], np.float64)
             if len(xy) < 2:
@@ -14188,7 +14257,7 @@ class TunnelProfiles(BridgeProfiles):
                                      np.where(cover_ground - floor >= TUNNEL_COVER - .02, 2, 0), np.asarray(kinds))
                 pre[k] = (xy, s, g, gc, floor, kinds, True, pinned, race_cap)
             else:
-                sides = tunnel_side_ground(xy, s, g_raw, pool[k][0], gfn, ground)
+                sides = tunnel_side_ground(xy, s, g_raw, pool[k][0], gfn, ground, gl_index=solve_gl_index)
                 fl = {}
                 floor, kinds = tunnel_sections(s, g, cover_g=gc, sides=sides, flags=fl,
                                                portals=(not pinned[0], not pinned[1]),

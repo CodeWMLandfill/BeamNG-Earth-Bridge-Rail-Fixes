@@ -12,12 +12,14 @@ around the tile). The ballast's sides go down past the ground, a low
 embankment on the flat and a tall one on a ramp. Short mapped road tunnels also create supported spans when the upper rail lacks a bridge tag.
 Where a road crosses at grade, the track stops either side of the
 carriageway (a level crossing: the road's own surface across it). Tunnels are left out. Pure given its inputs."""
+from collections import OrderedDict
 import inspect
 import logging
 import math
 import os
 import re
 import threading
+import weakref
 
 import numpy as np
 import fast
@@ -2571,6 +2573,11 @@ def _road_comp_water_reqs(frame, comp_lines, ground):
     return out
 
 
+_ROAD_COMP_LOCK = threading.Lock()
+_ROAD_COMP_MEMOS = weakref.WeakKeyDictionary()
+_ROAD_COMP_MEMO_MAX = 256
+
+
 def _solve_road_bridge_components(frame, cells, road_bridges, seed_idxs, ground):
     if not seed_idxs:
         return ()
@@ -2583,6 +2590,9 @@ def _solve_road_bridge_components(frame, cells, road_bridges, seed_idxs, ground)
     solved = []
     dp_params = inspect.signature(roads.deck_profile).parameters
     has_ground_roads = "ground_roads" in dp_params
+    lat0_r = round(float(getattr(frame, "lat0", 0.0)), 7)
+    lon0_r = round(float(getattr(frame, "lon0", 0.0)), 7)
+    clear_r = round(float(roads.DECK_ROAD_CLEAR), 4)
     for seed in sorted(seed_idxs):
         if seed in visited:
             continue
@@ -2608,22 +2618,60 @@ def _solve_road_bridge_components(frame, cells, road_bridges, seed_idxs, ground)
         comp_box = (float(all_pts[:, 0].min()), float(all_pts[:, 1].min()),
                     float(all_pts[:, 0].max()), float(all_pts[:, 1].max()))
         gl = [ln for ln, _hw in _all_road_crossings(frame, cells, comp_box, reach=50.0)]
-        rcr = roads._crossings(comp_lines, gl) if gl else []
-        r_reqs = []
-        if rcr:
-            gz = np.asarray(ground(np.array([pt for _, _, pt in rcr], np.float64)), np.float64).ravel()
-            r_reqs = [(pi, float(arc), float(z)) for (pi, arc, _pt), z in zip(rcr, gz)]
-        water = _road_comp_water_reqs(frame, comp_lines, ground)
-        pins = roads._ground_pins(comp_lines, gl) if gl else []
-        dp_kw = dict(clear=roads.DECK_ROAD_CLEAR, levels=comp_lvs,
-                     widths=[2.0 * hw for hw in comp_hws], pins=pins)
-        if has_ground_roads:
-            dp_kw["ground_roads"] = gl
-        zs = roads.deck_profile(comp_lines, ground, r_reqs + water, **dp_kw)
+        ckey = (
+            lat0_r, lon0_r, clear_r, has_ground_roads,
+            tuple((len(ln), ln.tobytes(), float(hw), float(lv), bool(veh))
+                  for ln, hw, lv, veh in zip(comp_lines, comp_hws, comp_lvs, comp_vehs)),
+            tuple((len(g), round(float(g[0, 0]), 2), round(float(g[0, 1]), 2),
+                   round(float(g[-1, 0]), 2), round(float(g[-1, 1]), 2)) for g in gl),
+        )
+        cached = None
+        try:
+            with _ROAD_COMP_LOCK:
+                gmemo = _ROAD_COMP_MEMOS.get(ground)
+                if gmemo is not None:
+                    cached = gmemo.get(ckey)
+                    if cached is not None:
+                        gmemo.move_to_end(ckey)
+        except TypeError:
+            gmemo = None
+        if cached is not None:
+            solved.extend(cached)
+            continue
+        import revisit
+        with revisit.scope() as rb:
+            rcr = roads._crossings(comp_lines, gl) if gl else []
+            r_reqs = []
+            if rcr:
+                gz = np.asarray(ground(np.array([pt for _, _, pt in rcr], np.float64)), np.float64).ravel()
+                r_reqs = [(pi, float(arc), float(z)) for (pi, arc, _pt), z in zip(rcr, gz)]
+            water = _road_comp_water_reqs(frame, comp_lines, ground)
+            pins = roads._ground_pins(comp_lines, gl) if gl else []
+            dp_kw = dict(clear=roads.DECK_ROAD_CLEAR, levels=comp_lvs,
+                         widths=[2.0 * hw for hw in comp_hws], pins=pins)
+            if has_ground_roads:
+                dp_kw["ground_roads"] = gl
+            zs = roads.deck_profile(comp_lines, ground, r_reqs + water, **dp_kw)
+        comp_res = []
         for ln, hw, lv, veh, z_arr in zip(comp_lines, comp_hws, comp_lvs, comp_vehs, zs):
             z_vec = np.asarray(z_arr, np.float64).ravel()
             if len(z_vec) == len(ln):
-                solved.append((ln, _arc(ln), hw, lv, veh, z_vec))
+                comp_res.append((ln, _arc(ln), hw, lv, veh, z_vec))
+        comp_tup = tuple(comp_res)
+        if rb.complete:
+            try:
+                with _ROAD_COMP_LOCK:
+                    gmemo = _ROAD_COMP_MEMOS.get(ground)
+                    if gmemo is None:
+                        gmemo = OrderedDict()
+                        _ROAD_COMP_MEMOS[ground] = gmemo
+                    gmemo[ckey] = comp_tup
+                    gmemo.move_to_end(ckey)
+                    while len(gmemo) > _ROAD_COMP_MEMO_MAX:
+                        gmemo.popitem(last=False)
+            except TypeError:
+                pass
+        solved.extend(comp_tup)
     return tuple(solved)
 
 
