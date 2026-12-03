@@ -83,13 +83,16 @@ def _crossings(T, R):
     sR = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(R, axis=0).T))]
     out = []
     lo, hi = T.min(axis=0), T.max(axis=0)
+    lo0, lo1, hi0, hi1 = float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])
     A = T[:-1]
     rv = T[1:] - A                          # (the tunnel's segments' vectors)
     r0, r1 = rv[:, 0], rv[:, 1]
     la_all = dnp.hypot(r0, r1)
     for j in range(len(R) - 1):
         p, q = R[j], R[j + 1]
-        if (np.minimum(p, q) > hi).any() or (np.maximum(p, q) < lo).any():
+        px, py = float(p[0]), float(p[1])
+        qx, qy = float(q[0]), float(q[1])
+        if (px > hi0 and qx > hi0) or (px < lo0 and qx < lo0) or (py > hi1 and qy > hi1) or (py < lo1 and qy < lo1):
             continue
         d = q - p
         den = r0 * d[1] - r1 * d[0]
@@ -175,8 +178,10 @@ def lids_of(tunnels, roads, z_at, walk_roads=()):
     if not tunnels or (not roads and not walk_roads):
         return []
     lid_min_clear = max(float(TUNNEL_OPEN_COVER), float(TUNNEL_SOIL_M) + LID_ARCH_CLEAR_M)
-    road_boxes = [(R, rhw, R.min(axis=0), R.max(axis=0)) for R, rhw in roads if len(R) >= 2]
-    walk_boxes = [(R, rhw, R.min(axis=0), R.max(axis=0)) for R, rhw in walk_roads if len(R) >= 2]
+    road_boxes = [(R, rhw, float(R[:, 0].min()), float(R[:, 1].min()), float(R[:, 0].max()), float(R[:, 1].max()))
+                  for R, rhw in roads if len(R) >= 2]
+    walk_boxes = [(R, rhw, float(R[:, 0].min()), float(R[:, 1].min()), float(R[:, 0].max()), float(R[:, 1].max()))
+                  for R, rhw in walk_roads if len(R) >= 2]
     if not road_boxes and not walk_boxes:
         return []
     out = []
@@ -184,22 +189,18 @@ def lids_of(tunnels, roads, z_at, walk_roads=()):
         T, sT = _resample(T0, TUNNEL_STEP_M)
         if len(T) < 3:
             continue
-        tb_lo, tb_hi = T.min(axis=0) - LID_REACH_M, T.max(axis=0) + LID_REACH_M
-        t_lo, t_hi = T.min(axis=0), T.max(axis=0)
+        tx0, ty0 = float(T[:, 0].min()), float(T[:, 1].min())
+        tx1, ty1 = float(T[:, 0].max()), float(T[:, 1].max())
         candidates = []
-        for R, rhw, r_lo, r_hi in road_boxes:
-            if (r_lo > tb_hi).any() or (r_hi < tb_lo).any():
-                continue
-            if (r_lo > t_hi).any() or (r_hi < t_lo).any():
+        for R, rhw, rx0, ry0, rx1, ry1 in road_boxes:
+            if rx0 > tx1 or rx1 < tx0 or ry0 > ty1 or ry1 < ty0:
                 continue
             for s_t, s_r, sin in _crossings(T, R):
                 if sin >= TUNNEL_ROAD_MIN_SIN:
                     candidates.append((R, rhw, s_t, s_r, sin))
         walk_candidates = []
-        for R, rhw, r_lo, r_hi in walk_boxes:
-            if (r_lo > tb_hi).any() or (r_hi < tb_lo).any():
-                continue
-            if (r_lo > t_hi).any() or (r_hi < t_lo).any():
+        for R, rhw, rx0, ry0, rx1, ry1 in walk_boxes:
+            if rx0 > tx1 or rx1 < tx0 or ry0 > ty1 or ry1 < ty0:
                 continue
             for s_t, s_r, sin in _crossings(T, R):
                 if sin >= TUNNEL_ROAD_MIN_SIN:
@@ -393,10 +394,21 @@ class Lids:
             r = np.asarray(ring, np.float64)
             return np.c_[(r[:, 0] - lo0) * k, (r[:, 1] - la0) * M_LAT]
         ts = roadsmod.tunnel_specs(feats)
-        tunnels = [(xy(r), ts[i].width / 2) for i in range(len(feats)) if ts[i] is not None
-                   for r in roadsmod.tunnel_parts(feats, i) if len(r) >= 2]
-        if not tunnels:
+        raw_tunnels = [
+            (r, ts[i].width / 2)
+            for i in range(len(feats))
+            if ts[i] is not None
+            for r in roadsmod.tunnel_parts(feats, i)
+            if len(r) >= 2
+        ]
+        if not raw_tunnels:
             return la0, lo0, []
+        tunnels = [(xy(r), thw) for r, thw in raw_tunnels]
+        t_all = np.vstack([np.asarray(r, np.float64)[:, :2] for r, _ in raw_tunnels])
+        eps_lat = 10.0 / M_LAT
+        eps_lon = 10.0 / max(0.05, k)
+        tlon0, tlat0 = float(t_all[:, 0].min()) - eps_lon, float(t_all[:, 1].min()) - eps_lat
+        tlon1, tlat1 = float(t_all[:, 0].max()) + eps_lon, float(t_all[:, 1].max()) + eps_lat
         pad_lat = (LID_REACH_M + 20.0) / M_LAT
         pad_lon = (LID_REACH_M + 20.0) / max(0.05, k)
         try:
@@ -419,12 +431,26 @@ class Lids:
             rs = roadsmod.road_specs(nf)
             cls = nf.attrs.get("class")
             sub = nf.attrs.get("subtype")
+            po = getattr(nf, "part_off", None)
+            ro = getattr(nf, "ring_off", None)
+            co = getattr(nf, "coord_off", None)
+            ll = getattr(nf, "lonlat", None)
+            has_bbox = po is not None and ro is not None and co is not None and ll is not None
             for i in range(len(nf)):
                 c_name = str(cls[i]) if cls is not None else ""
                 is_walk = c_name in SADDLE_WALK_CLASSES and (sub is None or str(sub[i]) == "road")
                 is_motor = rs[i] is not None and c_name not in NOT_MOTOR
                 if not is_motor and not is_walk:
                     continue
+                if has_bbox:
+                    c0 = int(co[int(ro[int(po[i])])])
+                    c1 = int(co[int(ro[int(po[i]) + 1])])
+                    if c1 <= c0:
+                        continue
+                    pts_ll = ll[c0:c1]
+                    if (float(pts_ll[:, 0].max()) < tlon0 or float(pts_ll[:, 0].min()) > tlon1
+                            or float(pts_ll[:, 1].max()) < tlat0 or float(pts_ll[:, 1].min()) > tlat1):
+                        continue
                 hw_i = float(rs[i].width) / 2.0 if rs[i] is not None else 1.5
                 fid = str(nf.ids[i])
                 for r in roadsmod.ground_parts(nf, i):

@@ -479,7 +479,12 @@ def _box_hits(fb, box, mask=None):
 
 def _is(col, values):
     """(n,) bool: str(col[i]) in values."""
-    return np.isin(np.asarray(col).astype(str), list(values))
+    arr = np.asarray(col)
+    vals = frozenset(values)
+    return np.fromiter(
+        ((x if type(x) is str else str(x)) in vals for x in arr.tolist()),
+        dtype=bool, count=len(arr),
+    )
 
 
 def _match_bridge_levels(frame, cells, rails):
@@ -1017,14 +1022,20 @@ def flat_rail_crossing(frame, bridge_xy, road_xy, at, elev=None, min_clear=None,
         return False
     if not np.all(np.isfinite(z)):
         return False
-    sb = _arc(b)
-    L = max(float(sb[-1]), 1e-9)
     if arc_b is None:
+        sb = _arc(b)
+        L = max(float(sb[-1]), 1e-9)
         hits = _seg_hits(b, road_xy)
         arc_b = hits[0] if hits else 0.5 * L
+    else:
+        db = np.diff(b, axis=0)
+        L = max(float(np.hypot(db[:, 0], db[:, 1]).sum()), 1e-9)
     corridor = np.clip([arc_b - roads.DECK_CLEAR_REACH_M, arc_b + roads.DECK_CLEAR_REACH_M], 0.0, L)
     deck = float(np.min(z[-2] + (z[-1] - z[-2]) * corridor / L))
-    return bool(deck < float(np.median(z[:-2])) + min_clear)
+    vals = np.sort(z[:-2])
+    nh = len(vals)
+    med = float(vals[nh >> 1]) if (nh & 1) else 0.5 * float(vals[(nh >> 1) - 1] + vals[nh >> 1])
+    return bool(deck < med + min_clear)
 
 
 def _coarse_here(frame, box):
@@ -1068,25 +1079,35 @@ def _point_to_poly_dist(pts, poly):
     """Minimum Euclidean distance from each point in pts (m, 2) to polyline poly (k, 2). Pure."""
     pts = np.asarray(pts, np.float64)[:, :2]
     poly = np.asarray(poly, np.float64)[:, :2]
-    if len(poly) < 2 or not len(pts):
-        return np.full(len(pts), np.inf)
-    p0, p1 = pts.min(0), pts.max(0)
-    a, b = poly[:-1], poly[1:]
+    n_pts = len(pts)
+    if len(poly) < 2 or not n_pts:
+        return np.full(n_pts, np.inf)
+    p0x, p0y = float(pts[:, 0].min()), float(pts[:, 1].min())
+    p1x, p1y = float(pts[:, 0].max()), float(pts[:, 1].max())
+    ax, ay = poly[:-1, 0], poly[:-1, 1]
+    bx, by = poly[1:, 0], poly[1:, 1]
     pad = 100.0
-    keep = ((np.maximum(a[:, 0], b[:, 0]) >= p0[0] - pad) & (np.minimum(a[:, 0], b[:, 0]) <= p1[0] + pad)
-            & (np.maximum(a[:, 1], b[:, 1]) >= p0[1] - pad) & (np.minimum(a[:, 1], b[:, 1]) <= p1[1] + pad))
+    keep = ((np.maximum(ax, bx) >= p0x - pad) & (np.minimum(ax, bx) <= p1x + pad)
+            & (np.maximum(ay, by) >= p0y - pad) & (np.minimum(ay, by) <= p1y + pad))
     if not keep.any():
-        return np.full(len(pts), np.inf)
-    a, d = a[keep], b[keep] - a[keep]
-    l2 = np.maximum((d * d).sum(1), 1e-12)
-    best = np.full(len(pts), np.inf)
-    for k in range(0, len(a), 256):
-        ak, dk, lk = a[k:k + 256], d[k:k + 256], l2[k:k + 256]
-        diff = pts[:, None, :] - ak[None, :, :]
-        t = np.clip((diff * dk[None, :, :]).sum(2) / lk[None, :], 0.0, 1.0)
-        proj = ak[None, :, :] + t[:, :, None] * dk[None, :, :]
-        best = np.minimum(best, dnp.norm(pts[:, None, :] - proj, axis=2).min(1))
-    return best
+        return np.full(n_pts, np.inf)
+    ax, ay = ax[keep], ay[keep]
+    dx, dy = bx[keep] - ax, by[keep] - ay
+    l2 = np.maximum(dx * dx + dy * dy, 1e-12)
+    px, py = pts[:, 0:1], pts[:, 1:2]
+    best2 = np.full(n_pts, np.inf)
+    for k in range(0, len(ax), 256):
+        axk, ayk = ax[k:k + 256], ay[k:k + 256]
+        dxk, dyk = dx[k:k + 256], dy[k:k + 256]
+        l2k = l2[k:k + 256]
+        vx = px - axk
+        vy = py - ayk
+        t = np.clip((vx * dxk + vy * dyk) / l2k, 0.0, 1.0)
+        ex = vx - t * dxk
+        ey = vy - t * dyk
+        d2 = ex * ex + ey * ey
+        best2 = np.minimum(best2, d2.min(axis=1))
+    return np.sqrt(best2)
 
 
 def _coarse_underpasses_single(frame, cells, box, rails, reach=REACH_M, elev=None, ground=None):
@@ -1145,30 +1166,56 @@ def _coarse_underpasses_single(frame, cells, box, rails, reach=REACH_M, elev=Non
         cand_b = np.flatnonzero((b_boxes[:, 2] >= rbox[0]) & (b_boxes[:, 0] <= rbox[2])
                                 & (b_boxes[:, 3] >= rbox[1]) & (b_boxes[:, 1] <= rbox[3]))
         if len(cand_b):
-            ss_all = np.linspace(0.0, L, max(2, int(np.ceil(L / STEP_M)) + 1))
-            pts_all = np.c_[dnp.interp(ss_all, sl, line[:, 0]), dnp.interp(ss_all, sl, line[:, 1])]
             overlap_lim = DECK_HALF_M + half + 0.5
+            lx0 = np.minimum(line[:-1, 0], line[1:, 0])
+            lx1 = np.maximum(line[:-1, 0], line[1:, 0])
+            ly0 = np.minimum(line[:-1, 1], line[1:, 1])
+            ly1 = np.maximum(line[:-1, 1], line[1:, 1])
+            hit_bs = []
             for b_idx in cand_b:
-                dist = _point_to_poly_dist(pts_all, bridges[int(b_idx)])
-                over = dist <= overlap_lim
-                if not over.any():
-                    continue
-                cuts = np.flatnonzero(np.diff(np.concatenate(([False], over, [False]))))
-                for i0, i1 in zip(cuts[::2], cuts[1::2]):
-                    s0, s1 = float(ss_all[i0]), float(ss_all[i1 - 1])
-                    if not coarse:
-                        stations = np.linspace(s0, s1, max(1, int(np.ceil((s1 - s0) / 24.0)) + 1))
-                        ok = False
-                        for sc in stations:
-                            pt = np.array([dnp.interp(sc, sl, line[:, 0]), dnp.interp(sc, sl, line[:, 1])])
-                            arc_b = _seg_arc(bridges[int(b_idx)], pt)
-                            if flat_rail_crossing(frame, bridges[int(b_idx)], line, float(sc), elev=elev,
-                                                  min_clear=min_clear, arc_b=float(arc_b)):
-                                ok = True
-                                break
-                        if not ok:
+                bi_i = int(b_idx)
+                bb = b_boxes[bi_i]
+                if ((lx1 >= bb[0] - overlap_lim) & (lx0 <= bb[2] + overlap_lim)
+                        & (ly1 >= bb[1] - overlap_lim) & (ly0 <= bb[3] + overlap_lim)).any():
+                    hit_bs.append(bi_i)
+            if hit_bs:
+                ss_all = np.linspace(0.0, L, max(2, int(np.ceil(L / STEP_M)) + 1))
+                pts_all = np.c_[dnp.interp(ss_all, sl, line[:, 0]), dnp.interp(ss_all, sl, line[:, 1])]
+                pts_x, pts_y = pts_all[:, 0], pts_all[:, 1]
+                for bi_i in hit_bs:
+                    bb = b_boxes[bi_i]
+                    in_b = ((pts_x >= bb[0] - overlap_lim) & (pts_x <= bb[2] + overlap_lim)
+                            & (pts_y >= bb[1] - overlap_lim) & (pts_y <= bb[3] + overlap_lim))
+                    if not in_b.any():
+                        continue
+                    dist = _point_to_poly_dist(pts_all[in_b], bridges[bi_i])
+                    sub_over = dist <= overlap_lim
+                    if not sub_over.any():
+                        continue
+                    over = np.zeros(len(pts_all), dtype=bool)
+                    over[in_b] = sub_over
+                    cuts = np.flatnonzero(np.diff(np.concatenate(([False], over, [False]))))
+                    for i0, i1 in zip(cuts[::2], cuts[1::2]):
+                        s0, s1 = float(ss_all[i0]), float(ss_all[i1 - 1])
+                        cand0, cand1 = max(0.0, s0 - COARSE_PIECE_M), min(L, s1 + COARSE_PIECE_M)
+                        if any(a0 <= cand0 and cand1 <= a1 for a0, a1 in spans):
                             continue
-                    spans.append((max(0.0, s0 - COARSE_PIECE_M), min(L, s1 + COARSE_PIECE_M)))
+                        if not coarse:
+                            stations = np.linspace(s0, s1, max(1, int(np.ceil((s1 - s0) / 24.0)) + 1))
+                            st_x = dnp.interp(stations, sl, line[:, 0])
+                            st_y = dnp.interp(stations, sl, line[:, 1])
+                            ok = False
+                            b_cur = bridges[bi_i]
+                            for k_sc, sc in enumerate(stations):
+                                pt = np.array([float(st_x[k_sc]), float(st_y[k_sc])])
+                                arc_b = _seg_arc(b_cur, pt)
+                                if flat_rail_crossing(frame, b_cur, line, float(sc), elev=elev,
+                                                      min_clear=min_clear, arc_b=float(arc_b)):
+                                    ok = True
+                                    break
+                            if not ok:
+                                continue
+                        spans.append((cand0, cand1))
         if not spans:
             continue
         spans.sort()
@@ -1270,12 +1317,12 @@ def _underpass_masks(rails, line, half, margin, boxes=None, min_sin=UNDERPASS_MI
             candidates.append(masks[n])
             dists.append(None)
             continue
-        tangent = np.gradient(xy, axis=0)
-        cross = np.abs(tangent[:, 0] * direction[1] - tangent[:, 1] * direction[0])
-        cross /= np.maximum(dnp.norm(tangent, axis=1) * float(dnp.hypot(*direction)), 1e-9)
         distance, _ = _underpass_distance(xy, line)
         covered = distance <= pad
-        if min_sin > 0.0:
+        if min_sin > 0.0 and covered.any():
+            tangent = np.gradient(xy, axis=0)
+            cross = np.abs(tangent[:, 0] * direction[1] - tangent[:, 1] * direction[0])
+            cross /= np.maximum(dnp.norm(tangent, axis=1) * float(dnp.hypot(*direction)), 1e-9)
             covered &= cross > min_sin
         candidates.append(covered)
         dists.append(distance)

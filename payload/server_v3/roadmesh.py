@@ -3383,6 +3383,9 @@ def _trim_parallel_deck_over_ground(rb, ground=()):
             if not active.any():
                 continue
             req_clear = hw_g + TRIM_GAP_M
+            s_d = np.r_[0.0, np.cumsum(ld)]
+            pushed_rows = []
+            saved_rows = {}
             for i in np.flatnonzero(active).tolist():
                 p_ref = proj[i, si[i]]
                 ul = u_lat_g[i]
@@ -3393,13 +3396,30 @@ def _trim_parallel_deck_over_ground(rb, ground=()):
                 if lat_l < req_clear and lat_r > lat_l + 0.5:
                     push = min(req_clear - lat_l, 0.85 * w_row, lat_r - lat_l - 0.5)
                     if push > 1e-4:
+                        saved_rows[i] = (l_cur[i].copy(), r_cur[i].copy(), changed)
                         l_cur[i] = l_cur[i] + ul * (sgn * push)
+                        pushed_rows.append(i)
                         changed = True
                 elif lat_r < req_clear and lat_l > lat_r + 0.5:
                     push = min(req_clear - lat_r, 0.85 * w_row, lat_l - lat_r - 0.5)
                     if push > 1e-4:
+                        saved_rows[i] = (l_cur[i].copy(), r_cur[i].copy(), changed)
                         r_cur[i] = r_cur[i] + ul * (sgn * push)
+                        pushed_rows.append(i)
                         changed = True
+            # Revert isolated 1-2 row interior deck bites bounded by untrimmed rows on both sides.
+            k_pr = 0
+            while k_pr < len(pushed_rows):
+                k_end = k_pr
+                while k_end + 1 < len(pushed_rows) and pushed_rows[k_end + 1] == pushed_rows[k_end] + 1:
+                    k_end += 1
+                i0, i1 = pushed_rows[k_pr], pushed_rows[k_end]
+                if i0 > 0 and i1 < len(mid_d) - 1 and (i1 - i0 + 1) <= 2 and float(s_d[i1 + 1] - s_d[max(0, i0 - 1)]) < 10.0:
+                    for i_rev in range(i0, i1 + 1):
+                        l_cur[i_rev], r_cur[i_rev] = saved_rows[i_rev][0], saved_rows[i_rev][1]
+                    if not saved_rows[i0][2] and len(pushed_rows) == (i1 - i0 + 1):
+                        changed = False
+                k_pr = k_end + 1
         if changed and c.get("fid") is not None:
             trimmed.add(c.get("fid"))
         out.append(((l_cur, r_cur, v, m, layer, fz) if changed else (left, right, v, m, layer, fz), c))

@@ -685,12 +685,18 @@ def _cross_level_ranges(feats, idx):
     away = {homes[i] for i in idx if homes[i] != me[0]}
     cross_cells = {}
     try:
-        c_me = mapcells.parse(me[0])
+        cell_geom = feats.__dict__.get("_bnge_cell_geom")
+        if cell_geom is None:
+            c_me = mapcells.parse(me[0])
+            w, s, e, n = c_me.bounds()
+            adj = tuple((str(nb), nb.bounds()) for nb in c_me.neighbours())
+            cell_geom = (w, s, e, n, adj)
+            feats.__dict__["_bnge_cell_geom"] = cell_geom
+        else:
+            w, s, e, n, adj = cell_geom
     except Exception:
-        c_me = None
-    if c_me is not None:
-        w, s, e, n = c_me.bounds()
-        adj = [(str(nb), nb.bounds()) for nb in c_me.neighbours()]
+        cell_geom = None
+    if cell_geom is not None:
         po, ro, co = feats.part_off, feats.ring_off, feats.coord_off
         ll = np.asarray(feats.lonlat, np.float64)
         pad = 1e-4
@@ -7221,8 +7227,14 @@ def _curve_try(s, want, cap, z0, zL, g0, gL, step, L, K, iters, design_grade=Non
         W = float(np.clip(K * A, max(wmin, kmin * A), max(wmin, 0.8 * L)))
         n = max(int(round(W / step)) | 1, 1)
         r = n // 2
-        ext = np.r_[z0 - g0 * step * np.arange(r, 0, -1), hull, zL + gL * step * np.arange(1, r + 1)]
-        sm = dnp.convolve(ext, np.ones(n) / n, mode="valid") if r else hull.copy()
+        if r:
+            ext = np.r_[z0 - g0 * step * np.arange(r, 0, -1), hull, zL + gL * step * np.arange(1, r + 1)]
+            cs = np.empty(len(ext) + 1, dtype=np.float64)
+            cs[0] = 0.0
+            np.cumsum(ext - z0, dtype=np.float64, out=cs[1:])
+            sm = z0 + (cs[n:] - cs[:-n]) * (1.0 / n)
+        else:
+            sm = hull.copy()
         sm = sm + (z0 - sm[0]) + ((zL - sm[-1]) - (z0 - sm[0])) * (s / max(L, 1e-9))
         z = sm
         short = want - z
@@ -10258,7 +10270,11 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
         col_r = roadmesh.PIER_COLUMN / 2.0 + 0.40
         cap_half = max(float(width) / 2.0 + roadmesh.PARAPET_W, pw / 2.0)
         cands = []
-        for m in range(len(A)):
+        ua = (A[:, 0] - p[0]) * t[0] + (A[:, 1] - p[1]) * t[1]
+        ub = (B[:, 0] - p[0]) * t[0] + (B[:, 1] - p[1]) * t[1]
+        lim_u = raw_h + col_r
+        cand_mask = ~((np.maximum(ua, ub) < -lim_u) | (np.minimum(ua, ub) > lim_u))
+        for m in np.flatnonzero(cand_mask).tolist():
             seg = np.array([A[m], B[m]], np.float64)
             hw = float(raw_h[m])
             v_res = _deck_portal_v_span(seg, p, t, nrm, hw, col_r, return_segs=True)
@@ -10807,9 +10823,16 @@ AT_GRADE_TRIM_SUNKEN_M = 1.5    # m: terrain/crossing dip below abutment ground 
 def _near_ground_road(p, gl, tol):
     """True when any ground-road polyline in gl passes within tol m of 2D point p."""
     p_arr = np.asarray(p, np.float64).reshape(1, 2)
+    px, py = float(p_arr[0, 0]), float(p_arr[0, 1])
+    tol_f = float(tol)
     for g in gl:
         pts = np.asarray(g, np.float64)[:, :2]
-        if len(pts) >= 2 and float(_seg_dist(p_arr, pts[:-1], pts[1:]).min()) <= tol:
+        if len(pts) < 2:
+            continue
+        if (float(pts[:, 0].max()) < px - tol_f or float(pts[:, 0].min()) > px + tol_f
+                or float(pts[:, 1].max()) < py - tol_f or float(pts[:, 1].min()) > py + tol_f):
+            continue
+        if float(_seg_dist(p_arr, pts[:-1], pts[1:]).min()) <= tol_f:
             return True
     return False
 
@@ -12897,12 +12920,13 @@ class BridgeProfiles:
         tp = self._tunnel_profiles()
         obs = []
         try:
-            for _fid, sp, txy, tz, _lon in tp.open_parts(cells_feats, box):
+            open_pts, closed_pts = tp.both_parts(cells_feats, box)
+            for _fid, sp, txy, tz, _lon in open_pts:
                 t2 = np.asarray(txy, np.float64)[:, :2]
                 z2 = np.asarray(tz, np.float64)
                 if len(t2) >= 2 and len(z2) == len(t2) and np.isfinite(z2).all():
                     obs.append((t2, 0.5 * float(sp.width), z2, "tunnel", 4.5))
-            for fid, sp, txy, tz, _lon in tp.parts(cells_feats, box):
+            for fid, sp, txy, tz, _lon in closed_pts:
                 t2 = np.asarray(txy, np.float64)[:, :2]
                 z2 = np.asarray(tz, np.float64)
                 if len(t2) >= 2 and len(z2) == len(t2) and np.isfinite(z2).all():
@@ -13742,7 +13766,12 @@ class TunnelProfiles(BridgeProfiles):
                 cands.extend(self._cell_twin_bridges(ck))
         q_pts = []
         d_lo = max(hw_a + 1.0, 2.5)
+        r_max = hw_a + 25.0
+        px_f, py_f = float(p[0]), float(p[1])
         for ln, hw_b in cands:
+            if (float(ln[:, 0].max()) < px_f - r_max or float(ln[:, 0].min()) > px_f + r_max
+                    or float(ln[:, 1].max()) < py_f - r_max or float(ln[:, 1].min()) > py_f + r_max):
+                continue
             p0, p1 = ln[:-1], ln[1:]
             ab = p1 - p0
             l2 = (ab * ab).sum(1)
@@ -13786,7 +13815,7 @@ class TunnelProfiles(BridgeProfiles):
         """Clamp a cliff-spiking tunnel portal directly met by a bridge (no ground road within CLIFF_PORTAL_TOL_M)
         down to the approaching bridge DEM when the portal jumps above both the approach DEM and the far end
         while forcing a steep cliff grade onto the abutting bridge."""
-        if self.frame is None or self.cell_fn is None:
+        if self.frame is None or self.cell_fn is None or not (ge_portal > float(ge_other) + CLIFF_PORTAL_JUMP_M):
             return None
         p = np.asarray(xy[0 if end_idx == 0 else -1], np.float64)[:2]
         gl = [g for k, v in ground.items() if k[1] == "g" for g in v]
@@ -15245,6 +15274,11 @@ class TunnelProfiles(BridgeProfiles):
 
     def parts(self, cells_feats, box):
         return self._closed_of(super().parts(cells_feats, box))
+
+    def both_parts(self, cells_feats, box):
+        """Return (open_parts, closed_parts) from one underlying super().parts(cells_feats, box) query."""
+        whole = super().parts(cells_feats, box)
+        return self._open_of(whole), self._closed_of(whole)
 
     def _closed_of(self, whole):
         out = self._split(whole)
