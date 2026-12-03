@@ -11982,6 +11982,16 @@ class _Planner:
         roads_only endpoints, or None when unavailable or no queried cell touches any tunnel."""
         if self.elev is None or self.md is None or not hasattr(self.md, "cell"):
             return None
+        tl = self.__dict__.setdefault("_otp_tl", threading.local())
+        if getattr(tl, "active", False):
+            return None
+        tl.active = True
+        try:
+            return self._open_tunnel_parts_inner(keys, emin, nmin, emax, nmax)
+        finally:
+            tl.active = False
+
+    def _open_tunnel_parts_inner(self, keys, emin, nmin, emax, nmax):
         with self.lock:
             has_tun = any(self.opens.get(k) or any(hw > 0 for _xy, hw in self.covers.get(k, ())) for k in keys)
         if not has_tun:

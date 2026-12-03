@@ -26,6 +26,7 @@ import math
 import collections
 import hashlib
 import os
+import sys
 import threading
 import time
 import weakref
@@ -11613,10 +11614,32 @@ class BridgeProfiles:
             return cache.setdefault(sk, out)
 
     def _tunnel_profiles(self):
-        """Caller-supplied TunnelProfiles or a lazy cached instance sharing frame/cell_fn/elev."""
+        """Caller-supplied TunnelProfiles, shared ChainStore(TunnelProfiles), or lazy cached instance."""
         tp = getattr(self, "tunnels", None)
         if tp is not None:
             return tp
+        t_cs = None
+        if getattr(self, "region", None) is not None:
+            bw = sys.modules.get("blockworker")
+            if bw is not None and hasattr(bw, "_st"):
+                st = bw._st()
+                t_cs = getattr(st, "chain_stores", {}).get("tunnels")
+        if t_cs is None:
+            try:
+                with _TUNNEL_CS_LOCK:
+                    cand = _TUNNEL_CS_BY_ELEV.get(self.elev)
+            except TypeError:
+                cand = None
+            if cand is not None and cand.cell_fn is self.cell_fn:
+                t_cs = cand
+        if t_cs is not None:
+            with self.lock:
+                cached_v = getattr(self, "_shared_tunnel_view", None)
+                if cached_v is not None and cached_v[0] is t_cs:
+                    return cached_v[1]
+                view = ChainView(t_cs, self.frame)
+                self._shared_tunnel_view = (t_cs, view)
+                return view
         with self.lock:
             tp = getattr(self, "_auto_tunnels", None)
             if tp is None:
@@ -15423,6 +15446,10 @@ class TunnelProfiles(BridgeProfiles):
         return keep
 
 
+_TUNNEL_CS_LOCK = threading.Lock()
+_TUNNEL_CS_BY_ELEV = weakref.WeakKeyDictionary()
+
+
 class ChainStore:
     """Bridge (or tunnel) chain profiles shared by every anchor of a process (geotiles, 2026-10-29): one
     BridgeProfiles / TunnelProfiles per geotiles.CHAIN_Z region in that region's frame (a WorldFrame: nearly level
@@ -15437,6 +15464,12 @@ class ChainStore:
         self.cls, self.cell_fn, self.elev, self.setup = cls, cell_fn, elev, setup
         self.stores = OrderedDict()     # region -> profiles
         self.lock = threading.Lock()
+        if cls is TunnelProfiles:
+            try:
+                with _TUNNEL_CS_LOCK:
+                    _TUNNEL_CS_BY_ELEV[elev] = self
+            except TypeError:
+                pass
 
     def store(self, region):
         region = (int(region[0]), int(region[1]))
@@ -15695,6 +15728,9 @@ class ChainView:
 
     def open_parts(self, cells_feats, box):
         return self._parts(cells_feats, box, open_=True)
+
+    def both_parts(self, cells_feats, box):
+        return self._parts(cells_feats, box, open_=True), self._parts(cells_feats, box)
 
     def _stores(self):
         out = list(self.cs.stores.values())
