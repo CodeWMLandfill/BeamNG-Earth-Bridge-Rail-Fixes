@@ -4066,7 +4066,10 @@ class _Planner:
             mouths = self._mouth_plans(secs, portals)
             plans.extend(mouths)
             if mouths and self._cell_enu(key)["bridges"]:
-                self._lower_solved_underpasses(key, plans)
+                if not UNDER_ON and not roadsmod.UNDERWATER_BOX:
+                    self._lower_portal_approaches_cell(key, plans)
+                else:
+                    self._lower_solved_underpasses(key, plans)
             covers = [(xy, spec.width / 2 + TUNNEL_KEEP_M) for _f, spec, xy, _z, k in _twin_trimmed(secs, rec_subs) if k]
             # (the road bridges too, as covers of NEGATIVE half width: |half| is the deck's own cover, _under_bridge_spans
             # reads them: the ground inside a deck's span is held to its soffit and abutment seat, never over the deck)
@@ -6527,13 +6530,12 @@ class _Planner:
             plans[idx_p] = (fid, np_)
         return dipped
 
-    def _lower_solved_underpasses(self, key, plans):
-        """Dip crossing roads only when solved BridgeProfiles deck height leaves less than MIN_BRIDGE_HEADROOM_M."""
+    def _prepare_underpass_bridges(self, key, plans, collect_ground=True):
+        """Collect nearby bridge components and (optionally) ground polylines, then dip portal bridge approaches."""
         f64 = np.float64
         box = self._clip_box(key, UNDER_NEAR_M)
         if box is None:
-            return False
-        xys = [np.asarray(p.xy, f64)[:, :2] for _fid, p in plans]
+            return None
         lo = np.array(box[:2]) - UNDER_REACH_M
         hi = np.array(box[2:]) + UNDER_REACH_M
         pad = 350.0
@@ -6546,8 +6548,8 @@ class _Planner:
                                                   float(cla.max()), float(clo.max()))) | {key}, key=str)
         bridges, by_bkey, ground, over = [], {}, {}, []
         for k in keys:
-            c = self._cell_enu(k)
-            if UNDER_DECK_ON:
+            c = self._cell_enu(k, ground=collect_ground)
+            if collect_ground and UNDER_DECK_ON:
                 over += [(line, half) for line, half in zip(c["bridges"], c.get("bridge_half", ())) if half > 0]
             nb_c = len(c["bridges"])
             halves = c.get("bridge_half") or [0.0] * nb_c
@@ -6563,14 +6565,15 @@ class _Planner:
                     by_bkey.setdefault((str(bid), str(bp)), []).append(item_b)
                 else:
                     bridges.append(item_b)
-            gl, gi = c["ground"], c["ground_ids"]
-            for n_ in np.flatnonzero(_boxes_meet(c["ground_box"], lo, hi)).tolist():
-                (line, _h, cls), (fid, j, sg, med) = gl[n_], gi[n_]
-                if cls in UNGRADED or len(line) < 2:
-                    continue
-                got = ground.get((fid, j))
-                if got is None or len(line) > len(got[0]):
-                    ground[(fid, j)] = (line, sg, med, cls)
+            if collect_ground:
+                gl, gi = c["ground"], c["ground_ids"]
+                for n_ in np.flatnonzero(_boxes_meet(c["ground_box"], lo, hi)).tolist():
+                    (line, _h, cls), (fid, j, sg, med) = gl[n_], gi[n_]
+                    if cls in UNGRADED or len(line) < 2:
+                        continue
+                    got = ground.get((fid, j))
+                    if got is None or len(line) > len(got[0]):
+                        ground[(fid, j)] = (line, sg, med, cls)
         if by_bkey:
             kept_b = []
             for bk in sorted(by_bkey):
@@ -6603,7 +6606,7 @@ class _Planner:
                 kept_b.extend(acc_g)
             bridges = kept_b + bridges
         if not bridges:
-            return False
+            return None
         uniq, seen = [], set()
         for b, cls, half, lv in bridges:
             k2 = (round(float(b[0, 0]), 1), round(float(b[0, 1]), 1), round(float(b[-1, 0]), 1), len(b))
@@ -6620,6 +6623,21 @@ class _Planner:
             deg[b_e] += 1
         ab_z_cache_pre = {}
         dipped_portals = self._lower_portal_bridge_approaches(plans, keys, lo, hi, blines, uniq, edges, deg, ab_z_cache_pre)
+        return dipped_portals, box, keys, lo, hi, blines, uniq, edges, deg, nodes, ground, over
+
+    def _lower_portal_approaches_cell(self, key, plans):
+        """Dip tunnel-mouth / approach plans at portal bridge crossings when road stage underpasses already ran."""
+        prep = self._prepare_underpass_bridges(key, plans, collect_ground=False)
+        return bool(prep[0]) if prep is not None else False
+
+    def _lower_solved_underpasses(self, key, plans):
+        """Dip crossing roads only when solved BridgeProfiles deck height leaves less than MIN_BRIDGE_HEADROOM_M."""
+        f64 = np.float64
+        prep = self._prepare_underpass_bridges(key, plans, collect_ground=True)
+        if prep is None:
+            return False
+        dipped_portals, box, keys, lo, hi, blines, uniq, edges, deg, nodes, ground, over = prep
+        xys = [np.asarray(p.xy, f64)[:, :2] for _fid, p in plans]
         if not ground:
             return dipped_portals
         gids = sorted(ground)

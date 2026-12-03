@@ -412,7 +412,8 @@ class Lids:
         pad_lat = (LID_REACH_M + 20.0) / M_LAT
         pad_lon = (LID_REACH_M + 20.0) / max(0.05, k)
         try:
-            nkeys = list(mapcells.cells_for_bbox(lat0 - pad_lat, lon0 - pad_lon, lat1 + pad_lat, lon1 + pad_lon))
+            nkeys = list(mapcells.cells_for_bbox(tlat0 - pad_lat, tlon0 - pad_lon,
+                                                 tlat1 + pad_lat, tlon1 + pad_lon))
         except Exception:
             nkeys = [key]
         if key not in nkeys:
@@ -428,7 +429,6 @@ class Lids:
                     continue
             if nf is None or not len(nf):
                 continue
-            rs = roadsmod.road_specs(nf)
             cls = nf.attrs.get("class")
             sub = nf.attrs.get("subtype")
             po = getattr(nf, "part_off", None)
@@ -436,11 +436,11 @@ class Lids:
             co = getattr(nf, "coord_off", None)
             ll = getattr(nf, "lonlat", None)
             has_bbox = po is not None and ro is not None and co is not None and ll is not None
+            rs = None
             for i in range(len(nf)):
                 c_name = str(cls[i]) if cls is not None else ""
                 is_walk = c_name in SADDLE_WALK_CLASSES and (sub is None or str(sub[i]) == "road")
-                is_motor = rs[i] is not None and c_name not in NOT_MOTOR
-                if not is_motor and not is_walk:
+                if not is_walk and c_name in NOT_MOTOR:
                     continue
                 if has_bbox:
                     c0 = int(co[int(ro[int(po[i])])])
@@ -451,6 +451,11 @@ class Lids:
                     if (float(pts_ll[:, 0].max()) < tlon0 or float(pts_ll[:, 0].min()) > tlon1
                             or float(pts_ll[:, 1].max()) < tlat0 or float(pts_ll[:, 1].min()) > tlat1):
                         continue
+                if rs is None:
+                    rs = roadsmod.road_specs(nf)
+                is_motor = rs[i] is not None and c_name not in NOT_MOTOR
+                if not is_motor and not is_walk:
+                    continue
                 hw_i = float(rs[i].width) / 2.0 if rs[i] is not None else 1.5
                 fid = str(nf.ids[i])
                 for r in roadsmod.ground_parts(nf, i):

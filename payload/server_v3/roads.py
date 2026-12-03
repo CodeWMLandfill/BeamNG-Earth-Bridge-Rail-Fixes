@@ -674,16 +674,38 @@ def _overlap_ranges(other, j, feats, i, rngs):
 
 def _cross_level_ranges(feats, idx):
     """Merged {i: ranges} combining local _level_ranges with home_copy and overlapping neighbour copies."""
-    own = _level_memo(feats, idx)
-    if not HOME_RANGES_ON or not idx:
-        return own
+    if not idx:
+        return {}
+    if not HOME_RANGES_ON:
+        return _level_memo(feats, idx)
     me = feats.__dict__.get("_bnge_cell")
     hook = feats.__dict__.get("_bnge_neighbours")
     if me is None or hook is None:
-        return own
-    import mapcells
+        return _level_memo(feats, idx)
+    with _FACTS_LOCK:
+        if feats.__dict__.get("_cross_level_hook") is not hook:
+            feats.__dict__["_cross_level_hook"] = hook
+            cl_memo = feats.__dict__["_cross_level_memo"] = {}
+        else:
+            cl_memo = feats.__dict__.setdefault("_cross_level_memo", {})
+        miss = []
+        out = {}
+        for i in idx:
+            got = cl_memo.get(i)
+            if got is not None:
+                out[i] = got
+            else:
+                miss.append(i)
+    if not miss:
+        if feats.__dict__.get("_lidar_rule"):
+            import revisit
+            revisit.fault(lidar=True)
+        return out
+    import revisit
+    f0, l0 = revisit.thread_faults(), revisit.thread_lidar_faults()
+    own = _level_memo(feats, miss)
     homes = _home_cells(feats)
-    away = {homes[i] for i in idx if homes[i] != me[0]}
+    away = {homes[i] for i in miss if homes[i] != me[0]}
     cross_cells = {}
     try:
         cell_geom = feats.__dict__.get("_bnge_cell_geom")
@@ -701,7 +723,7 @@ def _cross_level_ranges(feats, idx):
         po, ro, co = feats.part_off, feats.ring_off, feats.coord_off
         ll = np.asarray(feats.lonlat, np.float64)
         pad = 1e-4
-        for i in idx:
+        for i in miss:
             c0 = co[ro[po[i]]]
             c1 = co[ro[po[i] + 1]]
             if c1 <= c0:
@@ -716,18 +738,31 @@ def _cross_level_ranges(feats, idx):
                     cross_cells[i] = hit
                     away.update(hit)
     if not away:
-        return own
+        self_clean = (
+            revisit.thread_faults() == f0 and revisit.thread_lidar_faults() == l0
+            and not feats.__dict__.get("_lidar_rule")
+            and not feats.__dict__.get("_ranges_short_until")
+            and feats.__dict__.get("_ranges_state") != "busy"
+        )
+        if self_clean:
+            with _FACTS_LOCK:
+                if feats.__dict__.get("_cross_level_hook") is hook:
+                    cl_memo.update(own)
+        out.update(own)
+        return out
     try:
         near = {f.__dict__["_bnge_cell"][0]: f for f in _near_layers(hook, away)
                 if f is not None and f.__dict__.get("_bnge_cell")}
     except Exception as e:          # (this cell's own)
         log.debug("home copy: neighbours: %s: %s", type(e).__name__, e)
-        return own
+        out.update(own)
+        return out
     if not near:
-        return own
+        out.update(own)
+        return out
     need = {}
     pairs = {}
-    for i in idx:
+    for i in miss:
         fid = feats.ids[i]
         sfid = str(fid)
         bfid = _base_road_id(sfid)
@@ -762,8 +797,20 @@ def _cross_level_ranges(feats, idx):
         if item_home is not None or item_cross:
             pairs[i] = (item_home, item_cross)
     got_by = {oid: _level_memo(other, sorted(js)) for oid, (other, js) in need.items()}
-    out = {}
-    for i in idx:
+    self_clean = (
+        revisit.thread_faults() == f0 and revisit.thread_lidar_faults() == l0
+        and not feats.__dict__.get("_lidar_rule")
+        and not feats.__dict__.get("_ranges_short_until")
+        and feats.__dict__.get("_ranges_state") != "busy"
+    )
+    clean_near = {
+        cname for cname, other in near.items()
+        if not other.__dict__.get("_lidar_rule")
+        and not other.__dict__.get("_ranges_short_until")
+        and other.__dict__.get("_ranges_state") != "busy"
+    }
+    clean_store = {}
+    for i in miss:
         res = own[i]
         p = pairs.get(i)
         if p is not None:
@@ -776,6 +823,14 @@ def _cross_level_ranges(feats, idx):
                 if mapped:
                     res = _merge_level_ranges(res, mapped)
         out[i] = res
+        if self_clean:
+            h_ok = (homes[i] == me[0]) or (homes[i] in clean_near)
+            if h_ok and all(nk in clean_near for nk in cross_cells.get(i, ())):
+                clean_store[i] = res
+    if clean_store:
+        with _FACTS_LOCK:
+            if feats.__dict__.get("_cross_level_hook") is hook:
+                cl_memo.update(clean_store)
     return out
 
 
@@ -790,6 +845,14 @@ def level_ranges(feats, i, _home=True):
     if MAPPED_RANGES():
         return tag_level_ranges(feats, i)
     if _home and HOME_RANGES_ON:
+        cl_memo = feats.__dict__.get("_cross_level_memo")
+        if cl_memo is not None and feats.__dict__.get("_cross_level_hook") is feats.__dict__.get("_bnge_neighbours"):
+            got = cl_memo.get(i)
+            if got is not None:
+                if feats.__dict__.get("_lidar_rule"):
+                    import revisit
+                    revisit.fault(lidar=True)
+                return list(got)
         return list(_cross_level_ranges(feats, [i])[i])
     memo = feats.__dict__.setdefault("_level_ranges", {})
     got = memo.get(i)
@@ -10196,7 +10259,31 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
         return []
     s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy, axis=0).T))]
     L = float(s[-1])
-    g_all = np.asarray(ground_fn(xy), np.float64)
+    _g_memo = {}
+
+    def _ground_cached(pts_in):
+        arr = np.asarray(pts_in, np.float64).reshape(-1, 2)
+        if not len(arr):
+            return np.zeros(0, np.float64)
+        out_g = np.empty(len(arr), np.float64)
+        miss_i, miss_p = [], []
+        for idx_g in range(len(arr)):
+            key_g = (float(arr[idx_g, 0]), float(arr[idx_g, 1]))
+            val_g = _g_memo.get(key_g)
+            if val_g is None:
+                miss_i.append((idx_g, key_g))
+                miss_p.append(arr[idx_g])
+            else:
+                out_g[idx_g] = val_g
+        if miss_p:
+            res_g = np.asarray(ground_fn(np.asarray(miss_p, np.float64)), np.float64).reshape(-1)
+            for (idx_g, key_g), val_g in zip(miss_i, res_g):
+                fv = float(val_g)
+                _g_memo[key_g] = fv
+                out_g[idx_g] = fv
+        return out_g
+
+    g_all = _ground_cached(xy)
     h = float(np.median(z - g_all))
     span = float(np.clip(PIER_SPAN_M + PIER_SPAN_PER_M * max(h, 0.0), PIER_SPAN_M, PIER_SPAN_MAX))
     n = int(round(L / span))
@@ -10215,6 +10302,42 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
     n_foot = max(5, (int(dmath.ceil(span_w / 1.0)) + 1) | 1)
     offs_f = np.linspace(-0.5 * span_w, 0.5 * span_w, n_foot)
     rad_face = np.maximum(rad - 0.5 * roadmesh.PIER_T, 0.0) if len(A) else rad
+    reach_m = max(45.0, 0.5 * span_w + 35.0)
+    if len(A):
+        seg_pad = np.maximum(raw_h, rad)
+        a_x0 = np.minimum(A[:, 0], B[:, 0]) - seg_pad
+        a_x1 = np.maximum(A[:, 0], B[:, 0]) + seg_pad
+        a_y0 = np.minimum(A[:, 1], B[:, 1]) - seg_pad
+        a_y1 = np.maximum(A[:, 1], B[:, 1]) + seg_pad
+    if has_obs:
+        o_pad = np.maximum(obs[4] + max(PIER_EDGE_CLEAR_M, roadmesh.PARAPET_W + 0.10), 0.5)
+        o_x0 = np.minimum(obs[0][:, 0], obs[1][:, 0]) - o_pad
+        o_x1 = np.maximum(obs[0][:, 0], obs[1][:, 0]) + o_pad
+        o_y0 = np.minimum(obs[0][:, 1], obs[1][:, 1]) - o_pad
+        o_y1 = np.maximum(obs[0][:, 1], obs[1][:, 1]) + o_pad
+
+    def _span_local(s_min, s_max):
+        s_a = max(0.0, min(float(s_min), float(s_max)))
+        s_b = min(L, max(float(s_min), float(s_max)))
+        mid_m = (s >= s_a) & (s <= s_b)
+        xs = [float(dnp.interp(s_a, s, xy[:, 0])), float(dnp.interp(s_b, s, xy[:, 0]))]
+        ys = [float(dnp.interp(s_a, s, xy[:, 1])), float(dnp.interp(s_b, s, xy[:, 1]))]
+        if mid_m.any():
+            xs.extend([float(xy[mid_m, 0].min()), float(xy[mid_m, 0].max())])
+            ys.extend([float(xy[mid_m, 1].min()), float(xy[mid_m, 1].max())])
+        bx0, bx1 = min(xs) - reach_m, max(xs) + reach_m
+        by0, by1 = min(ys) - reach_m, max(ys) + reach_m
+        if len(A):
+            am = (a_x1 >= bx0) & (a_x0 <= bx1) & (a_y1 >= by0) & (a_y0 <= by1)
+            A_l, B_l, rad_l, raw_h_l, rf_l = A[am], B[am], rad[am], raw_h[am], rad_face[am]
+        else:
+            A_l, B_l, rad_l, raw_h_l, rf_l = A, B, rad, raw_h, rad_face
+        if has_obs:
+            om = (o_x1 >= bx0) & (o_x0 <= bx1) & (o_y1 >= by0) & (o_y0 <= by1)
+            obs_l = tuple(arr[om] for arr in obs)
+        else:
+            obs_l = obs
+        return A_l, B_l, rad_l, raw_h_l, rf_l, obs_l, len(obs_l[0]) > 0
 
     _pose_memo = {}
 
@@ -10261,7 +10384,7 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
         if not missing:
             return
         pts = np.vstack([geom[0] for _k, _sc, geom in missing])
-        gs = np.asarray(ground_fn(pts), np.float64).reshape(-1)
+        gs = _ground_cached(pts)
         for (k_sc, sc_v, (p, t, nrm, zt)), g_v in zip(missing, gs):
             _pose_memo[k_sc] = _finish_pose(sc_v, p, t, nrm, zt, float(g_v))
 
@@ -10270,60 +10393,60 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
         if k_sc in _pose_memo:
             return _pose_memo[k_sc]
         p, t, nrm, zt = _pose_geom(float(sc))
-        g = float(ground_fn(p[None])[0])
+        g = float(_ground_cached(p[None])[0])
         res = _finish_pose(float(sc), p, t, nrm, zt, g)
         _pose_memo[k_sc] = res
         return res
 
-    def _try_full(sc):
+    def _try_full(sc, A_l, B_l, rad_l, raw_h_l, rf_l, obs_l, has_obs_l):
         pe = _pose_and_elev(sc)
         if pe is None:
             return None
         p, t, nrm, zt, zb, _g = pe
         foot = p[None] + offs_f[:, None] * nrm[None]
-        if len(A):
+        if len(A_l):
             fast.require(0, "points_near_segments")
-            if np.asarray(fast._ef.points_near_segments(foot, A, B, rad)).any():
+            if np.asarray(fast._ef.points_near_segments(foot, A_l, B_l, rad_l)).any():
                 return None
             ht_min = roadmesh.PIER_T / 2.0
             hn_min = (float(width) / 2.0 - 1.8 + roadmesh.PIER_COLUMN / 2.0) if width > roadmesh.PIER_BENT_W else (0.5 * pw)
-            dists_min, _ = _rect_ab_dists(A, B, p, t, nrm, ht_min, hn_min)
-            if (dists_min < raw_h + PIER_EDGE_CLEAR_M).any():
+            dists_min, _ = _rect_ab_dists(A_l, B_l, p, t, nrm, ht_min, hn_min)
+            if (dists_min < raw_h_l + PIER_EDGE_CLEAR_M).any():
                 return None
-        g_foot = np.asarray(ground_fn(foot), np.float64).reshape(-1)
+        g_foot = _ground_cached(foot)
         if not len(g_foot) or not np.isfinite(g_foot).all() or zt - float(np.max(g_foot)) < PIER_MIN_CLEAR:
             return None
         zb = min(zb, float(np.min(g_foot)) - roadmesh.FOOTING_M)
         grow = roadmesh.PIER_TAPER * max(zt - roadmesh.PIER_CAP_H - zb, 0.0)
         ht_b = roadmesh.PIER_T / 2.0 + 0.5 * grow
         hn_b = (float(width) / 2.0 - 1.8 + roadmesh.PIER_COLUMN / 2.0) if width > roadmesh.PIER_BENT_W else (0.5 * pw + grow)
-        if len(A):
+        if len(A_l):
             h_pier = max(zt - float(np.min(g_foot)), 0.0)
             u_ext = max(0.5 * roadmesh.PIER_T + 0.30, 0.5 * roadmesh.PIER_T + roadmesh.PIER_TAPER * h_pier)
             foot_faces = np.vstack([foot - u_ext * t[None], foot + u_ext * t[None]])
-            if np.asarray(fast._ef.points_near_segments(foot_faces, A, B, rad_face)).any():
+            if np.asarray(fast._ef.points_near_segments(foot_faces, A_l, B_l, rf_l)).any():
                 return None
             if grow > 0.0:
-                dists, _ = _rect_ab_dists(A, B, p, t, nrm, ht_b, hn_b)
-                if (dists < raw_h + PIER_EDGE_CLEAR_M).any():
+                dists, _ = _rect_ab_dists(A_l, B_l, p, t, nrm, ht_b, hn_b)
+                if (dists < raw_h_l + PIER_EDGE_CLEAR_M).any():
                     return None
-        if has_obs:
+        if has_obs_l:
             z_cap_bot = zt - roadmesh.PIER_CAP_H
-            if _pier_hits_z_obs(obs, p, t, nrm, ht_b, hn_b, zb - 0.30, z_cap_bot + 0.30, zt,
+            if _pier_hits_z_obs(obs_l, p, t, nrm, ht_b, hn_b, zb - 0.30, z_cap_bot + 0.30, zt,
                                 pad_lane=PIER_EDGE_CLEAR_M, check_lane=True, parapet_w=roadmesh.PARAPET_W):
                 return None
             cap_hn = 0.5 * float(width) + roadmesh.PARAPET_W
-            if _pier_hits_z_obs(obs, p, t, nrm, 0.5 * roadmesh.PIER_T + 0.30, cap_hn, z_cap_bot - 0.30, zt + 0.30,
+            if _pier_hits_z_obs(obs_l, p, t, nrm, 0.5 * roadmesh.PIER_T + 0.30, cap_hn, z_cap_bot - 0.30, zt + 0.30,
                                 zt, pad_lane=0.15, check_lane=False, parapet_w=roadmesh.PARAPET_W):
                 return None
         return (float(p[0]), float(p[1]), float(t[0]), float(t[1]), zt, zb, float(width))
 
-    def _try_median(sc):
+    def _median_candidates(sc, A_l, B_l, raw_h_l):
         pe = _pose_and_elev(sc)
-        if pe is None or not len(A):
+        if pe is None or not len(A_l):
             return None
         p, t, nrm, zt, zb, _g = pe
-        rel_a, rel_b = A - p, B - p
+        rel_a, rel_b = A_l - p, B_l - p
         u0, u1 = dnp.matmul(rel_a, t), dnp.matmul(rel_b, t)
         v0, v1 = dnp.matmul(rel_a, nrm), dnp.matmul(rel_b, nrm)
         hits_u = (np.minimum(u0, u1) <= 0.5) & (np.maximum(u0, u1) >= -0.5)
@@ -10339,7 +10462,7 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
         v_mid = v0h + t_mid * (v1h - v0h)
         if not (((v_mid > 0.5) & (v_mid <= 15.0)).any() and ((v_mid < -0.5) & (v_mid >= -15.0)).any()):
             return None
-        c_clr = _min_pavement_clearance(p[None], A, B, raw_h)
+        c_clr = _min_pavement_clearance(p[None], A_l, B_l, raw_h_l)
         if c_clr < 0.42:
             return None
         ht = float(np.clip(c_clr - 0.22, 0.26, roadmesh.PIER_T / 2.0))
@@ -10349,30 +10472,37 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
             shapes.append((min(roadmesh.PIER_COLUMN / 2.0, 0.70), (-lat, lat)))
         for hn in (min(0.25 * float(width), 1.35), 0.90, 0.55, ht):
             shapes.append((float(hn), (0.0,)))
+        ok_shapes = []
         for hn, offs in shapes:
             ok = True
             for lat in offs:
-                dists, _ = _rect_ab_dists(A, B, p + nrm * float(lat), t, nrm, ht, float(hn))
-                if (dists < raw_h + 0.55).any():
+                dists, _ = _rect_ab_dists(A_l, B_l, p + nrm * float(lat), t, nrm, ht, float(hn))
+                if (dists < raw_h_l + 0.55).any():
                     ok = False
                     break
-            if not ok:
-                continue
-            col_pts_g = np.vstack([p + nrm * (float(lat) + sgn * float(hn)) for lat in offs for sgn in (-1.0, 0.0, 1.0)])
-            g_cols = np.asarray(ground_fn(col_pts_g), np.float64).reshape(-1)
+            if ok:
+                col_pts_g = np.vstack([p + nrm * (float(lat) + sgn * float(hn)) for lat in offs for sgn in (-1.0, 0.0, 1.0)])
+                ok_shapes.append((hn, offs, col_pts_g))
+        return (pe, ht, ok_shapes) if ok_shapes else None
+
+    def _finish_median(cand, obs_l, has_obs_l):
+        pe, ht, ok_shapes = cand
+        p, t, nrm, zt, zb, _g = pe
+        for hn, offs, col_pts_g in ok_shapes:
+            g_cols = _ground_cached(col_pts_g)
             if not len(g_cols) or not np.isfinite(g_cols).all() or zt - float(np.max(g_cols)) < PIER_MIN_CLEAR:
                 continue
             zb_m = min(zb, float(np.min(g_cols)) - roadmesh.FOOTING_M)
-            if has_obs:
+            if has_obs_l:
                 cap_h = (roadmesh.PIER_CAP_H if zt - zb_m >= 3.0
                          else min(roadmesh.PIER_CAP_H, 0.35 * max(zt - zb_m, 0.2)))
                 cap_bot = zt - cap_h
                 med_cap_w = max(0.5 * float(width) - 0.15, 1.5)
-                if any(_pier_hits_z_obs(obs, p + nrm * float(lat), t, nrm, ht, float(hn), zb_m - 0.30, cap_bot + 0.30,
+                if any(_pier_hits_z_obs(obs_l, p + nrm * float(lat), t, nrm, ht, float(hn), zb_m - 0.30, cap_bot + 0.30,
                                         zt, pad_lane=0.55, check_lane=True, parapet_w=roadmesh.PARAPET_W)
                        for lat in offs):
                     continue
-                if _pier_hits_z_obs(obs, p, t, nrm, max(ht + 0.15, 0.5 * roadmesh.PIER_SHAFT_T + 0.15), med_cap_w,
+                if _pier_hits_z_obs(obs_l, p, t, nrm, max(ht + 0.15, 0.5 * roadmesh.PIER_SHAFT_T + 0.15), med_cap_w,
                                     cap_bot - 0.30, zt + 0.30, zt, pad_lane=0.15, check_lane=False,
                                     parapet_w=roadmesh.PARAPET_W):
                     continue
@@ -10380,9 +10510,9 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
                     None, ("median", ht, hn, offs))
         return None
 
-    def _try_portal(sc):
+    def _portal_candidate(sc, A_l, B_l, raw_h_l):
         pe = _pose_and_elev(sc)
-        if pe is None or not len(A):
+        if pe is None or not len(A_l):
             return None
         p, t, nrm, zt, zb, g = pe
         if zt - g < 6.10:
@@ -10392,13 +10522,13 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
         col_r = roadmesh.PIER_COLUMN / 2.0 + 0.40
         cap_half = max(float(width) / 2.0 + roadmesh.PARAPET_W, pw / 2.0)
         cands = []
-        ua = (A[:, 0] - p[0]) * t[0] + (A[:, 1] - p[1]) * t[1]
-        ub = (B[:, 0] - p[0]) * t[0] + (B[:, 1] - p[1]) * t[1]
-        lim_u = raw_h + col_r
+        ua = (A_l[:, 0] - p[0]) * t[0] + (A_l[:, 1] - p[1]) * t[1]
+        ub = (B_l[:, 0] - p[0]) * t[0] + (B_l[:, 1] - p[1]) * t[1]
+        lim_u = raw_h_l + col_r
         cand_mask = ~((np.maximum(ua, ub) < -lim_u) | (np.minimum(ua, ub) > lim_u))
         for m in np.flatnonzero(cand_mask).tolist():
-            seg = np.array([A[m], B[m]], np.float64)
-            hw = float(raw_h[m])
+            seg = np.array([A_l[m], B_l[m]], np.float64)
+            hw = float(raw_h_l[m])
             v_res = _deck_portal_v_span(seg, p, t, nrm, hw, col_r, return_segs=True)
             if v_res[0] is not None:
                 cands.append((v_res[0], v_res[1], v_res[2]))
@@ -10440,34 +10570,38 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
         hc = roadmesh.PIER_COLUMN / 2.0
         col_pts = np.array([p + nrm * (lat + b * hc) + t * (a * hc)
                             for lat in (left_c, right_c) for a in (-1.0, 0.0, 1.0) for b in (-1.0, 0.0, 1.0)])
-        if _min_pavement_clearance(col_pts, A, B, raw_h) < 0.35:
+        if _min_pavement_clearance(col_pts, A_l, B_l, raw_h_l) < 0.35:
             return None
         col_centres = np.array([p + nrm * (lat + sgn * hc) for lat in (left_c, right_c) for sgn in (-1.0, 0.0, 1.0)])
-        g_cols = np.asarray(ground_fn(col_centres), np.float64)
+        return (pe, col_left, col_right, left_c, right_c, off_lat, hw_portal, hc, col_centres)
+
+    def _finish_portal(cand, A_l, B_l, raw_h_l, obs_l, has_obs_l):
+        pe, col_left, col_right, left_c, right_c, off_lat, hw_portal, hc, col_centres = cand
+        p, t, nrm, zt, zb, g = pe
+        g_cols = _ground_cached(col_centres)
         if not np.isfinite(g_cols).all():
             return None
         g_road = max(g, float(g_cols.max()))
         if zt < g_road + 6.10:
             return None
         zb_p = min(zb, float(g_cols.min()) - roadmesh.FOOTING_M)
-        if has_obs:
+        if has_obs_l:
             cap_bot = (min(max(zt - roadmesh.PIER_CAP_H, g_road + 6.05), zt - 0.10)
                        if zt >= g_road + 6.10 else min(max(zt - 0.55, g_road + 4.55), zt - 0.10))
-            if any(_pier_hits_z_obs(obs, p + nrm * lat, t, nrm, hc, hc, zb_p - 0.30, cap_bot + 0.30, zt,
+            if any(_pier_hits_z_obs(obs_l, p + nrm * lat, t, nrm, hc, hc, zb_p - 0.30, cap_bot + 0.30, zt,
                                     pad_lane=0.35, check_lane=True, parapet_w=roadmesh.PARAPET_W)
                    for lat in (left_c, right_c)):
                 return None
-            if _pier_hits_z_obs(obs, p + nrm * off_lat, t, nrm, 0.5 * roadmesh.PIER_SHAFT_T + 0.15,
+            if _pier_hits_z_obs(obs_l, p + nrm * off_lat, t, nrm, 0.5 * roadmesh.PIER_SHAFT_T + 0.15,
                                 0.5 * (right_c - left_c) + hc, cap_bot - 0.30, zt + 0.30, zt, pad_lane=0.15,
                                 check_lane=False, parapet_w=roadmesh.PARAPET_W):
                 return None
         anchor_lat = 0.0
-        if _min_pavement_clearance(p[None], A, B, raw_h) < 0.35:
-            # Anchor portal pier metadata at a clear column outside pavement lanes while recording deck offset.
+        if _min_pavement_clearance(p[None], A_l, B_l, raw_h_l) < 0.35:
             cands_lat = sorted((col_left, col_right), key=lambda lat: abs(lat))
             for cand_l in cands_lat:
                 q_a = p + nrm * cand_l
-                if _min_pavement_clearance(q_a[None], A, B, raw_h) >= 0.35:
+                if _min_pavement_clearance(q_a[None], A_l, B_l, raw_h_l) >= 0.35:
                     anchor_lat = float(cand_l)
                     break
         p_out = p + nrm * anchor_lat
@@ -10475,14 +10609,33 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
         return (float(p_out[0]), float(p_out[1]), float(t[0]), float(t[1]), zt, zb_p, float(width),
                 None, portal_tag)
 
-    def _pocket_peaks(grid, ref_s):
+    def _pocket_peaks(grid, ref_s, A_l, B_l, raw_h_l):
         """Clear-pocket peaks (c_clr >= 0.42 m) on grid, centered in each pocket and ordered near ref_s."""
-        pts_g = np.c_[dnp.interp(grid, s, xy[:, 0]), dnp.interp(grid, s, xy[:, 1])]
-        clrs = np.array([_min_pavement_clearance(pts_g[k:k + 1], A, B, raw_h) for k in range(len(grid))], np.float64)
+        if not len(grid):
+            return []
+        if not len(A_l):
+            clrs = np.full(len(grid), np.inf, np.float64)
+        else:
+            pts_g = np.c_[dnp.interp(grid, s, xy[:, 0]), dnp.interp(grid, s, xy[:, 1])]
+            ab_l = B_l - A_l
+            ab2_l = np.maximum((ab_l * ab_l).sum(axis=1), 1e-12)
+            best_c = np.full(len(pts_g), np.inf, np.float64)
+            for k_seg in range(0, len(A_l), 256):
+                a_k = A_l[k_seg:k_seg + 256]
+                ab_k = ab_l[k_seg:k_seg + 256]
+                ab2_k = ab2_l[k_seg:k_seg + 256]
+                rh_k = raw_h_l[k_seg:k_seg + 256]
+                qv = pts_g[:, None, :] - a_k[None, :, :]
+                t_k = np.clip((qv * ab_k[None, :, :]).sum(axis=2) / ab2_k[None, :], 0.0, 1.0)
+                px_k = a_k[None, :, 0] + t_k * ab_k[None, :, 0]
+                py_k = a_k[None, :, 1] + t_k * ab_k[None, :, 1]
+                d_k = dnp.hypot(px_k - pts_g[:, None, 0], py_k - pts_g[:, None, 1]) - rh_k[None, :]
+                best_c = np.minimum(best_c, d_k.min(axis=1))
+            clrs = best_c
         ok = clrs >= 0.42
         if not ok.any():
             return []
-        peaks = []
+        peaks, is_peak = [], set()
         k = 0
         while k < len(grid):
             if not ok[k]:
@@ -10495,41 +10648,79 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
             top = float(sub_c.max())
             band = np.flatnonzero(sub_c >= top - 0.05) + k
             best_idx = int(band[len(band) // 2])
+            is_peak.add(float(grid[best_idx]))
             peaks.append(float(grid[best_idx]))
             for idx_extra in range(k, j + 1):
                 if idx_extra != best_idx:
                     peaks.append(float(grid[idx_extra]))
             k = j + 1
-        is_peak = set()
-        k = 0
-        while k < len(grid):
-            if not ok[k]:
-                k += 1
-                continue
-            j = k
-            while j + 1 < len(grid) and ok[j + 1]:
-                j += 1
-            sub_c = clrs[k:j + 1]
-            band = np.flatnonzero(sub_c >= float(sub_c.max()) - 0.05) + k
-            is_peak.add(float(grid[int(band[len(band) // 2])]))
-            k = j + 1
         return sorted(peaks, key=lambda sc_v: (0 if sc_v in is_peak else 1, abs(sc_v - ref_s)))
+
+    def _run_batched(cands, pts_getter, finish_fn):
+        if not cands:
+            return None, None
+        batch_sz = 1
+        pos = 0
+        while pos < len(cands):
+            chunk = cands[pos:pos + batch_sz]
+            if len(chunk) > 1:
+                pts_batch = np.vstack([pts_getter(it) for _sc, it in chunk])
+                _ground_cached(pts_batch)
+            for sc_v, it in chunk:
+                got = finish_fn(it)
+                if got is not None:
+                    return got, sc_v
+            pos += len(chunk)
+            batch_sz = 16
+        return None, None
+
+    def _search_span(grid, ref_s, full_sc_list, portal_sc_list, s_lo_span, s_hi_span):
+        A_l, B_l, rad_l, raw_h_l, rf_l, obs_l, has_obs_l = _span_local(s_lo_span, s_hi_span)
+        for sc in full_sc_list:
+            got = _try_full(sc, A_l, B_l, rad_l, raw_h_l, rf_l, obs_l, has_obs_l)
+            if got is not None:
+                return got, sc
+        if len(A_l):
+            med_cands = []
+            for sc in _pocket_peaks(grid, ref_s, A_l, B_l, raw_h_l):
+                mc = _median_candidates(sc, A_l, B_l, raw_h_l)
+                if mc is not None:
+                    med_cands.append((sc, mc))
+            got, sc = _run_batched(
+                med_cands,
+                lambda mc: np.vstack([pts for _hn, _offs, pts in mc[2]]),
+                lambda mc: _finish_median(mc, obs_l, has_obs_l),
+            )
+            if got is not None:
+                return got, sc
+            port_cands = []
+            for sc in portal_sc_list:
+                pc = _portal_candidate(sc, A_l, B_l, raw_h_l)
+                if pc is not None:
+                    port_cands.append((sc, pc))
+            got, sc = _run_batched(
+                port_cands,
+                lambda pc: pc[8],
+                lambda pc: _finish_portal(pc, A_l, B_l, raw_h_l, obs_l, has_obs_l),
+            )
+            if got is not None:
+                return got, sc
+        return None, None
 
     placed_s, out = [], []
     min_sep = 0.42 * span
     for i in range(1, n):
         target_s = L * i / n
         placed, chosen_s = None, None
-        for off in (0.0, 0.25, -0.25, 0.4, -0.4):
-            sc = target_s + off * span
-            if sc < 0.5 * span or sc > L - 0.5 * span:
-                continue
-            if placed_s and sc - placed_s[-1] < min_sep:
-                continue
-            placed = _try_full(sc)
-            if placed is not None:
-                chosen_s = sc
-                break
+        init_sc = [target_s + off * span for off in (0.0, 0.25, -0.25, 0.4, -0.4)]
+        init_sc = [sc for sc in init_sc if 0.5 * span <= sc <= L - 0.5 * span and not (placed_s and sc - placed_s[-1] < min_sep)]
+        if init_sc:
+            A_l, B_l, rad_l, raw_h_l, rf_l, obs_l, has_obs_l = _span_local(min(init_sc), max(init_sc))
+            for sc in init_sc:
+                placed = _try_full(sc, A_l, B_l, rad_l, raw_h_l, rf_l, obs_l, has_obs_l)
+                if placed is not None:
+                    chosen_s = sc
+                    break
         if placed is None and (len(A) or has_obs):
             lo_s = max(0.28 * span, L * (i - 0.48) / n, (placed_s[-1] + min_sep) if placed_s else 0.0)
             hi_s = min(L - 0.28 * span, L * (i + 0.48) / n)
@@ -10537,23 +10728,7 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
                 grid = np.arange(lo_s, hi_s + 0.25, 0.5)
                 _prefetch_grid(grid)
                 by_dist = sorted(grid.tolist(), key=lambda v: abs(v - target_s))
-                for sc in by_dist:
-                    placed = _try_full(sc)
-                    if placed is not None:
-                        chosen_s = sc
-                        break
-                if placed is None and len(A):
-                    for sc in _pocket_peaks(grid, target_s):
-                        placed = _try_median(sc)
-                        if placed is not None:
-                            chosen_s = sc
-                            break
-                if placed is None and len(A):
-                    for sc in by_dist[::2]:
-                        placed = _try_portal(sc)
-                        if placed is not None:
-                            chosen_s = sc
-                            break
+                placed, chosen_s = _search_span(grid, target_s, by_dist, by_dist[::2], lo_s, hi_s)
         if placed is not None:
             placed_s.append(float(chosen_s))
             out.append(placed)
@@ -10577,24 +10752,8 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
                 grid = np.arange(lo_s, hi_s + 0.1, 0.5)
                 _prefetch_grid(grid)
                 by_dist = sorted(grid.tolist(), key=lambda v: abs(v - mid_s))
-                ins, ins_s = None, None
-                for sc in by_dist:
-                    ins = _try_full(sc)
-                    if ins is not None:
-                        ins_s = sc
-                        break
-                if ins is None:
-                    for sc in _pocket_peaks(grid, mid_s):
-                        ins = _try_median(sc)
-                        if ins is not None:
-                            ins_s = sc
-                            break
-                if ins is None and gap_s > max(1.30 * span, 42.0):
-                    for sc in by_dist:
-                        ins = _try_portal(sc)
-                        if ins is not None:
-                            ins_s = sc
-                            break
+                allow_p = by_dist if gap_s > max(1.30 * span, 42.0) else ()
+                ins, ins_s = _search_span(grid, mid_s, by_dist, allow_p, lo_s, hi_s)
                 if ins is not None:
                     idx_ins = int(np.searchsorted(placed_s, ins_s))
                     placed_s.insert(idx_ins, float(ins_s))
@@ -13095,8 +13254,14 @@ class BridgeProfiles:
             if gk not in by_key:
                 by_key[gk] = (rlines, half)
         lines, halves = [], []
+        pad_p = max(65.0, float(getattr(spec, "width", 0.0) or 0.0) + 45.0)
+        lo_p, hi_p = (xy_arr[:, :2].min(0) - pad_p, xy_arr[:, :2].max(0) + pad_p) if len(xy_arr) else (None, None)
         for v, half in by_key.values():
             for ln in v:
+                if lo_p is not None and len(ln) >= 2:
+                    la = np.asarray(ln, np.float64)[:, :2]
+                    if (la.max(0) < lo_p).any() or (la.min(0) > hi_p).any():
+                        continue
                 lines.append(ln)
                 halves.append(half)
         z_obs = list(self._bbox_tunnel_obstacles(xy_arr, pad=self.PIER_CELL_MARGIN_M))

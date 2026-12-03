@@ -1151,6 +1151,7 @@ def _coarse_underpasses_single(frame, cells, box, rails, reach=REACH_M, elev=Non
     ways = [ln for ln, _hw in cr]
     min_clear = max(FLAT_SEP_M, UNDERPASS_CLEAR_M) + (DECK_D - BALLAST_H)
     hits_by_road = roads._crossings_by(bridges, ways)
+    b_segs = {}
     out = []
     for (line, half), hits in zip(cr, hits_by_road):
         sl = _arc(line)
@@ -1175,13 +1176,14 @@ def _coarse_underpasses_single(frame, cells, box, rails, reach=REACH_M, elev=Non
             lx1 = np.maximum(line[:-1, 0], line[1:, 0])
             ly0 = np.minimum(line[:-1, 1], line[1:, 1])
             ly1 = np.maximum(line[:-1, 1], line[1:, 1])
-            hit_bs = []
-            for b_idx in cand_b:
-                bi_i = int(b_idx)
-                bb = b_boxes[bi_i]
-                if ((lx1 >= bb[0] - overlap_lim) & (lx0 <= bb[2] + overlap_lim)
-                        & (ly1 >= bb[1] - overlap_lim) & (ly0 <= bb[3] + overlap_lim)).any():
-                    hit_bs.append(bi_i)
+            cb = b_boxes[cand_b]
+            seg_hits = (
+                (lx1[:, None] >= cb[None, :, 0] - overlap_lim)
+                & (lx0[:, None] <= cb[None, :, 2] + overlap_lim)
+                & (ly1[:, None] >= cb[None, :, 1] - overlap_lim)
+                & (ly0[:, None] <= cb[None, :, 3] + overlap_lim)
+            ).any(axis=0)
+            hit_bs = cand_b[seg_hits].tolist()
             if hit_bs:
                 ss_all = np.linspace(0.0, L, max(2, int(np.ceil(L / STEP_M)) + 1))
                 pts_all = np.c_[dnp.interp(ss_all, sl, line[:, 0]), dnp.interp(ss_all, sl, line[:, 1])]
@@ -1192,7 +1194,10 @@ def _coarse_underpasses_single(frame, cells, box, rails, reach=REACH_M, elev=Non
                             & (pts_y >= bb[1] - overlap_lim) & (pts_y <= bb[3] + overlap_lim))
                     if not in_b.any():
                         continue
-                    dist = _point_to_poly_dist(pts_all[in_b], bridges[bi_i])
+                    seg_bi = b_segs.get(bi_i)
+                    if seg_bi is None:
+                        seg_bi = b_segs[bi_i] = roads._prep_poly_segs(bridges[bi_i])
+                    dist = roads._nearest_poly_segs(pts_all[in_b], seg_bi, overlap_lim, bb[:2], bb[2:])[0]
                     sub_over = dist <= overlap_lim
                     if not sub_over.any():
                         continue
