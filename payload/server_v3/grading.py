@@ -6257,11 +6257,21 @@ class _Planner:
             interior_pts = samp_xy[dnp.hypot(*(samp_xy - far_pt).T) > 2.5]
             if not len(interior_pts):
                 continue
+            ip_x0 = float(interior_pts[:, 0].min()) - UNDER_NODE_M
+            ip_y0 = float(interior_pts[:, 1].min()) - UNDER_NODE_M
+            ip_x1 = float(interior_pts[:, 0].max()) + UNDER_NODE_M
+            ip_y1 = float(interior_pts[:, 1].max()) + UNDER_NODE_M
             touches_other = False
             for o_i, o_ln in enumerate(lines):
                 if o_i == i_ln or len(o_ln) < 2:
                     continue
                 o_xy = np.asarray(o_ln, f64)[:, :2]
+                ox = o_xy[:, 0]
+                if float(ox.max()) < ip_x0 or float(ox.min()) > ip_x1:
+                    continue
+                oy = o_xy[:, 1]
+                if float(oy.max()) < ip_y0 or float(oy.min()) > ip_y1:
+                    continue
                 ab_o = np.diff(o_xy, axis=0)
                 l2_o = np.maximum((ab_o * ab_o).sum(1), 1e-12)
                 t_o = np.clip(
@@ -6993,14 +7003,57 @@ class _Planner:
                 if _skip_xy is not None and rem_mask.any():
                     d2_sk = (qxy[:, 0:1] - _skip_xy[None, :, 0]) ** 2 + (qxy[:, 1:2] - _skip_xy[None, :, 1]) ** 2
                     rem_mask &= ~((d2_sk <= 4.0).any(axis=1))
+                todo_er = []
                 for qi in np.flatnonzero(rem_mask):
                     qx, qy = float(qxy[qi, 0]), float(qxy[qi, 1])
                     ek = (round(qx * 2.0), round(qy * 2.0))
                     ev = _erc.get(ek)
-                    if ev is None:
-                        ev = _er(qxy[qi])
-                        _erc[ek] = ev
-                    gz[qi] += ev
+                    if ev is not None:
+                        gz[qi] += ev
+                    else:
+                        todo_er.append((qi, qx, qy, ek))
+                if todo_er:
+                    if getattr(_er, "__func__", None) is _Planner._end_raised:
+                        r_touch2 = (APPROACH_TOUCH_M + 1e-6) * (APPROACH_TOUCH_M + 1e-6)
+                        by_cell = {}
+                        t_la = la_q[[it[0] for it in todo_er]]
+                        t_lo = lo_q[[it[0] for it in todo_er]]
+                        for idx_t, hc_k in enumerate(mapcells.cells_of(t_la, t_lo)):
+                            by_cell.setdefault(hc_k, []).append(todo_er[idx_t])
+                        filtered = []
+                        for hc_k, items_t in by_cell.items():
+                            ends_c = self._cell_enu(hc_k, ground=False)["ends"]
+                            if not len(ends_c):
+                                for _qi, _qx, _qy, ek in items_t:
+                                    _erc[ek] = 0.0
+                                continue
+                            ex_c = ends_c[:, 0]
+                            ey_c = ends_c[:, 1]
+                            ex_min, ex_max = float(ex_c.min()) - (APPROACH_TOUCH_M + 1e-6), float(ex_c.max()) + (APPROACH_TOUCH_M + 1e-6)
+                            ey_min, ey_max = float(ey_c.min()) - (APPROACH_TOUCH_M + 1e-6), float(ey_c.max()) + (APPROACH_TOUCH_M + 1e-6)
+                            near_c = []
+                            for item in items_t:
+                                _qi, qx, qy, ek = item
+                                if ex_min <= qx <= ex_max and ey_min <= qy <= ey_max:
+                                    near_c.append(item)
+                                else:
+                                    _erc[ek] = 0.0
+                            if near_c:
+                                qarr = np.array([[it[1], it[2]] for it in near_c], f64)
+                                d2_c = (qarr[:, 0:1] - ex_c[None, :]) ** 2 + (qarr[:, 1:2] - ey_c[None, :]) ** 2
+                                has_c = (d2_c <= r_touch2).any(axis=1)
+                                for item, flag_c in zip(near_c, has_c):
+                                    if flag_c:
+                                        filtered.append(item)
+                                    else:
+                                        _erc[item[3]] = 0.0
+                        todo_er = filtered
+                    for qi, _qx, _qy, ek in todo_er:
+                        ev = _erc.get(ek)
+                        if ev is None:
+                            ev = _er(qxy[qi])
+                            _erc[ek] = ev
+                        gz[qi] += ev
                 return gz
 
             pins_c = gpins if gpins else roadsmod._ground_pins(comp_lines, lines)
@@ -7140,20 +7193,41 @@ class _Planner:
         for i_ln, sc_r, drop_r in cand_all:
             req_lines.setdefault(int(i_ln), []).append((float(sc_r), float(drop_r)))
 
+        def _poly_boxes(seq):
+            boxes = []
+            for ln in seq:
+                if len(ln) < 2:
+                    boxes.append(None)
+                else:
+                    a2 = np.asarray(ln, f64)[:, :2]
+                    boxes.append((float(a2[:, 0].min()) - UNDER_NODE_M, float(a2[:, 1].min()) - UNDER_NODE_M,
+                                  float(a2[:, 0].max()) + UNDER_NODE_M, float(a2[:, 1].max()) + UNDER_NODE_M, a2))
+            return boxes
+
+        o_boxes = _poly_boxes(lines)
+        b_boxes = _poly_boxes(blines)
+
         def _free_from_others(pt, skip_i):
-            for o_i, o_ln in enumerate(lines):
-                if o_i == skip_i or len(o_ln) < 2:
+            px_p, py_p = float(pt[0]), float(pt[1])
+            for o_i, bx in enumerate(o_boxes):
+                if o_i == skip_i or bx is None:
                     continue
-                ab_o = np.diff(o_ln[:, :2], axis=0)
-                t_o = np.clip(((pt - o_ln[:-1, :2]) * ab_o).sum(1) / np.maximum((ab_o * ab_o).sum(1), 1e-12), 0.0, 1.0)
-                if float(dnp.hypot(*(o_ln[:-1, :2] + t_o[:, None] * ab_o - pt).T).min()) <= UNDER_NODE_M:
+                if px_p < bx[0] or px_p > bx[2] or py_p < bx[1] or py_p > bx[3]:
+                    continue
+                o_a2 = bx[4]
+                ab_o = np.diff(o_a2, axis=0)
+                t_o = np.clip(((pt - o_a2[:-1]) * ab_o).sum(1) / np.maximum((ab_o * ab_o).sum(1), 1e-12), 0.0, 1.0)
+                if float(dnp.hypot(*(o_a2[:-1] + t_o[:, None] * ab_o - pt).T).min()) <= UNDER_NODE_M:
                     return False
-            for b_ln in blines:
-                if len(b_ln) < 2:
+            for bx in b_boxes:
+                if bx is None:
                     continue
-                ab_b = np.diff(b_ln[:, :2], axis=0)
-                t_b = np.clip(((pt - b_ln[:-1, :2]) * ab_b).sum(1) / np.maximum((ab_b * ab_b).sum(1), 1e-12), 0.0, 1.0)
-                if float(dnp.hypot(*(b_ln[:-1, :2] + t_b[:, None] * ab_b - pt).T).min()) <= UNDER_NODE_M:
+                if px_p < bx[0] or px_p > bx[2] or py_p < bx[1] or py_p > bx[3]:
+                    continue
+                b_a2 = bx[4]
+                ab_b = np.diff(b_a2, axis=0)
+                t_b = np.clip(((pt - b_a2[:-1]) * ab_b).sum(1) / np.maximum((ab_b * ab_b).sum(1), 1e-12), 0.0, 1.0)
+                if float(dnp.hypot(*(b_a2[:-1] + t_b[:, None] * ab_b - pt).T).min()) <= UNDER_NODE_M:
                     return False
             return True
 
@@ -10378,17 +10452,23 @@ class _Planner:
         without raising), at most 4096 kept."""
         k = (float(xy[0]), float(xy[1]))
         with self.lock:
-            memo = self.__dict__.setdefault("_end_raw_cache", {})
+            memo = self.__dict__.get("_end_raw_cache")
+            if not isinstance(memo, OrderedDict):
+                memo = OrderedDict()
+                self._end_raw_cache = memo
             if k in memo:
+                memo.move_to_end(k)
                 self._marks_seen("_end_raw_cache", k)
                 return memo[k]
         res = self._end_lift_raw_calc(xy)
         with self.lock:
-            if len(memo) > 4096:
-                memo.clear()
             if k not in memo:
                 memo[k] = res
                 self._marks_at("_end_raw_cache", k)
+            else:
+                memo.move_to_end(k)
+            while len(memo) > 16384:
+                memo.popitem(last=False)
             self._marks_seen("_end_raw_cache", k)
             return memo[k]
 
@@ -10398,6 +10478,22 @@ class _Planner:
         b0 = np.asarray(bridge, np.float64)[:, :2]
         out = [bridge]
         seen = set()
+        buckets = {}
+
+        def _index_line(arr):
+            n = len(arr)
+            if n < 2:
+                return
+            mb = arr[n // 2]
+            bx = int(math.floor(float(mb[0])))
+            by = int(math.floor(float(mb[1])))
+            buckets.setdefault((n, bx, by), []).append((
+                float(arr[0, 0]), float(arr[0, 1]),
+                float(arr[-1, 0]), float(arr[-1, 1]),
+                float(mb[0]), float(mb[1]),
+            ))
+
+        _index_line(b0)
         for c in cs:
             bids = c.get("bridge_ids")
             bparts = c.get("bridge_parts")
@@ -10422,26 +10518,35 @@ class _Planner:
                     if bk in seen:
                         continue
                 ba = np.asarray(b, np.float64)[:, :2]
+                nb = len(ba)
+                mb = ba[nb // 2]
+                m0, m1 = float(mb[0]), float(mb[1])
+                b0x, b0y = float(ba[0, 0]), float(ba[0, 1])
+                b1x, b1y = float(ba[-1, 0]), float(ba[-1, 1])
+                bx, by = int(math.floor(m0)), int(math.floor(m1))
                 dup = False
-                for kb in out:
-                    ka = b0 if kb is bridge else np.asarray(kb, np.float64)[:, :2]
-                    if len(ba) != len(ka):
-                        continue
-                    mb, mk = ba[len(ba) // 2], ka[len(ka) // 2]
-                    fwd = (abs(float(ba[0, 0] - ka[0, 0])) <= 0.1 and abs(float(ba[0, 1] - ka[0, 1])) <= 0.1
-                           and abs(float(ba[-1, 0] - ka[-1, 0])) <= 0.1 and abs(float(ba[-1, 1] - ka[-1, 1])) <= 0.1
-                           and abs(float(mb[0] - mk[0])) <= 0.1 and abs(float(mb[1] - mk[1])) <= 0.1)
-                    rev = (abs(float(ba[0, 0] - ka[-1, 0])) <= 0.1 and abs(float(ba[0, 1] - ka[-1, 1])) <= 0.1
-                           and abs(float(ba[-1, 0] - ka[0, 0])) <= 0.1 and abs(float(ba[-1, 1] - ka[0, 1])) <= 0.1
-                           and abs(float(mb[0] - mk[0])) <= 0.1 and abs(float(mb[1] - mk[1])) <= 0.1)
-                    if fwd or rev:
-                        dup = True
+                for dx_b in (-1, 0, 1):
+                    for dy_b in (-1, 0, 1):
+                        for k0x, k0y, k1x, k1y, kmx, kmy in buckets.get((nb, bx + dx_b, by + dy_b), ()):
+                            if abs(m0 - kmx) > 0.1 or abs(m1 - kmy) > 0.1:
+                                continue
+                            fwd = (abs(b0x - k0x) <= 0.1 and abs(b0y - k0y) <= 0.1
+                                   and abs(b1x - k1x) <= 0.1 and abs(b1y - k1y) <= 0.1)
+                            rev = (abs(b0x - k1x) <= 0.1 and abs(b0y - k1y) <= 0.1
+                                   and abs(b1x - k0x) <= 0.1 and abs(b1y - k0y) <= 0.1)
+                            if fwd or rev:
+                                dup = True
+                                break
+                        if dup:
+                            break
+                    if dup:
                         break
                 if has_keys:
                     seen.add((bids[idx_b], bparts[idx_b]))
                 if dup:
                     continue
                 out.append(b)
+                _index_line(ba)
         return out
 
     def _end_lift_raw_calc(self, xy):
@@ -10450,12 +10555,21 @@ class _Planner:
         hc = self._cell_enu(home, ground=False)
         if not len(hc["ends"]):
             return None
-        d = dnp.hypot(hc["ends"][:, 0] - xy[0], hc["ends"][:, 1] - xy[1])
-        hit = np.flatnonzero(d <= APPROACH_TOUCH_M)
+        ends_hc = hc["ends"]
+        cand_h = np.flatnonzero(
+            (np.abs(ends_hc[:, 0] - xy[0]) <= APPROACH_TOUCH_M)
+            & (np.abs(ends_hc[:, 1] - xy[1]) <= APPROACH_TOUCH_M)
+        )
+        if not len(cand_h):
+            return None
+        d_sub = dnp.hypot(ends_hc[cand_h, 0] - xy[0], ends_hc[cand_h, 1] - xy[1])
+        hit = cand_h[d_sub <= APPROACH_TOUCH_M]
         if not len(hit):
             return None
         if NEAREST_END:
-            hit = hit[np.argsort(d[hit], kind="stable")]
+            hit = cand_h[d_sub <= APPROACH_TOUCH_M]
+            d_hit = d_sub[d_sub <= APPROACH_TOUCH_M]
+            hit = hit[np.argsort(d_hit, kind="stable")]
         bridge = hc["bridges"][hc["end_of"][int(hit[0])]]
         sol = self._xsolve(bridge) if XS_ON else None
         # the bridge's own cells (a few, it is short): the roads crossing under it and the parts it joins
@@ -12405,7 +12519,7 @@ class _Planner:
 
     def _get_deck_ceil_cache(self, plans, lift, pack=None, keys=None, roads_only=False):
         """Build or return cached precomputed deck slabs for interior ceiling and soffit bounds."""
-        if not plans:
+        if not plans or pack is None or roads_only:
             return None
         lift_f = float(lift)
         p_sig = (tuple(id(p) for p in plans), bool(pack is not None), bool(roads_only))
@@ -15449,7 +15563,26 @@ def bridge_lifts(line, all_bridges, ground_lines, z_at, chain=None, rail_lines=(
     # whole deck ~4.5 m low over BR-343 at Teresina, GitHub #306)
     if s[-1] < 3.0 and not chain:
         return []
-    ground_lines = list(ground_lines)
+    spans_all = [line] + [np.asarray(part, np.float64)[:, :2] for part in (chain or ()) if len(part) >= 2]
+    sx0 = min(float(sp_a[:, 0].min()) for sp_a in spans_all)
+    sy0 = min(float(sp_a[:, 1].min()) for sp_a in spans_all)
+    sx1 = max(float(sp_a[:, 0].max()) for sp_a in spans_all)
+    sy1 = max(float(sp_a[:, 1].max()) for sp_a in spans_all)
+    gpad = JOINT_TOL_M + 1.0
+    gx0, gy0, gx1, gy1 = sx0 - gpad, sy0 - gpad, sx1 + gpad, sy1 + gpad
+    raw_ground = list(ground_lines)
+    ground_lines = []
+    orig_g_idx = []
+    for gi_g, gl_g in enumerate(raw_ground):
+        ga = np.asarray(gl_g, np.float64)[:, :2]
+        if len(ga) < 2:
+            continue
+        if float(ga[:, 0].max()) < gx0 or float(ga[:, 0].min()) > gx1 or float(ga[:, 1].max()) < gy0 or float(ga[:, 1].min()) > gy1:
+            continue
+        ground_lines.append(gl_g)
+        orig_g_idx.append(gi_g)
+    if classes is not None:
+        classes = [classes[gi_g] if gi_g < len(classes) else None for gi_g in orig_g_idx]
     gends = np.array([[g[0][:2], g[-1][:2]] for g in ground_lines], np.float64).reshape(-1, 2) if ground_lines \
         else np.zeros((0, 2))
 
@@ -15479,7 +15612,14 @@ def bridge_lifts(line, all_bridges, ground_lines, z_at, chain=None, rail_lines=(
     arcs = np.array([c[1] for c in cr], np.float64)
     import fast
     fast.require(194, "plan_bridges_joined")
-    bl = _f64_lines(all_bridges)
+    bx0, by0, bx1, by1 = sx0 - 1.0, sy0 - 1.0, sx1 + 1.0, sy1 + 1.0
+    near_bridges = [
+        b for b in all_bridges if len(b) >= 2 and (
+            (bx0 <= float(b[0, 0]) <= bx1 and by0 <= float(b[0, 1]) <= by1)
+            or (bx0 <= float(b[-1, 0]) <= bx1 and by0 <= float(b[-1, 1]) <= by1)
+        )
+    ]
+    bl = _f64_lines(near_bridges)
 
     def joined_ends(own):
         """(first, last): does another bridge part (not own) have an end within 0.75 m of own's first / last point."""
