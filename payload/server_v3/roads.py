@@ -6653,8 +6653,9 @@ def _twin_max_ceilings(lines, zs, extra_pairs, default_clear, widths=None):
         if not np.isfinite(zs[hi]).all() or not np.isfinite(zs[lo]).all() or len(lines[hi]) < 2 or len(lines[lo]) < 1:
             continue
         if pts[hi] is None:
-            p_hi = np.asarray(lines[hi], np.float64)[:, :2]
-            pts[hi] = p_hi
+            pts[hi] = np.asarray(lines[hi], np.float64)[:, :2]
+        if segs[hi] is None:
+            p_hi = pts[hi]
             segs[hi] = _prep_poly_segs(p_hi)
             lo_b[hi] = p_hi.min(0)
             hi_b[hi] = p_hi.max(0)
