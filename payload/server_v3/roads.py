@@ -5428,7 +5428,7 @@ def _bridge_specs(feats, want="bridge", ground_fallback=None):
     way, Kommunalny Bridge in Perm, GitHub #378 by RiDexSS), Sweden's widths, and one carriageway of a divided road
     (dual_carriageways on its ground specs) one carriageway wide, as its approaches (Baltimore's motorways: 18.8 m
     decks on 12 m roads, the user 2026-10-31: "bridge widths dont always match the road widths")."""
-    out = list(_bridge_specs_local(feats, want=want, ground_fallback=ground_fallback, use_cache=False))
+    out = list(_bridge_specs_local(feats, want=want, ground_fallback=ground_fallback, use_cache=True))
     if want in ("bridge", "tunnel") and ground_fallback is None and out:
         _sync_cross_cell_dual_specs(feats, out, lambda other: _bridge_specs_local(other, want=want),
                                     require_named_home=False)
@@ -5612,14 +5612,44 @@ def _tie_beside(lines, zs, specs, measured=None, ground=None):
     g_ends = [np.asarray(g, np.float64)[idx, :2] for g in g_lines if len(g) >= 2 for idx in (0, -1)]
     g_pts = np.asarray(g_ends, np.float64) if g_ends else np.zeros((0, 2), np.float64)
 
+    lo_p = [p.min(0) if len(p) else None for p in pts]
+    hi_p = [p.max(0) if len(p) else None for p in pts]
+    seg_p = []
+    for p in pts:
+        if len(p) >= 2:
+            ab_j = np.diff(p, axis=0)
+            seg_p.append((p[:-1], ab_j, np.maximum((ab_j * ab_j).sum(1), 1e-12)))
+        else:
+            seg_p.append(None)
+
     def project(j, q):
         """(distance, height) of q on part j's line."""
-        P, ab = pts[j][:-1], np.diff(pts[j], axis=0)
-        t = np.clip(((q - P) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-12), 0.0, 1.0)
+        P, ab, L2 = seg_p[j]
+        t = np.clip(((q - P) * ab).sum(1) / L2, 0.0, 1.0)
         near = P + t[:, None] * ab
         d = dnp.hypot(*(q - near).T)
         k = int(np.argmin(d))
         return float(d[k]), float(zs[j][k] + t[k] * (zs[j][k + 1] - zs[j][k]))
+
+    def project_many(j, q_pts):
+        """Vectorized (distances, heights) of all q_pts (m, 2) onto part j's line."""
+        P, ab, L2 = seg_p[j]
+        nq = len(q_pts)
+        d_out = np.empty(nq, np.float64)
+        z_out = np.empty(nq, np.float64)
+        zj = zs[j]
+        for i0 in range(0, nq, 128):
+            sub = q_pts[i0:i0 + 128]
+            t = np.clip(((sub[:, None, 0] - P[None, :, 0]) * ab[None, :, 0]
+                         + (sub[:, None, 1] - P[None, :, 1]) * ab[None, :, 1]) / L2[None, :], 0.0, 1.0)
+            nx = P[None, :, 0] + t * ab[None, :, 0]
+            ny = P[None, :, 1] + t * ab[None, :, 1]
+            d2 = dnp.sq(sub[:, None, 0] - nx) + dnp.sq(sub[:, None, 1] - ny)
+            bk = np.argmin(d2, axis=1)
+            row = np.arange(len(sub))
+            d_out[i0:i0 + 128] = np.sqrt(d2[row, bk])
+            z_out[i0:i0 + 128] = zj[bk] + t[row, bk] * (zj[bk + 1] - zj[bk])
+        return d_out, z_out
 
     own = [z.copy() for z in zs]
 
@@ -5641,15 +5671,21 @@ def _tie_beside(lines, zs, specs, measured=None, ground=None):
         if len(pts[i]) < 2:
             continue
         wi = float(specs[i].width)
+        loi, hii = lo_p[i], hi_p[i]
         for e in (0, -1):
             p = pts[i][e]
             if len(g_pts) and float(dnp.hypot(*(g_pts - p).T).min()) <= 1.5:
                 continue
             best = None
+            px0, py0 = float(p[0]), float(p[1])
             for j in range(n):
                 if j == i or len(pts[j]) < 2:
                     continue
                 wj = float(specs[j].width)
+                pad_j = wj / 2 + 1.0
+                loj, hij = lo_p[j], hi_p[j]
+                if px0 < loj[0] - pad_j or px0 > hij[0] + pad_j or py0 < loj[1] - pad_j or py0 > hij[1] + pad_j:
+                    continue
                 # (its end on the other's deck: at its end, or a few metres off it, where the map starts a ramp beside
                 # its road rather than on its joint: I-95 northbound by the Middle Branch, 2.2 m off, their slabs
                 # overlapping 0.2 m apart in height)
@@ -5682,14 +5718,17 @@ def _tie_beside(lines, zs, specs, measured=None, ground=None):
                 if m == i or len(pts[m]) < 2:
                     continue
                 wm = float(specs[m].width)
-                Pm, abm = pts[m][:-1], np.diff(pts[m], axis=0)
-                L2m = np.maximum((abm * abm).sum(1), 1e-12)
+                reach_m = 0.5 * (wi + wm) + 1.0
+                lom, him = lo_p[m], hi_p[m]
+                if him[0] < loi[0] - reach_m or lom[0] > hii[0] + reach_m or him[1] < loi[1] - reach_m or lom[1] > hii[1] + reach_m:
+                    continue
+                Pm, abm, L2m = seg_p[m]
                 tm = np.clip(((pts[i][:, None, :] - Pm[None]) * abm[None]).sum(2) / L2m[None], 0.0, 1.0)
                 dm = dnp.hypot(*(pts[i][:, None, :] - (Pm[None] + tm[..., None] * abm[None])).transpose(2, 0, 1))
                 km = np.argmin(dm, axis=1)
                 idx_v = np.arange(len(pts[i]))
                 zm_near = own[m][km] + tm[idx_v, km] * (own[m][km + 1] - own[m][km])
-                stk = (dm[idx_v, km] <= 0.5 * (wi + wm) + 1.0) & (zm_near - own[i] >= 5.5)
+                stk = (dm[idx_v, km] <= reach_m) & (zm_near - own[i] >= 5.5)
                 if stk.any():
                     ease_cap[stk] = np.minimum(ease_cap[stk], own[i][stk])
                     if m != j:
@@ -5708,8 +5747,9 @@ def _tie_beside(lines, zs, specs, measured=None, ground=None):
             s_far = arcs[i][-1 if e == 0 else 0]
             pre_z = zs[i].copy()
             tied = []
+            d_all, zj_all = project_many(j, pts[i])
             for k in order:
-                d, zj = project(j, pts[i][k][None])
+                d, zj = float(d_all[k]), float(zj_all[k])
                 if d - (wi + wj) / 2 >= TIE_JOIN_M:
                     sep = k
                     break
@@ -19085,7 +19125,7 @@ def _way_part_phase(feats, i, pts, frame, base_phase=0.0):
 
 def _bridge_chunks(frame, bseen, elev, exact, bridges=None, cells=None, walks=None, shift_of=None, width_of=None,
                    context_of=None, context_m=None, left_hand=False, country=None, sheet_marks=None, surface=None,
-                   in_ground=False):
+                   in_ground=False, walk_trim_fn=None):
     """The chunks of the bridges crossing the tile box `exact` (deck surfaces flagged "deck", their
     centre / edge lines; every bridge chunk "fixed": its z is the deck's, not the ground's). Deck
     heights: from `bridges` (BridgeProfiles: whole chains, shared by every tile), else from the
@@ -19148,19 +19188,29 @@ def _bridge_chunks(frame, bseen, elev, exact, bridges=None, cells=None, walks=No
                             revisit.fault()
                             continue
                         cells.append(features)
+            ctx_expanded = False
             if context_of is not None:
-                walks, shift_of, width_of = context_of(cells)
+                if getattr(context_of, "_supports_trim_fids", False):
+                    ctx_expanded = True
+                else:
+                    walks, shift_of, width_of = context_of(cells)
             if shaped:
                 got, shapes = take((x0 - margin, y0 - margin, x1 + margin, y1 + margin))
             else:
                 got = [(fid, spec, np.c_[xy, z], lon) for fid, spec, xy, z, lon in
                        bridges.parts(cells, (x0 - margin, y0 - margin, x1 + margin, y1 + margin))
                        if np.isfinite(z).all()]
+            if ctx_expanded:
+                tgt_ctx = {d[0] for d in got}
+                walks, shift_of, width_of = context_of(cells, trim_fids=tgt_ctx)
         dd = getattr(bridges, "depth_of", None)
         # (BNE_ROADSHAPE=sheet: the forks from their own wider input, never drawn: _sheet_window_parts)
         # (no cost where no fork can touch the tile: every tile a fork reaches draws its one-way branch)
         wide = (_sheet_window_parts(bridges, frame, cells, exact)
                 if roadshape.SHEET and any(_travel(sp) != 0 for _f, sp, _p, _l in got) else None)
+        if walk_trim_fn is not None:
+            tgt_walks = {d[0] for d in got} | ({d[0] for d in wide} if wide else set())
+            walks = walk_trim_fn(walks, cells, tgt_walks) if tgt_walks else {}
         pf = getattr(bridges, "profiled_ids", None) if roadshape.PROFILE_BUILT and wide is not None else None
         pf = pf() if pf is not None else None
         covered, face_chunks = {}, []
@@ -19178,7 +19228,13 @@ def _bridge_chunks(frame, bseen, elev, exact, bridges=None, cells=None, walks=No
                 else:
                     parts = [(fid, sp, np.c_[xy, z], lon) for fid, sp, xy, z, lon in
                              bridges.parts(full_cells, bbox) if np.isfinite(z).all()]
-                context = context_of(full_cells) if context_of else (walks or {}, shift_of, width_of)
+                if context_of:
+                    if getattr(context_of, "_supports_trim_fids", False):
+                        context = context_of(full_cells, trim_fids={p[0] for p in parts})
+                    else:
+                        context = context_of(full_cells)
+                else:
+                    context = (walks or {}, shift_of, width_of)
                 return roadsurf3_decks.prepare(parts, shapes_in_window, exact, context, dd, frame, country,
                                                surface["cell_fn"], surface.get("lane_memo"), solved)
 
@@ -19223,6 +19279,8 @@ def _bridge_chunks(frame, bseen, elev, exact, bridges=None, cells=None, walks=No
         return chunks_for(ordinary) + face_chunks
     if not bseen:
         return []
+    if walk_trim_fn is not None:
+        walks = walk_trim_fn(walks, cells, None)
     parts = []                                  # (fid, spec, xy (k, 2), lon)
     for fid in sorted(bseen):
         feats, i, spec = bseen[fid]
@@ -21573,12 +21631,15 @@ def _cornered(jcuts, roads):
     return out
 
 
-def _trim_walks_over_ground_roads(frame, deck_walk, bseen, ground_roads, elev, bridges=None):
+def _trim_walks_over_ground_roads(frame, deck_walk, bseen, ground_roads, elev, bridges=None, target_fids=None):
     """Trim or drop overhanging bridge deck sidewalks that encroach horizontally into a parallel lower ground
     carriageway's vertical headroom (< 6.0 m above its top surface)."""
     if not deck_walk or (not ground_roads and len(bseen) < 2):
         return deck_walk
-    w_fids = [fid for fid, (_wm, sides) in deck_walk.items() if sides and fid in bseen]
+    if target_fids is not None:
+        w_fids = [fid for fid in target_fids if fid in deck_walk and deck_walk[fid][1] and fid in bseen]
+    else:
+        w_fids = [fid for fid, (_wm, sides) in deck_walk.items() if sides and fid in bseen]
     if not w_fids:
         return deck_walk
     raw_rings = {}
@@ -21984,36 +22045,57 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
         dwk = deck_walks(bf, bi, road_specs(bf, urban_fn, widths, left_hand), left_hand)
         if dwk:
             deck_walk[fid] = dwk
-    deck_walk = _trim_walks_over_ground_roads(frame, deck_walk, bseen, roads, elev, bridges)
     deck_shift = deck_shift_fn(frame, cells, urban_fn, widths, left_hand)   # (a deck at a merge / split)
     road_copies = copies_of(cells)              # (a joint's taper / shift from its own cell: joint_desc)
     deck_width = deck_width_fn(frame, cells)    # (a deck tapering into another deck)
-    def bridge_context(source_cells):
+    ctx_cache = {}
+
+    def _ctx_bseen(source_cells):
+        cid = tuple(id(bf) for bf in source_cells)
+        got_c = ctx_cache.get(cid)
+        if got_c is None:
+            ew, cb = {}, {}
+            for bf in source_cells:
+                if bf is None or len(bf) == 0:
+                    continue
+                specs = road_specs(bf, urban_fn, widths, left_hand)
+                for bi, bs in enumerate(bridge_specs(bf)):
+                    fid = str(bf.ids[bi])
+                    if bs is not None:
+                        cb.setdefault(fid, (bf, bi, bs))
+                    if bs is not None and fid not in ew:
+                        dwk = deck_walks(bf, bi, specs, left_hand)
+                        if dwk:
+                            ew[fid] = dwk
+            got_c = (ew, cb)
+            ctx_cache[cid] = got_c
+        return got_c
+
+    def bridge_context(source_cells, trim_fids=None):
         # Eligibility must use the same complete source cells as the incident profiles.
-        expanded_walk = {}
-        ctx_bseen = {}
-        for bf in source_cells:
-            if bf is None or len(bf) == 0:
-                continue
-            specs = road_specs(bf, urban_fn, widths, left_hand)
-            for bi, bs in enumerate(bridge_specs(bf)):
-                fid = str(bf.ids[bi])
-                if bs is not None:
-                    ctx_bseen.setdefault(fid, (bf, bi, bs))
-                if bs is not None and fid not in expanded_walk:
-                    dwk = deck_walks(bf, bi, specs, left_hand)
-                    if dwk:
-                        expanded_walk[fid] = dwk
-        expanded_walk = _trim_walks_over_ground_roads(frame, expanded_walk, ctx_bseen, roads, elev, bridges)
-        return (expanded_walk, deck_shift_fn(frame, source_cells, urban_fn, widths, left_hand),
+        ew, cb = _ctx_bseen(source_cells)
+        trimmed = _trim_walks_over_ground_roads(frame, ew, cb, roads, elev, bridges, target_fids=trim_fids)
+        return (trimmed, deck_shift_fn(frame, source_cells, urban_fn, widths, left_hand),
                 deck_width_fn(frame, source_cells))
+
+    bridge_context._supports_trim_fids = True
+
+    def _walk_trim_for_tile(walks_cur, active_cells, tgt_fids):
+        if not walks_cur or (tgt_fids is not None and not tgt_fids):
+            return {} if tgt_fids is not None else walks_cur
+        if active_cells is not cells and active_cells is not None:
+            _ew, cur_bseen = _ctx_bseen(active_cells)
+        else:
+            cur_bseen = bseen
+        return _trim_walks_over_ground_roads(frame, walks_cur, cur_bseen, roads, elev, bridges, target_fids=tgt_fids)
 
     bridge_out = []                             # (BNE_ROADSYS=surface: today's deck chunks its faces stand in for)
     for ch in _bridge_chunks(frame, bseen, elev, (x0, y0, x1, y1), bridges, cells, deck_walk, deck_shift, deck_width,
                              bridge_context, context_m=context_m if traffic_context else None,
                              left_hand=left_hand, country=country, sheet_marks=sheet_marks,
                              surface=v3 if v3_on else None,
-                             in_ground=bool(ROADS_IN_GROUND and terrain_paint)):
+                             in_ground=bool(ROADS_IN_GROUND and terrain_paint),
+                             walk_trim_fn=_walk_trim_for_tile):
         bridge_out.append(ch)
         if ch.get("deck"):
             decks_near.append(ch)
