@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import sys
 import threading
 import time
 import urllib.error
@@ -33,7 +34,9 @@ ALLOWED_RELEASE_URL_PREFIX = (
 )
 MAX_RELEASE_JSON_BYTES = 65536
 ADDON_ID = "beamng-earth-bridge-rail-fixes"
+SOURCE_MOD = "bridge-rail-fixes"
 ADDON_VERSION = "0.6.10"
+_BRIDGE_FIXES_STATES = frozenset({"active", "installed_disabled", "not_installed", "unknown"})
 MAX_SHOT_BYTES = int(1.45 * 1024 * 1024)
 ALLOWED_KINDS = ("bridge", "rail", "tunnel", "road", "other")
 BUNDLED_FIXED_REPORTS = {
@@ -48,8 +51,13 @@ _VERSION_RE = re.compile(r"^v?([0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9]+)*)$")
 _FIXED_CHECK_LOCK = threading.Lock()
 _FIXED_CHECKED_KEYS = set()
 ALLOWED_KEYS = frozenset({
-    "lat", "lon", "kind", "summary", "note", "earthVersion", "addonVersion",
+    "lat", "lon", "kind", "addonId", "sourceMod", "summary", "note",
+    "earthVersion", "addonVersion", "bridgeFixesInstalled", "bridgeFixesState", "bridgeFixesVersion",
     "headingDeg", "altM", "speedMs", "anchorId", "camera", "nearest", "screenshot",
+    "loading_incomplete", "loading_reason", "experimentalFlags",
+})
+_OPTIONAL_TELEMETRY_KEYS = frozenset({
+    "addonId", "sourceMod", "bridgeFixesInstalled", "bridgeFixesState", "bridgeFixesVersion",
     "loading_incomplete", "loading_reason", "experimentalFlags",
 })
 
@@ -236,6 +244,78 @@ def _read_addon_options():
     return {}
 
 
+def detect_solver_patch_active(options=None, raw=None, srv_dir=None):
+    """Return (bridge_fixes_installed_active: bool, bridge_fixes_state: str) from options + active solver state."""
+    opts = options if options is not None else _read_addon_options()
+    if isinstance(opts, dict):
+        if opts.get("applyBridgeRailFixes") is False or opts.get("serverAction") == "Restore original app":
+            return False, "installed_disabled"
+
+    for mod_name in ("earthd", "_brf_orig_earthd", "_taf_orig_earthd", "_tcf_orig_earthd", "__main__"):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        has_brf_stamp = any(
+            hasattr(mod, attr)
+            for attr in ("_earth_bridge_rail_fixes_patch", "_BRF_PATCH_TIER", "_BRF_SOLVER_MODE", "_BRF_APPLY_FIXES")
+        )
+        if not has_brf_stamp:
+            continue
+        apply_flag = getattr(mod, "_BRF_APPLY_FIXES", None)
+        patch_tier = getattr(mod, "_BRF_PATCH_TIER", None)
+        solver_mode = getattr(mod, "_BRF_SOLVER_MODE", None)
+        if apply_flag is False or patch_tier == "client_and_reporter" or solver_mode == "client_only":
+            return False, "installed_disabled"
+        if patch_tier == "full_solver" or apply_flag is True:
+            return True, "active"
+
+    try:
+        import apppaths
+        status_path = Path(apppaths.data_dir()) / "addons" / ADDON_ID / "patch-status.json"
+        if status_path.is_file():
+            st = json.loads(status_path.read_text(encoding="utf-8-sig"))
+            if isinstance(st, dict):
+                if st.get("operation") == "restore" or st.get("state") == "restored":
+                    return False, "not_installed"
+                if (
+                    st.get("applyFixes") is False
+                    or st.get("patchTier") == "client_and_reporter"
+                    or st.get("solverMode") == "client_only"
+                ):
+                    return False, "installed_disabled"
+                if st.get("state") in ("installed", "pending") and st.get("patchTier") == "full_solver":
+                    return True, "active"
+    except Exception:
+        pass
+
+    if isinstance(raw, dict):
+        raw_state = str(raw.get("bridgeFixesState") or "").strip()
+        if raw_state == "not_installed":
+            return False, "not_installed"
+        if raw.get("bridgeFixesInstalled") is False or raw_state == "installed_disabled":
+            return False, "installed_disabled"
+
+    base_srv = Path(srv_dir) if srv_dir is not None else Path(__file__).resolve().parent
+    if os.environ.get("BNE_BRF_ADDON_REV") or (base_srv / "_brf_orig_roads.py").is_file():
+        return True, "active"
+    pc_path = base_srv / "plancache.py"
+    if pc_path.is_file():
+        try:
+            if "BNE_BRF_ADDON_REV" in pc_path.read_text(encoding="utf-8", errors="ignore"):
+                return True, "active"
+            return False, "installed_disabled"
+        except OSError:
+            pass
+
+    if isinstance(raw, dict) and raw.get("bridgeFixesInstalled") is True:
+        raw_state = str(raw.get("bridgeFixesState") or "").strip()
+        state = raw_state if raw_state in _BRIDGE_FIXES_STATES else "active"
+        if state in ("installed_disabled", "not_installed"):
+            return False, state
+        return True, state
+    return False, "installed_disabled"
+
+
 def read_experimental_flags(user_dir=None):
     """Return sanitized list of active BeamNG.Earth experimental switch IDs via guarded import."""
     try:
@@ -300,7 +380,7 @@ def _prepare_screenshot_data_url(shot_path):
     return None
 
 
-def build_payload(msg, shot_path=None, options=None, user_dir=None):
+def build_payload(msg, shot_path=None, options=None, user_dir=None, srv_dir=None):
     """Build a Worker-compatible sanitized report dict from incoming Lua message."""
     raw = dict(msg.get("payload") or {})
     opts = options if options is not None else _read_addon_options()
@@ -311,12 +391,24 @@ def build_payload(msg, shot_path=None, options=None, user_dir=None):
     lat, lon = float(raw["lat"]), float(raw["lon"])
     if not (math.isfinite(lat) and -90.0 <= lat <= 90.0 and math.isfinite(lon) and -180.0 <= lon <= 180.0):
         raise ValueError("Invalid coordinates")
+    bf_installed, bf_state = detect_solver_patch_active(options=opts, raw=raw, srv_dir=srv_dir)
+    raw_bf_ver = raw.get("bridgeFixesVersion")
+    bf_ver = (
+        redact_paths(raw_bf_ver.strip())[:64]
+        if isinstance(raw_bf_ver, str) and raw_bf_ver.strip()
+        else ADDON_VERSION
+    )
     payload = {
         "lat": round(lat, 6),
         "lon": round(lon, 6),
         "kind": kind,
+        "addonId": ADDON_ID,
+        "sourceMod": SOURCE_MOD,
         "summary": redact_paths(str(raw.get("summary") or f"In-game {kind} report @ {lat:.5f}, {lon:.5f}"))[:200],
         "addonVersion": ADDON_VERSION,
+        "bridgeFixesInstalled": bool(bf_installed),
+        "bridgeFixesState": bf_state if bf_state in _BRIDGE_FIXES_STATES else "unknown",
+        "bridgeFixesVersion": bf_ver or ADDON_VERSION,
     }
     for key in ("note", "earthVersion", "anchorId", "loading_reason"):
         val = raw.get(key)
@@ -433,14 +525,14 @@ def upload_report(user_dir, msg, endpoint=DEFAULT_ENDPOINT, timeout_s=20.0, wait
         except urllib.error.HTTPError as err:
             body = err.read().decode("utf-8", errors="replace")[:300]
             unsupported_field = "Unsupported top-level field" in body and any(
-                k in cur_payload for k in ("loading_incomplete", "loading_reason", "experimentalFlags")
+                k in cur_payload for k in _OPTIONAL_TELEMETRY_KEYS
             )
             unsupported_kind = cur_payload.get("kind") == "tunnel" and "kind" in body.lower()
             if err.code == 400 and _attempt < 2 and (unsupported_field or unsupported_kind):
                 nxt = {
                     k: v
                     for k, v in cur_payload.items()
-                    if not (unsupported_field and k in ("loading_incomplete", "loading_reason", "experimentalFlags"))
+                    if not (unsupported_field and k in _OPTIONAL_TELEMETRY_KEYS)
                 }
                 nearest = dict(nxt.get("nearest") or {})
                 tags = []

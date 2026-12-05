@@ -5,6 +5,7 @@ local M = {}
 
 M.LEVEL_ID = 'beamng_earth'
 M.ADDON_ID = 'beamng-earth-bridge-rail-fixes'
+M.SOURCE_MOD = 'bridge-rail-fixes'
 M.ADDON_VERSION = '0.6.10'
 M.DIR = 'beamngEarth/bridge_rail_reports/'
 M.POLL_TIMEOUT_S = 22
@@ -70,6 +71,34 @@ local function sanitizeCategory(v)
   if v == 'bridge' or v == 'rail' or v == 'tunnel' or v == 'road' or v == 'other' then return v end
   return 'bridge'
 end
+
+local function detectBridgeFixesTelemetry(opts, stStatus)
+  local optionsEnabled = true
+  if type(opts) == 'table' then
+    if opts.applyBridgeRailFixes == false or opts.serverAction == 'Restore original app' then
+      optionsEnabled = false
+    end
+  end
+  local solverActive = true
+  if type(stStatus) == 'table' then
+    if stStatus.brfSolverActive == false
+        or stStatus.patchTier == 'client_and_reporter'
+        or stStatus.solverMode == 'client_only' then
+      solverActive = false
+    end
+  end
+  local loadedRoads = type(package) == 'table' and type(package.loaded) == 'table'
+    and package.loaded['beamngEarth/roads'] or nil
+  if type(loadedRoads) == 'table' and type(loadedRoads.COLLIDE_LEAD_S) == 'number'
+      and loadedRoads.COLLIDE_LEAD_S < 22 then
+    solverActive = false
+  end
+  local active = optionsEnabled and solverActive
+  local state = active and 'active' or 'installed_disabled'
+  return active, state, M.ADDON_VERSION
+end
+
+M._detectBridgeFixesTelemetry = detectBridgeFixesTelemetry
 
 local function loadPairCounts(p)
   if type(p) ~= 'table' then return false, 0, 0 end
@@ -511,14 +540,21 @@ function M.captureSilent()
     noteText = noteText .. ' [loading_incomplete: ' .. loadingReason .. ']'
   end
 
+  local bfInstalled, bfState, bfVersion = detectBridgeFixesTelemetry(opts, stStatus)
+
   local payload = {
     lat = lat,
     lon = lon,
     kind = kind,
+    addonId = M.ADDON_ID,
+    sourceMod = M.SOURCE_MOD,
     summary = string.format('In-game %s report @ %.5f, %.5f', kind, lat, lon),
     note = noteText,
     earthVersion = earthVer or (core and core.MOD_VERSION) or nil,
     addonVersion = M.ADDON_VERSION,
+    bridgeFixesInstalled = bfInstalled,
+    bridgeFixesState = bfState,
+    bridgeFixesVersion = bfVersion,
     headingDeg = headingDeg,
     altM = altM,
     speedMs = speedMs,

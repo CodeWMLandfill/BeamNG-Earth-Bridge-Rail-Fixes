@@ -39,11 +39,20 @@ const ALLOWED_KINDS = new Set([
   "routing",
 ]);
 const AUTODRIVE_ONLY_KINDS = new Set(["autodrive", "traffic", "overtake", "routing"]);
+const BRIDGE_INFRA_KINDS = new Set(["bridge", "rail", "tunnel", "road"]);
 const AUTODRIVE_ADDON_IDS = new Set([
   "beamng-earth-autodrive-fixes",
   "beamng-earth-traffic-and-autod",
   "beamng-earth-traffic-and-autodrive-fixes",
   "beamng-earth-traffic-autodrive-fixes",
+]);
+const AUTODRIVE_SOURCE_MODS = new Set(["autodrive-fixes"]);
+const BRIDGE_FIXES_ADDON_ID = "beamng-earth-bridge-rail-fixes";
+const ALLOWED_BRIDGE_FIXES_STATES = new Set([
+  "active",
+  "installed_disabled",
+  "not_installed",
+  "unknown",
 ]);
 const ALLOWED_TOP_LEVEL_KEYS = new Set([
   "lat",
@@ -52,8 +61,12 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
   "summary",
   "note",
   "addonId",
+  "sourceMod",
   "earthVersion",
   "addonVersion",
+  "bridgeFixesInstalled",
+  "bridgeFixesState",
+  "bridgeFixesVersion",
   "headingDeg",
   "altM",
   "speedMs",
@@ -542,6 +555,10 @@ function validateAndSanitizeReport(raw) {
     const addonId = sanitizeText(raw.addonId, MAX_SHORT_TEXT_CHARS, "addonId", false);
     if (addonId) report.addonId = addonId;
   }
+  if (raw.sourceMod !== undefined && raw.sourceMod !== null) {
+    const sourceMod = sanitizeText(raw.sourceMod, MAX_SHORT_TEXT_CHARS, "sourceMod", false);
+    if (sourceMod) report.sourceMod = sourceMod;
+  }
   if (raw.summary !== undefined && raw.summary !== null) {
     const summary = sanitizeText(raw.summary, MAX_SUMMARY_CHARS, "summary", false);
     if (summary) report.summary = summary;
@@ -557,6 +574,28 @@ function validateAndSanitizeReport(raw) {
   if (raw.addonVersion !== undefined && raw.addonVersion !== null) {
     const v = sanitizeText(raw.addonVersion, MAX_VERSION_CHARS, "addonVersion", false);
     if (v) report.addonVersion = v;
+  }
+  if (raw.bridgeFixesInstalled !== undefined && raw.bridgeFixesInstalled !== null) {
+    if (typeof raw.bridgeFixesInstalled !== "boolean") {
+      throw new ValidationError("bridgeFixesInstalled must be a boolean");
+    }
+    report.bridgeFixesInstalled = raw.bridgeFixesInstalled;
+  }
+  if (raw.bridgeFixesState !== undefined && raw.bridgeFixesState !== null) {
+    if (typeof raw.bridgeFixesState !== "string") {
+      throw new ValidationError("bridgeFixesState must be a string");
+    }
+    const state = raw.bridgeFixesState.trim();
+    if (!ALLOWED_BRIDGE_FIXES_STATES.has(state)) {
+      throw new ValidationError(
+        'bridgeFixesState must be one of: "active", "installed_disabled", "not_installed", "unknown"'
+      );
+    }
+    report.bridgeFixesState = state;
+  }
+  if (raw.bridgeFixesVersion !== undefined && raw.bridgeFixesVersion !== null) {
+    const bfv = sanitizeText(raw.bridgeFixesVersion, MAX_VERSION_CHARS, "bridgeFixesVersion", false);
+    if (bfv) report.bridgeFixesVersion = bfv;
   }
   if (raw.headingDeg !== undefined && raw.headingDeg !== null) {
     report.headingDeg = Number(clampFiniteNumber(raw.headingDeg, -360, 360, "headingDeg").toFixed(2));
@@ -793,25 +832,57 @@ function resolveWorkerName(env) {
   return WORKER_NAME_RE.test(candidate) ? candidate : DEFAULT_WORKER_NAME;
 }
 
-function isAutodriveReport(report) {
+export function isAutodriveReport(report) {
   if (!report || typeof report !== "object") {
     return false;
   }
-  if (typeof report.addonId === "string" && AUTODRIVE_ADDON_IDS.has(report.addonId)) {
-    return true;
+  const isAutodriveAddon =
+    (typeof report.addonId === "string" && AUTODRIVE_ADDON_IDS.has(report.addonId)) ||
+    (typeof report.sourceMod === "string" && AUTODRIVE_SOURCE_MODS.has(report.sourceMod)) ||
+    Boolean(
+      report.nearest &&
+        typeof report.nearest === "object" &&
+        typeof report.nearest.addonId === "string" &&
+        AUTODRIVE_ADDON_IDS.has(report.nearest.addonId)
+    );
+  if (typeof report.kind === "string" && BRIDGE_INFRA_KINDS.has(report.kind)) {
+    if (report.kind !== "road") {
+      return false;
+    }
+    return isAutodriveAddon;
   }
-  if (
-    report.nearest &&
-    typeof report.nearest === "object" &&
-    typeof report.nearest.addonId === "string" &&
-    AUTODRIVE_ADDON_IDS.has(report.nearest.addonId)
-  ) {
+  if (isAutodriveAddon) {
     return true;
   }
   if (typeof report.kind === "string" && AUTODRIVE_ONLY_KINDS.has(report.kind)) {
     return true;
   }
-  if (report.drivingTelemetry !== undefined && report.drivingTelemetry !== null) {
+  if (
+    report.drivingTelemetry !== undefined &&
+    report.drivingTelemetry !== null &&
+    report.sourceMod === undefined &&
+    report.addonId === undefined
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function hasBridgeFixesActive(report) {
+  if (!report || typeof report !== "object") {
+    return false;
+  }
+  if (
+    report.bridgeFixesInstalled === false ||
+    report.bridgeFixesState === "not_installed" ||
+    report.bridgeFixesState === "installed_disabled"
+  ) {
+    return false;
+  }
+  if (report.bridgeFixesInstalled === true) {
+    return true;
+  }
+  if (report.addonId === BRIDGE_FIXES_ADDON_ID) {
     return true;
   }
   return false;
@@ -819,20 +890,28 @@ function isAutodriveReport(report) {
 
 function resolveGitHubConfig(env, report = null) {
   const defaultRepo = typeof env?.GITHUB_REPO === "string" ? env.GITHUB_REPO.trim() : "";
+  const baseRepo = typeof env?.BASE_GITHUB_REPO === "string" ? env.BASE_GITHUB_REPO.trim() : "";
   const autodriveRepo =
     typeof env?.AUTODRIVE_GITHUB_REPO === "string" ? env.AUTODRIVE_GITHUB_REPO.trim() : "";
   const defaultValid = REPO_SLUG_RE.test(defaultRepo);
+  const baseValid = REPO_SLUG_RE.test(baseRepo);
   const autodriveValid = REPO_SLUG_RE.test(autodriveRepo);
-  const forAutodrive = isAutodriveReport(report);
-  const repo = forAutodrive ? autodriveRepo : defaultRepo;
+
+  const hasReport = report !== null && typeof report === "object";
+  const forAutodrive = hasReport ? isAutodriveReport(report) : false;
+  const bridgeFixesActive = hasReport && !forAutodrive ? hasBridgeFixesActive(report) : true;
+  const forBaseBridge = hasReport && !forAutodrive && !bridgeFixesActive;
+  const repo = forAutodrive ? autodriveRepo : forBaseBridge ? baseRepo : defaultRepo;
   const token = typeof env?.GITHUB_TOKEN === "string" ? env.GITHUB_TOKEN.trim() : "";
   const branch = resolveBranch(env);
   const workerName = resolveWorkerName(env);
   const repoValid = REPO_SLUG_RE.test(repo);
-  const anyRepoValid = defaultValid || autodriveValid;
+  const anyRepoValid = defaultValid || baseValid || autodriveValid;
   return {
     repo,
     forAutodrive,
+    forBaseBridge,
+    bridgeFixesActive,
     token,
     branch,
     workerName,
@@ -1112,11 +1191,25 @@ function formatIssuePayload(config, id, createdAt, report, reportPath, shotPath)
   if (report.addonId !== undefined) {
     rows.push(["Addon ID", `\`${escapeCodeCell(report.addonId)}\``]);
   }
+  if (report.sourceMod !== undefined) {
+    rows.push(["Source Mod", `\`${escapeCodeCell(report.sourceMod)}\``]);
+  }
   if (report.earthVersion !== undefined) {
     rows.push(["Earth Version", `\`${escapeCodeCell(report.earthVersion)}\``]);
   }
   if (report.addonVersion !== undefined) {
     rows.push(["Addon Version", `\`${escapeCodeCell(report.addonVersion)}\``]);
+  }
+  if (report.bridgeFixesInstalled !== undefined) {
+    rows.push(["Bridge Fixes Installed", `\`${report.bridgeFixesInstalled}\``]);
+  } else if (!config.forAutodrive) {
+    rows.push(["Bridge Fixes Installed", `\`${Boolean(config.bridgeFixesActive)}\``]);
+  }
+  if (report.bridgeFixesState !== undefined) {
+    rows.push(["Bridge Fixes State", `\`${escapeCodeCell(report.bridgeFixesState)}\``]);
+  }
+  if (report.bridgeFixesVersion !== undefined) {
+    rows.push(["Bridge Fixes Version", `\`${escapeCodeCell(report.bridgeFixesVersion)}\``]);
   }
   if (report.experimentalFlags !== undefined) {
     rows.push([
@@ -1196,10 +1289,27 @@ function formatIssuePayload(config, id, createdAt, report, reportPath, shotPath)
     lines.push("", "## Screenshot", "", `![Report screenshot](${shotUrl})`, "", shotUrl);
   }
 
+  const labels = ["user-report", report.kind];
+  if (!config.forAutodrive) {
+    labels.push(
+      config.bridgeFixesActive ? "with-bridge-fixes" : "base-game-no-bridge-fixes"
+    );
+  } else if (report.bridgeFixesInstalled !== undefined || report.bridgeFixesState !== undefined) {
+    labels.push(
+      hasBridgeFixesActive(report) ? "with-bridge-fixes" : "base-game-no-bridge-fixes"
+    );
+  }
+  if (typeof report.sourceMod === "string" && report.sourceMod.length > 0) {
+    const safeSourceLabel = report.sourceMod.replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 42);
+    if (safeSourceLabel) {
+      labels.push(`source:${safeSourceLabel}`);
+    }
+  }
+
   return {
     title,
     body: lines.join("\n"),
-    labels: ["user-report", report.kind],
+    labels,
   };
 }
 
@@ -1336,7 +1446,9 @@ export default {
               ok: false,
               error: ghConfig.forAutodrive
                 ? "AutoDrive collector GitHub repository is not configured"
-                : "Collector GitHub repository is not configured",
+                : ghConfig.forBaseBridge
+                  ? "Base collector GitHub repository is not configured"
+                  : "Collector GitHub repository is not configured",
             },
             503,
             env
