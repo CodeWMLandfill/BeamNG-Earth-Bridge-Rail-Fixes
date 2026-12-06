@@ -1,5 +1,5 @@
 {
-  "version": "0.6.10",
+  "version": "0.6.11",
   "options": [
     {
       "key": "applyBridgeRailFixes",
@@ -13,7 +13,7 @@
       "label": "Enable 1-hotkey spot reporter (Ctrl+Shift+B)",
       "type": "bool",
       "default": true,
-      "help": "Press Ctrl+Shift+B while driving to send a quick screenshot and map location without pausing."
+      "help": "Press Ctrl+Shift+B while driving to send a quick screenshot and map location without pausing. Rebind the hotkey anytime in BeamNG Options -> Controls -> Bindings."
     },
     {
       "key": "notifyFixedReports",

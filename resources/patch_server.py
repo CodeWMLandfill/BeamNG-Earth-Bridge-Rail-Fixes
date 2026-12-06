@@ -30,8 +30,8 @@ import uuid
 import zipfile
 import zlib
 
-VERSION = "0.6.10"
-MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_6_10"
+VERSION = "0.6.11"
+MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_6_11"
 MARKER_PREFIX = "EARTH_BRIDGE_RAIL_FIXES_"
 TAG = "earthBridgeRailFixes"
 MAX_SOLVER_FAST_VERSION = 305
@@ -39,11 +39,14 @@ MIN_V2_SOLVER_FAST_VERSION = 621
 MAX_V2_SOLVER_FAST_VERSION = 640
 MIN_V3_SOLVER_FAST_VERSION = 670
 MAX_V3_SOLVER_FAST_VERSION = 685
+MIN_V4_SOLVER_FAST_VERSION = 698
+MAX_V4_SOLVER_FAST_VERSION = 720
 TIER_FULL_SOLVER = "full_solver"
 TIER_CLIENT_AND_REPORTER = "client_and_reporter"
 SOLVER_MODE_DIRECT = "direct"
 SOLVER_MODE_V2 = "server_v2"
 SOLVER_MODE_V3 = "server_v3"
+SOLVER_MODE_V4 = "server_v4"
 SOLVER_MODE_CLIENT_ONLY = "client_only"
 ORIG_EARTHD_MODULE = "_brf_orig_earthd"
 SIBLING_ORIG_EARTHD_MODULES = (
@@ -99,9 +102,29 @@ V3_FULL_OVERLAY_MODULES = (
     "roads",
     "tunnellids",
 )
+V4_FULL_OVERLAY_MODULES = (
+    "bridgetypes",
+    "buildings",
+    "carriageways",
+    "fences",
+    "furniture",
+    "gradesep",
+    "grading",
+    "guardrails",
+    "plancache",
+    "portals",
+    "railprofile",
+    "rails",
+    "railways",
+    "roadmesh",
+    "roads",
+    "surface",
+    "tunnellids",
+)
 OVERLAY_SOLVER_SPECS = (
     (SOLVER_MODE_V2, "server_v2", V2_FULL_OVERLAY_MODULES, MIN_V2_SOLVER_FAST_VERSION, MAX_V2_SOLVER_FAST_VERSION),
     (SOLVER_MODE_V3, "server_v3", V3_FULL_OVERLAY_MODULES, MIN_V3_SOLVER_FAST_VERSION, MAX_V3_SOLVER_FAST_VERSION),
+    (SOLVER_MODE_V4, "server_v4", V4_FULL_OVERLAY_MODULES, MIN_V4_SOLVER_FAST_VERSION, MAX_V4_SOLVER_FAST_VERSION),
 )
 
 
@@ -609,15 +632,27 @@ def patch_roads_lua_bytes(raw_bytes, fallback_bytes=None):
         + "  -- or near another vehicle's collision island (collisionfoci.lua: other players' cars, traffic)\n",
         "collideNear_viewAt",
     )
-    norm = _patch_lua_section(
-        norm,
-        "local function queueGeoParts(key, t, data)",
-        "local function partShape(t, what)",
-        ("hasRailCol(t.parts)",),
-        "  local leanRail = t.parts.railcol ~= nil\n",
-        "  local leanRail = hasRailCol(t.parts)\n",
-        "queueGeoParts_leanRail",
-    )
+    has_geo_render_only = "local function geoRenderOnly(what, t)" in norm
+    if has_geo_render_only:
+        norm = _patch_lua_section(
+            norm,
+            "local function geoRenderOnly(what, t)",
+            "local function queueGeoParts(",
+            ("hasRailCol(parts)",),
+            "or (parts.railcol ~= nil and isRailDrawn(what))",
+            "or (hasRailCol(parts) and isRailDrawn(what))",
+            "geoRenderOnly_leanRail",
+        )
+    else:
+        norm = _patch_lua_section(
+            norm,
+            "local function queueGeoParts(key, t, data)",
+            "local function partShape(t, what)",
+            ("hasRailCol(t.parts)",),
+            "  local leanRail = t.parts.railcol ~= nil\n",
+            "  local leanRail = hasRailCol(t.parts)\n",
+            "queueGeoParts_leanRail",
+        )
     norm = _patch_lua_section(
         norm,
         "local function queueGeoParts(key, t, data)",
@@ -627,15 +662,16 @@ def patch_roads_lua_bytes(raw_bytes, fallback_bytes=None):
         "      if q.renderOnly or q.what == 'deck' or M.collideNear(t) then walkQ[#walkQ + 1] = q else parked[#parked + 1] = q end\n",
         "queueGeoParts_deck",
     )
-    norm = _patch_lua_section(
-        norm,
-        "function M.onExact(",
-        "function M.onTile(",
-        ("hasRailCol(t.parts)",),
-        "or (t.parts.railcol ~= nil and isRailDrawn(what)) }",
-        "or (hasRailCol(t.parts) and isRailDrawn(what)) }",
-        "onExact_leanRail",
-    )
+    if not has_geo_render_only:
+        norm = _patch_lua_section(
+            norm,
+            "function M.onExact(",
+            "function M.onTile(",
+            ("hasRailCol(t.parts)",),
+            "or (t.parts.railcol ~= nil and isRailDrawn(what)) }",
+            "or (hasRailCol(t.parts) and isRailDrawn(what)) }",
+            "onExact_leanRail",
+        )
     norm = _patch_lua_section(
         norm,
         "function M.onTile(",
@@ -728,12 +764,20 @@ def unpatch_roads_lua_bytes(raw_bytes):
     if not raw_bytes:
         return raw_bytes
     text = raw_bytes.decode("utf-8-sig")
-    if "EARTH_BRIDGE_RAIL_FIXES_" not in text and "local function hasRailCol" not in text:
-        return raw_bytes
     crlf = "\r\n" in text
-    norm = _ROADS_HEADER_RE.sub("", text.replace("\r\n", "\n"))
+    lf_text = text.replace("\r\n", "\n")
+    had_brf_railcol_helper = _HAS_RAILCOL_HELPER in lf_text
+    if (
+        "EARTH_BRIDGE_RAIL_FIXES_" not in lf_text
+        and not had_brf_railcol_helper
+        and "M.COLLIDE_LEAD_S = 22\n" not in lf_text
+        and "_brfInstallTerHoleKeep" not in lf_text
+    ):
+        return raw_bytes
+    norm = _ROADS_HEADER_RE.sub("", lf_text)
     norm = norm.replace("M.COLLIDE_LEAD_S = 22\n", "M.COLLIDE_LEAD_S = 14\n", 1)
-    norm = norm.replace(_HAS_RAILCOL_HELPER, "", 1)
+    if had_brf_railcol_helper:
+        norm = norm.replace(_HAS_RAILCOL_HELPER, "", 1)
     norm = norm.replace(_TER_HOLE_KEEP_HELPER, "", 1)
     hoisted_viewat = (
         "local lastDir = nil         -- unit { x, y } of the player's motion at FAST_MS or more, else nil\n"
@@ -753,27 +797,35 @@ def unpatch_roads_lua_bytes(raw_bytes):
         if orig_viewat_anchor in norm and orig_viewat_line not in norm:
             norm = norm.replace(orig_viewat_anchor, orig_viewat_line, 1)
     norm = norm.replace(_COLLIDE_NEAR_VIEWAT_BLOCK, "", 1)
-    norm = norm.replace("  local leanRail = hasRailCol(t.parts)\n", "  local leanRail = t.parts.railcol ~= nil\n", 1)
+    if had_brf_railcol_helper:
+        norm = norm.replace(
+            "or (hasRailCol(parts) and isRailDrawn(what))",
+            "or (parts.railcol ~= nil and isRailDrawn(what))",
+            1,
+        )
+        norm = norm.replace("  local leanRail = hasRailCol(t.parts)\n", "  local leanRail = t.parts.railcol ~= nil\n", 1)
     norm = norm.replace(
         "      if q.renderOnly or q.what == 'deck' or M.collideNear(t) then walkQ[#walkQ + 1] = q else parked[#parked + 1] = q end\n",
         "      if q.renderOnly or M.collideNear(t) then walkQ[#walkQ + 1] = q else parked[#parked + 1] = q end\n",
         1,
     )
-    norm = norm.replace(
-        "or (hasRailCol(t.parts) and isRailDrawn(what)) }",
-        "or (t.parts.railcol ~= nil and isRailDrawn(what)) }",
-        1,
-    )
+    if had_brf_railcol_helper:
+        norm = norm.replace(
+            "or (hasRailCol(t.parts) and isRailDrawn(what)) }",
+            "or (t.parts.railcol ~= nil and isRailDrawn(what)) }",
+            1,
+        )
     norm = norm.replace(
         "    walkQ[#walkQ + 1] = { key = key, walk = data.wire, what = 'wire', tile = tiles[key], renderOnly = true }\n",
         "    walkQ[#walkQ + 1] = { key = key, walk = data.wire, what = 'wire', tile = tiles[key] }\n",
         1,
     )
-    norm = norm.replace(
-        "  local leanRail = hasRailCol(data, true)\n",
-        "  local leanRail = type(data.railcol) == 'table' and data.railcol.shape ~= nil\n",
-        1,
-    )
+    if had_brf_railcol_helper:
+        norm = norm.replace(
+            "  local leanRail = hasRailCol(data, true)\n",
+            "  local leanRail = type(data.railcol) == 'table' and data.railcol.shape ~= nil\n",
+            1,
+        )
     norm = norm.replace(
         "      if q.renderOnly or q.what == 'deck' or M.collideNear(tiles[key]) then walkQ[#walkQ + 1] = q else parked[#parked + 1] = q end\n",
         "      if q.renderOnly or M.collideNear(tiles[key]) then walkQ[#walkQ + 1] = q else parked[#parked + 1] = q end\n",
@@ -1084,6 +1136,10 @@ def _payload_v2_module_exports(payload_dir):
 
 def _payload_v3_module_exports(payload_dir):
     return _payload_overlay_module_exports(payload_dir, "server_v3", V3_FULL_OVERLAY_MODULES)
+
+
+def _payload_v4_module_exports(payload_dir):
+    return _payload_overlay_module_exports(payload_dir, "server_v4", V4_FULL_OVERLAY_MODULES)
 
 
 def _extract_fast_min_version_from_code(fast_co):
@@ -1497,7 +1553,11 @@ def _server_cache_rev(payload_dir):
         if src_path.is_file():
             h.update(b"v1:" + mod.encode("utf-8") + b"\0")
             h.update(src_path.read_bytes() + b"\0")
-    for tag, subdir, mods in (("v2", "server_v2", V2_FULL_OVERLAY_MODULES), ("v3", "server_v3", V3_FULL_OVERLAY_MODULES)):
+    for tag, subdir, mods in (
+        ("v2", "server_v2", V2_FULL_OVERLAY_MODULES),
+        ("v3", "server_v3", V3_FULL_OVERLAY_MODULES),
+        ("v4", "server_v4", V4_FULL_OVERLAY_MODULES),
+    ):
         srv_ov = payload_root / subdir
         if srv_ov.is_dir():
             for mod in mods:

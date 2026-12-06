@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.11
+
+### BeamNG.Earth 1.11.0-beta / 1.11.1-beta / dev.685+ Compatibility & CI Hardening
+- Adds full `BeamNG.Earth` `1.11.0-beta`, `1.11.1-beta`, and `1.11.1-beta.dev.685+` compatibility with a dual `1.10.x` + `1.11.x` client `roads.lua` patcher supporting the upstream `geoRenderOnly` refactor, `deckCol1` / `leanDeck` streaming, and `trackInstalledDeck` while preserving byte-exact roundtrip unpatching across both generations.
+- Adds the `server_v4` 17-module `full_solver` overlay (`fast.MIN_VERSION` `698..720`) forward-ported cleanly onto `v1.11.1-beta.dev.685+` while keeping `server_v2` and `server_v3` (`1.10.1-beta`) untouched.
+- Hardens `roads.lua` `hasRailCol` unpatching for upstream post-PR rail-collider refactors and clarifies the `enableOneHotkeyReport` Controls -> Bindings description in `beamngEarth_addon.json`.
+- Adds automated `.github/workflows/upstream-compat.yml` CI validating latest upstream beta and `dev.*` releases with CArchive, PYZ, LuaJIT 2.1 syntax, and byte-exact SHA-256 restore checks.
+
 ## v0.6.10
 
 ### Active Shoulder Guards, Inland Water Clearance, Gore Aprons & Rail Speedup

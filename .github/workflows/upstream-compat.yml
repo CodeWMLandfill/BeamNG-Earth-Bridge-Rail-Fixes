@@ -1,0 +1,282 @@
+name: Upstream BeamNG.Earth Compatibility Watch
+
+on:
+  schedule:
+    - cron: "15 */2 * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - "payload/**"
+      - "resources/**"
+      - "tools/**"
+      - ".github/workflows/upstream-compat.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-upstream-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install LuaJIT test runner dependency
+        run: python -m pip install lupa
+
+      - name: Run Python unit & privacy/compat tests
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath "tests") {
+              python -m unittest discover -s tests -v
+          } else {
+              Write-Host "No tests/ directory in public mirror; skipping local unittest discover."
+          }
+
+      - name: Run Cloudflare Worker tests
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath "worker/worker.test.js") {
+              node --test worker/worker.test.js
+          } else {
+              Write-Host "No worker/worker.test.js present; skipping worker tests."
+          }
+
+      - name: Resolve latest beta and latest dev.* TecnaGamer/BeamNG.Earth releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $probeDir = Join-Path $env:RUNNER_TEMP "bnge_upstream_probe"
+          if (Test-Path -LiteralPath $probeDir) {
+              Remove-Item -LiteralPath $probeDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $probeDir | Out-Null
+
+          $relsJson = gh api "repos/TecnaGamer/BeamNG.Earth/releases?per_page=20"
+          $rels = $relsJson | ConvertFrom-Json | Where-Object { -not $_.draft }
+
+          $betaRel = $rels | Where-Object {
+              (-not $_.prerelease) -and ($_.assets | Where-Object { $_.name -like "*.exe" })
+          } | Select-Object -First 1
+
+          $devRel = $rels | Where-Object {
+              ($_.tag_name -match '\.dev\.\d+$') -and ($_.assets | Where-Object { $_.name -like "*.exe" })
+          } | Select-Object -First 1
+
+          $targets = @()
+          foreach ($rel in @($betaRel, $devRel)) {
+              if ($null -eq $rel) { continue }
+              if ($targets | Where-Object { $_.tag -eq $rel.tag_name }) { continue }
+              $tagDir = Join-Path $probeDir $rel.tag_name
+              New-Item -ItemType Directory -Path $tagDir | Out-Null
+              gh release download $rel.tag_name -R TecnaGamer/BeamNG.Earth -p "*.exe" -D $tagDir
+              $exe = Get-ChildItem -LiteralPath $tagDir -Filter "*.exe" | Select-Object -First 1
+              if (-not $exe) {
+                  throw "No Windows .exe asset found in TecnaGamer/BeamNG.Earth release $($rel.tag_name)."
+              }
+              Write-Host "Downloaded $($rel.tag_name): $($exe.Name) ($($exe.Length) bytes)"
+              $targets += [PSCustomObject]@{ tag = $rel.tag_name; exe = $exe.FullName }
+          }
+          if ($targets.Count -eq 0) {
+              throw "Could not resolve any TecnaGamer/BeamNG.Earth Windows .exe releases."
+          }
+          $manifestPath = Join-Path $probeDir "targets.json"
+          $targets | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifestPath -Encoding utf8
+          "UPSTREAM_TARGETS_JSON=$manifestPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Probe CArchive, PYZ, LuaJIT syntax, and byte-exact SHA-256 restore on beta and dev.*
+        shell: pwsh
+        run: |
+          python -c @"
+          import ast
+          import dis
+          import hashlib
+          import json
+          import marshal
+          from pathlib import Path
+          import sys
+          import zlib
+          from lupa import luajit21
+
+          sys.path.insert(0, 'resources')
+          import patch_server
+
+          lua = luajit21.LuaRuntime()
+          check_lua = lua.eval(
+              'function(src, name) local fn, err = loadstring(src, name); '
+              'if fn then return true, "" else return false, tostring(err) end end'
+          )
+
+          raw_targets = json.loads(Path(r'''$env:UPSTREAM_TARGETS_JSON''').read_text(encoding='utf-8-sig'))
+          targets = raw_targets if isinstance(raw_targets, list) else [raw_targets]
+          payload_dir = Path('payload')
+
+          def walk_codes(co):
+              yield co
+              for c in co.co_consts:
+                  if hasattr(c, 'co_code'):
+                      yield from walk_codes(c)
+
+          for item in targets:
+              tag = item['tag']
+              exe = Path(item['exe'])
+              orig_bytes = exe.read_bytes()
+              orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+              print(f'=== Testing {exe.name} (tag={tag}, sha256={orig_sha}) ===')
+
+              info = patch_server.inspect_target(exe)
+              print('Inspect result:', json.dumps(info, indent=2))
+              if not info['compatible']:
+                  raise SystemExit(f'Upstream executable incompatible ({tag}): {info[\"reason\"]}')
+
+              # 1. Mod-only apply + byte-exact restore
+              mod_only = patch_server.install_target(
+                  exe, payload_dir, apply_immediately=True, apply_fixes=False, enable_reporter=True
+              )
+              assert mod_only['state'] == 'installed', mod_only
+              rest0 = patch_server.restore_target(exe, cleanup=True)
+              assert rest0['state'] == 'restored', rest0
+              assert hashlib.sha256(exe.read_bytes()).hexdigest() == orig_sha, f'Mod-only restore mismatch ({tag})'
+
+              # 2. Full apply (server_v4 / overlay / direct + client Lua)
+              applied = patch_server.install_target(
+                  exe, payload_dir, apply_immediately=True, apply_fixes=True, enable_reporter=True
+              )
+              assert applied['state'] == 'installed', applied
+              solver_mode = applied.get('solverMode') or info.get('solverMode') or ''
+
+              patched_bytes = exe.read_bytes()
+              start, _toff, _cpos, _py, _lib, entries = patch_server.archive_entries(patched_bytes)
+              emap = {e[7]: e for e in entries}
+              lua_checked = 0
+              for req_mod in (
+                  patch_server.MOD_ROADS_LUA,
+                  patch_server.MOD_BUGREPORT_LUA,
+                  patch_server.MOD_ACTIONS_JSON,
+                  patch_server.MOD_KEYMAP_JSON,
+                  patch_server.MOD_SCRIPT_LUA,
+              ):
+                  win_k = req_mod.replace('/', '\\')
+                  assert win_k in emap, f'Missing patched CArchive entry ({tag}): {win_k}'
+                  if req_mod.endswith('.lua'):
+                      e = emap[win_k]
+                      raw = patched_bytes[start + e[1]:start + e[1] + e[2]]
+                      body = zlib.decompress(raw) if e[4] else raw
+                      ok, err = check_lua(body.decode('utf-8'), req_mod)
+                      assert ok, f'LuaJIT syntax error in {req_mod} ({tag}): {err}'
+                      lua_checked += 1
+
+              pyz_e = [e for e in entries if e[5] == b'z'][0]
+              raw_pyz = patched_bytes[start + pyz_e[1]:start + pyz_e[1] + pyz_e[2]]
+              pyz = zlib.decompress(raw_pyz) if pyz_e[4] else raw_pyz
+              _offset, _magic, toc = patch_server._read_pyz_toc(pyz)
+
+              ov_subdir, ov_mods = patch_server._overlay_spec_for_mode(solver_mode)
+              if ov_subdir and ov_mods:
+                  check_mods = list(ov_mods) + ['bridge_rail_report']
+                  src_dir = payload_dir / ov_subdir
+              elif solver_mode == patch_server.SOLVER_MODE_DIRECT:
+                  check_mods = list(patch_server.SERVER_MODULES) + ['bridge_rail_report']
+                  src_dir = payload_dir / 'server'
+              else:
+                  check_mods = ['bridge_rail_report']
+                  src_dir = None
+
+              patched_exports = {}
+              for mod in check_mods:
+                  assert mod in toc, f'Missing patched PYZ module ({tag}, mode={solver_mode}): {mod}'
+                  _kind, pos, length = toc[mod]
+                  code = marshal.loads(zlib.decompress(pyz[pos:pos + length]))
+                  assert code is not None
+                  patched_exports[mod] = {
+                      ins.argval for ins in dis.get_instructions(code)
+                      if ins.opname in ('STORE_NAME', 'STORE_GLOBAL')
+                  }
+
+              replaced_set = set(patched_exports)
+              missing_exports = []
+              for caller, (_ispkg, cpos, clen) in sorted(toc.items()):
+                  if (
+                      caller in replaced_set
+                      or caller == 'bench_pose'
+                      or caller.startswith(patch_server.SIBLING_ORIG_PREFIXES)
+                      or '.' in caller
+                  ):
+                      continue
+                  try:
+                      root_co = marshal.loads(zlib.decompress(pyz[cpos:cpos + clen]))
+                  except Exception:
+                      continue
+                  mod_aliases = {}
+                  for co in walk_codes(root_co):
+                      ins_list = list(dis.get_instructions(co))
+                      local_aliases = dict(mod_aliases)
+                      for i, ins in enumerate(ins_list):
+                          if ins.opname == 'IMPORT_NAME' and ins.argval in patched_exports:
+                              tmod = ins.argval
+                              if i + 1 < len(ins_list) and ins_list[i + 1].opname in ('STORE_NAME', 'STORE_GLOBAL', 'STORE_FAST'):
+                                  alias = ins_list[i + 1].argval
+                                  local_aliases[alias] = tmod
+                                  if co is root_co:
+                                      mod_aliases[alias] = tmod
+                              j = i + 1
+                              while j < len(ins_list) and ins_list[j].opname in ('IMPORT_FROM', 'STORE_NAME', 'STORE_FAST', 'STORE_GLOBAL', 'POP_TOP'):
+                                  if ins_list[j].opname == 'IMPORT_FROM' and ins_list[j].argval not in patched_exports[tmod]:
+                                      missing_exports.append(f'{caller}.{co.co_name}: from {tmod} import {ins_list[j].argval}')
+                                  j += 1
+                      for i, ins in enumerate(ins_list):
+                          if ins.opname in ('LOAD_GLOBAL', 'LOAD_NAME', 'LOAD_FAST') and ins.argval in local_aliases:
+                              if ins.opname == 'LOAD_FAST' and ins.argval in mod_aliases and not any(
+                                  x.opname == 'IMPORT_NAME' and x.argval == local_aliases[ins.argval] for x in ins_list
+                              ):
+                                  continue
+                              tmod = local_aliases[ins.argval]
+                              if i + 1 < len(ins_list) and ins_list[i + 1].opname == 'LOAD_ATTR':
+                                  attr = ins_list[i + 1].argval
+                                  if attr not in patched_exports[tmod]:
+                                      missing_exports.append(f'{caller}.{co.co_name}: {tmod}.{attr}')
+              assert not missing_exports, f'Missing patched exports ({tag}): ' + ', '.join(sorted(set(missing_exports)))
+
+              if src_dir is not None and src_dir.is_dir():
+                  stdlib_names = set(sys.stdlib_module_names) | {'__future__', 'msvcrt', 'winreg', '_winapi'}
+                  for src_file in sorted(src_dir.glob('*.py')):
+                      tree = ast.parse(src_file.read_text(encoding='utf-8'), filename=src_file.name)
+                      for node in ast.walk(tree):
+                          if isinstance(node, ast.Import):
+                              names = [alias.name.split('.')[0] for alias in node.names]
+                          elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                              names = [node.module.split('.')[0]]
+                          else:
+                              continue
+                          for top in names:
+                              if top in ('resource', 'fcntl', 'termios', 'pwd', 'grp', 'posix', 'rampoverrides'):
+                                  continue
+                              if top not in toc and top not in stdlib_names and not any(e[7].startswith(top) for e in entries):
+                                  raise AssertionError(f'{src_file.name} imports missing module {top!r} ({tag})')
+
+              restored = patch_server.restore_target(exe, cleanup=True)
+              assert restored['state'] == 'restored', restored
+              after_sha = hashlib.sha256(exe.read_bytes()).hexdigest()
+              assert after_sha == orig_sha, f'SHA-256 mismatch after restore ({tag}): {after_sha} != {orig_sha}'
+              assert not exe.with_name(exe.name + f'.{patch_server.TAG}.original').exists()
+              assert not exe.with_name(exe.name + f'.{patch_server.TAG}.json').exists()
+              print(f'PASS ({tag}, mode={solver_mode}): CArchive + PYZ + {lua_checked} LuaJIT files + exact SHA-256 restore succeeded.')
+          "@
+
+      - name: Clean temporary upstream executable directory
+        if: always()
+        shell: pwsh
+        run: |
+          $probeDir = Join-Path $env:RUNNER_TEMP "bnge_upstream_probe"
+          if (Test-Path -LiteralPath $probeDir) {
+              Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
