@@ -40,13 +40,16 @@ MAX_V2_SOLVER_FAST_VERSION = 640
 MIN_V3_SOLVER_FAST_VERSION = 670
 MAX_V3_SOLVER_FAST_VERSION = 685
 MIN_V4_SOLVER_FAST_VERSION = 698
-MAX_V4_SOLVER_FAST_VERSION = 720
+MAX_V4_SOLVER_FAST_VERSION = 699
+MIN_V5_SOLVER_FAST_VERSION = 700
+MAX_V5_SOLVER_FAST_VERSION = 700
 TIER_FULL_SOLVER = "full_solver"
 TIER_CLIENT_AND_REPORTER = "client_and_reporter"
 SOLVER_MODE_DIRECT = "direct"
 SOLVER_MODE_V2 = "server_v2"
 SOLVER_MODE_V3 = "server_v3"
 SOLVER_MODE_V4 = "server_v4"
+SOLVER_MODE_V5 = "server_v5"
 SOLVER_MODE_CLIENT_ONLY = "client_only"
 ORIG_EARTHD_MODULE = "_brf_orig_earthd"
 SIBLING_ORIG_EARTHD_MODULES = (
@@ -151,10 +154,44 @@ V4_FULL_OVERLAY_MODULES = (
     "surface",
     "tunnellids",
 )
+V5_FULL_OVERLAY_MODULES = (
+    "blockworker",
+    "bridgetypes",
+    "buildings",
+    "carriageways",
+    "cdae",
+    "dem",
+    "fences",
+    "footbridges",
+    "furniture",
+    "gradesep",
+    "grading",
+    "guardrails",
+    "islands",
+    "mapcells",
+    "mapdata",
+    "mappedpoles",
+    "medians",
+    "plancache",
+    "portals",
+    "railprofile",
+    "rails",
+    "railways",
+    "riverlines",
+    "roadmesh",
+    "roads",
+    "roadsurf3",
+    "roadsurf3_decks",
+    "seatiles",
+    "sidewalks",
+    "surface",
+    "tunnellids",
+)
 OVERLAY_SOLVER_SPECS = (
     (SOLVER_MODE_V2, "server_v2", V2_FULL_OVERLAY_MODULES, MIN_V2_SOLVER_FAST_VERSION, MAX_V2_SOLVER_FAST_VERSION),
     (SOLVER_MODE_V3, "server_v3", V3_FULL_OVERLAY_MODULES, MIN_V3_SOLVER_FAST_VERSION, MAX_V3_SOLVER_FAST_VERSION),
     (SOLVER_MODE_V4, "server_v4", V4_FULL_OVERLAY_MODULES, MIN_V4_SOLVER_FAST_VERSION, MAX_V4_SOLVER_FAST_VERSION),
+    (SOLVER_MODE_V5, "server_v5", V5_FULL_OVERLAY_MODULES, MIN_V5_SOLVER_FAST_VERSION, MAX_V5_SOLVER_FAST_VERSION),
 )
 
 
@@ -1218,6 +1255,10 @@ def _payload_v4_module_exports(payload_dir):
     return _payload_overlay_module_exports(payload_dir, "server_v4", V4_FULL_OVERLAY_MODULES)
 
 
+def _payload_v5_module_exports(payload_dir):
+    return _payload_overlay_module_exports(payload_dir, "server_v5", V5_FULL_OVERLAY_MODULES)
+
+
 def _extract_fast_min_version_from_code(fast_co):
     found = []
     pending_ints = []
@@ -1689,6 +1730,7 @@ def _server_cache_rev(payload_dir):
         ("v2", "server_v2", V2_FULL_OVERLAY_MODULES),
         ("v3", "server_v3", V3_FULL_OVERLAY_MODULES),
         ("v4", "server_v4", V4_FULL_OVERLAY_MODULES),
+        ("v5", "server_v5", V5_FULL_OVERLAY_MODULES),
     ):
         srv_ov = payload_root / subdir
         if srv_ov.is_dir():
