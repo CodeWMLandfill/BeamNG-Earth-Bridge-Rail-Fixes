@@ -1162,7 +1162,7 @@ def _mapped_forest_rows(frame, infra_fn, exact, elev, decks=(), parapets=(), bri
                     placements.append({"group": group, "a": source_a, "b": source_b, "rank": rank,
                                        "reverse": reverse, "two_sided": two_sided, "hint": deck_hint,
                                        "mode": mode, "join": shifts, "match": parapet_xy_match,
-                                       "road": road})
+                                       "road": road, "chain": (fid, part_no, bool(reverse)), "k": int(k)})
 
     # Build rails only for parapet runs supported by at least two mapped modules (about 5.8 m
     # of mapped guardrail). This filters out incidental crossings and bridges with no mapped rail data.
@@ -1222,6 +1222,36 @@ def _mapped_forest_rows(frame, infra_fn, exact, elev, decks=(), parapets=(), bri
     heights, ground_z, deck_z = _surface_info(frame, np.asarray(sample_points, np.float64), elev, decks,
                                               deck_preference=sample_deck_hints)
     lsegs = _deck_level_segments(decks)
+    # Despike short local terrain V-dips along continuous barrier chains without flattening real grades.
+    chains = {}
+    for idx_pl, pl in enumerate(placements):
+        if pl["mode"] in ("ground", "beside") and pl["group"] in (0, 3, G_JERSEY, G_CABLE) and "chain" in pl:
+            chains.setdefault(pl["chain"], []).append((pl["k"], idx_pl))
+    for seq in chains.values():
+        if len(seq) < 3:
+            continue
+        seq.sort(key=lambda it: it[0])
+        m_idxs = [it[1] for it in seq]
+        for _pass in range(3):
+            for pos in range(1, len(m_idxs) - 1):
+                i_p, i_c, i_n = m_idxs[pos - 1], m_idxs[pos], m_idxs[pos + 1]
+                dp = float(dnp.hypot(*(placements[i_c]["p"] - placements[i_p]["p"])))
+                dn = float(dnp.hypot(*(placements[i_n]["p"] - placements[i_c]["p"])))
+                if dp > 4.2 or dn > 4.2 or dp < 0.5 or dn < 0.5:
+                    continue
+                z_p = float(heights[3 * i_p])
+                z_c = float(heights[3 * i_c])
+                z_n = float(heights[3 * i_n])
+                chord = z_p + (z_n - z_p) * (dp / (dp + dn))
+                dip = chord - z_c
+                if 0.03 < dip <= 0.60:
+                    z_fix = chord - 0.01
+                    heights[3 * i_c] = z_fix
+                    ground_z[3 * i_c] = z_fix
+                    heights[3 * i_c + 1] = max(float(heights[3 * i_c + 1]), 0.5 * (z_p + z_fix))
+                    ground_z[3 * i_c + 1] = heights[3 * i_c + 1]
+                    heights[3 * i_c + 2] = max(float(heights[3 * i_c + 2]), 0.5 * (z_fix + z_n))
+                    ground_z[3 * i_c + 2] = heights[3 * i_c + 2]
     rows = []
     for i, pl in enumerate(placements):
         j = slice(3 * i, 3 * i + 3)

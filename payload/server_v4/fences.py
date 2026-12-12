@@ -88,6 +88,105 @@ def take_bridge_noise_walls(origin, chunks):
         _record_meshed_noise(frame, box, meshed, replace=False)
     return nw
 
+
+def taper_tunnel_noise_walls(walls, chunks):
+    """Taper ground noise walls approaching deferred bridge abutments and suppress
+    isolated embankment shadow stubs that sit below elevated bridge decks."""
+    if not NOISE_ON or not walls:
+        return list(walls or ())
+    road_decks = [
+        (np.asarray(c["n"], np.float64), float(c.get("w") or 8.0))
+        for c in (chunks or ())
+        if c.get("deck") and not c.get("tunnel") and c.get("n") is not None and len(c["n"]) >= 2
+    ]
+    if not road_decks:
+        return list(walls)
+
+    abut_pts = []
+    deck_segs = []
+    for n_d, w_d in road_decks:
+        hw_d = 0.5 * w_d
+        abut_pts.append((float(n_d[0, 0]), float(n_d[0, 1]), hw_d))
+        abut_pts.append((float(n_d[-1, 0]), float(n_d[-1, 1]), hw_d))
+        xy_d = n_d[:, :2]
+        seg_d = np.diff(xy_d, axis=0)
+        l2_d = np.maximum((seg_d * seg_d).sum(1), 1e-12)
+        lo_d, hi_d = xy_d.min(0) - (hw_d + 8.0), xy_d.max(0) + (hw_d + 8.0)
+        deck_segs.append((xy_d[:-1], seg_d, l2_d, n_d[:-1, 2], n_d[1:, 2], hw_d, lo_d, hi_d))
+
+    out = []
+    taper_m = 12.0
+    end_h = 0.84
+    for w in walls:
+        is_noise = bool(w.get("concrete")) and bool(w.get("parapet")) and float(np.median(w.get("thick", 1.0))) <= 0.65
+        if not is_noise:
+            out.append(w)
+            continue
+        wb = np.asarray(w["base"], np.float64)[:, :2]
+        n_v = len(wb)
+        if n_v < 2:
+            continue
+        g_z = np.asarray(w["foot"], np.float64) + NOISE_FOOT_M
+        shadow = np.zeros(n_v, bool)
+        w_lo, w_hi = wb.min(0), wb.max(0)
+        for axy, aseg, al2, az0, az1, hw_d, lo_d, hi_d in deck_segs:
+            if w_hi[0] < lo_d[0] or w_lo[0] > hi_d[0] or w_hi[1] < lo_d[1] or w_lo[1] > hi_d[1]:
+                continue
+            t_raw = ((wb[:, None, :] - axy[None, :, :]) * aseg[None, :, :]).sum(2) / al2[None, :]
+            tc = np.clip(t_raw, 0.0, 1.0)
+            proj = axy[None, :, :] + tc[..., None] * aseg[None, :, :]
+            dd = dnp.hypot(*(wb[:, None, :] - proj).transpose(2, 0, 1))
+            si = np.argmin(dd, axis=1)
+            rr = np.arange(n_v)
+            d_min = dd[rr, si]
+            t_s = t_raw[rr, si]
+            z_dk = az0[si] + tc[rr, si] * (az1[si] - az0[si])
+            on_span = ((si > 0) & (si < len(axy) - 1)) | ((si == 0) & (t_s > 0.02)) | ((si == len(axy) - 1) & (t_s < 0.98))
+            shadow |= on_span & (d_min <= (hw_d + 6.5)) & ((z_dk - g_z) > 1.25)
+
+        keep = ~shadow
+        runs_idx = []
+        j = 0
+        while j < n_v:
+            if not keep[j]:
+                j += 1
+                continue
+            k = j
+            while k < n_v and keep[k]:
+                k += 1
+            if (k - j) >= 2:
+                runs_idx.append((j, k))
+            j = k
+
+        for j, k in runs_idx:
+            sub_b = wb[j:k]
+            s_w = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(sub_b, axis=0).T))]
+            tot_w = float(s_w[-1])
+            near_any_dk = any(
+                not (sub_b[:, 0].max() < lo_d[0] or sub_b[:, 0].min() > hi_d[0] or sub_b[:, 1].max() < lo_d[1] or sub_b[:, 1].min() > hi_d[1])
+                for _a, _s, _l, _z0, _z1, _h, lo_d, hi_d in deck_segs
+            )
+            if tot_w < (4.5 if near_any_dk else 3.2):
+                continue
+            wn = {key: (np.asarray(val)[j:k].copy() if isinstance(val, np.ndarray) and len(val) == n_v else val)
+                  for key, val in w.items()}
+            gz_s = np.asarray(wn["foot"], np.float64) + NOISE_FOOT_M
+            top_w = np.asarray(wn["top"], np.float64).copy()
+            changed_t = False
+            for idx_e, s_ref in ((0, s_w), (-1, tot_w - s_w)):
+                px_e, py_e = float(sub_b[idx_e, 0]), float(sub_b[idx_e, 1])
+                if any(math.hypot(px_e - ax, py_e - ay) <= max(hw_d + 6.5, 11.0) for ax, ay, hw_d in abut_pts):
+                    u_t = np.clip(s_ref / taper_m, 0.0, 1.0)
+                    h_t = end_h + (WALL_H - end_h) * (u_t * u_t * (3.0 - 2.0 * u_t))
+                    top_w = np.minimum(top_w, gz_s + h_t)
+                    changed_t = True
+            if changed_t:
+                wn["top"] = top_w
+                if "back_top" in wn:
+                    wn["back_top"] = np.minimum(np.asarray(wn["back_top"], np.float64), top_w)
+            out.append(wn)
+    return out
+
 G_CHAIN, G_WALL = "chainlink", "noisewall"
 G_HEDGE = "fr_hedge"           # (PR #505: French hedges, the stock shrub)
 # s_chainlink_old: x -2.02..0.02, z -0.16..1.60. The centre is 1 m behind the origin along local +x.
@@ -1251,6 +1350,11 @@ def noise_walls(frame, infra_fn, box, elev, decks=(), roads=(), carriageways=Non
     if not items:
         return []
     fits, deck_fits = _fit_inputs(roads, decks)
+    abut_pts = np.array(
+        [np.asarray(d["n"][idx], np.float64)[:2] for d in decks or () if len(d.get("n", ())) >= 2 for idx in (0, -1)],
+        np.float64,
+    ) if decks else np.zeros((0, 2), np.float64)
+    bx0, by0, bx1, by1 = map(float, box)
     part_recs = []
     all_xy = []
     for _group, fid, hint, parts_enu in items:
@@ -1320,7 +1424,36 @@ def noise_walls(frame, infra_fn, box, elev, decks=(), roads=(), carriageways=Non
             valid &= ~(_on_road(base, z, roads) | _on_road(back, z, roads))
         if meshed_out is not None:
             meshed_out.add(fid)
-        out.extend(_wall_runs_from_mask(base, toward, z + WALL_H, z - NOISE_FOOT_M, valid, box))
+        runs_w = _wall_runs_from_mask(base, toward, z + WALL_H, z - NOISE_FOOT_M, valid, box)
+        if len(abut_pts) and (hint is not True):
+            taper_m = 8.0
+            end_h = 0.95
+            for w in runs_w:
+                wb = np.asarray(w["base"], np.float64)
+                if len(wb) < 2:
+                    continue
+                s_w = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(wb, axis=0).T))]
+                tot_w = float(s_w[-1])
+                if tot_w < 1.0:
+                    continue
+                g_z = np.asarray(w["foot"], np.float64) + NOISE_FOOT_M
+                top_w = np.asarray(w["top"], np.float64).copy()
+                changed_t = False
+                for idx_e, s_ref in ((0, s_w), (-1, tot_w - s_w)):
+                    px_e, py_e = float(wb[idx_e, 0]), float(wb[idx_e, 1])
+                    if not (bx0 + 1.5 < px_e < bx1 - 1.5 and by0 + 1.5 < py_e < by1 - 1.5):
+                        continue
+                    d_ab = float(dnp.hypot(abut_pts[:, 0] - px_e, abut_pts[:, 1] - py_e).min())
+                    if d_ab <= 9.5:
+                        u_t = np.clip(s_ref / taper_m, 0.0, 1.0)
+                        h_t = end_h + (WALL_H - end_h) * (u_t * u_t * (3.0 - 2.0 * u_t))
+                        top_w = np.minimum(top_w, g_z + h_t)
+                        changed_t = True
+                if changed_t:
+                    w["top"] = top_w
+                    if "back_top" in w:
+                        w["back_top"] = np.minimum(np.asarray(w["back_top"], np.float64), top_w)
+        out.extend(runs_w)
     return out
 
 

@@ -1148,6 +1148,7 @@ VERGE_FROM = (GRASS, LAWN, DUSTY, FOREST, DRYGRASS)
 VERGE = DIRT
 AISLE_STALLS_M = 5.5        # a parking aisle's stall rows (parking.LOT_SPOT_D_M), painted with it
 PARKING_CLASSES = {"parking"}     # Overture infrastructure (transit) polygons drawn as asphalt: no grass on a lot
+QUAY_CLASSES = {"quay", "pier"}   # Paved marine quay/pier aprons so concrete/stone wharves never show dirt or mud
 # Squares and pedestrian areas (Overture land_use subtype "pedestrian": Mexico City's Zocalo read as bare dirt,
 # 2026-10-15): paving, under the parking lots and the roads drawn over them
 PLAZA_CLASSES = {"pedestrian", "plaza"}
@@ -1192,10 +1193,12 @@ def paint_grass(idx, lat, lon, feats_list):
 
 def paint_lots(idx, lat, lon, feats_list, us_looks=None):
     """idx with the squares and pedestrian areas (land_use polygons of subtype "pedestrian") of feats_list painted
-    (paint_plazas), then the parking lots (polygons of class "parking") as asphalt (Lancaster County's photos: the
-    grass layer's ground cover grew on lots), the substations' yards as gravel. Pure given us_looks."""
+    (paint_plazas), then the parking lots (polygons of class "parking") and quays/piers as asphalt (Lancaster
+    County's photos: the grass layer's ground cover grew on lots), the substations' yards as gravel. Pure given
+    us_looks."""
     idx = paint_plazas(idx, lat, lon, feats_list, us_looks)
     idx = _paint(idx, lat, lon, feats_list, _yards, LOOSE)
+    idx = _paint(idx, lat, lon, feats_list, _quays, ASPHALT)
     return _paint(idx, lat, lon, feats_list, _parking, ASPHALT)
 
 
@@ -1404,9 +1407,11 @@ def lot_pads(feats_list):
     for feats in feats_list:
         if feats is None or len(feats) == 0:
             continue
-        sel = _parking(feats)
-        if sel is None:
+        sel_p = _parking(feats)
+        sel_q = _quays(feats)
+        if sel_p is None and sel_q is None:
             continue
+        sel = sel_q if sel_p is None else (sel_p if sel_q is None else (sel_p | sel_q))
         for i in np.flatnonzero(sel & (feats.kind == 3)):
             for part in feats.parts(i):
                 if not part or len(part[0]) < 3:
@@ -1499,6 +1504,25 @@ def _parking(feats):
 def _yards(feats):
     cls = feats.attrs.get("class")
     return None if cls is None else np.isin(cls.astype(str), list(YARD_CLASSES))
+
+
+def _quays(feats):
+    cls, sub = feats.attrs.get("class"), feats.attrs.get("subtype")
+    if cls is None and sub is None:
+        return None
+    sel = np.zeros(len(feats), bool)
+    if cls is not None:
+        sel |= np.isin(cls.astype(str), list(QUAY_CLASSES))
+    if sub is not None:
+        sel |= np.isin(sub.astype(str), list(QUAY_CLASSES))
+    if not sel.any():
+        return None
+    surf = feats.attrs.get("surface")
+    if surf is not None:
+        import parking
+        bare = np.array([str(v or "").strip().lower() in parking.LOT_UNPAVED for v in surf], bool)
+        sel = sel & ~bare
+    return sel
 
 
 def _plazas(feats):

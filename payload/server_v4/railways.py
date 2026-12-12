@@ -19,6 +19,7 @@ import math
 import os
 import re
 import threading
+import time
 import weakref
 
 import numpy as np
@@ -358,6 +359,15 @@ def _record_tls_prof(frame, rails, out_prof):
     return out_prof
 
 
+def _rail_edge_graph(rails):
+    nodes, c_edges, _ = roads._chain_graph([xy for *_, xy in rails])
+    e_adj = [[] for _ in nodes]
+    for e_idx, (na, nb, _sk) in enumerate(c_edges):
+        e_adj[na].append((nb, e_idx))
+        e_adj[nb].append((na, e_idx))
+    return c_edges, e_adj
+
+
 def _beds(frame, rails, ground, underpasses, load=None, elev=None, raw=None, levels=None,
           cells=None, box=None, reach=REACH_M):
     """railways.profile of rails, its beds from railprofile's lattice of node profiles (the same bed in every tile and
@@ -384,8 +394,25 @@ def _beds(frame, rails, ground, underpasses, load=None, elev=None, raw=None, lev
         else:
             new = railprofile.beds(frame, ("beds-dem", lat0, lon0), load, raw, rails)
     if new is None or any(np.isnan(z).any() for z in new):
-        ctx = (_bridge_context(frame, cells, box, reach, rails, ground, levels=levels)
-               if cells is not None and box is not None else None)
+        need_ctx = cells is not None and box is not None
+        if need_ctx and new is not None:
+            nan_parts = [i for i, z in enumerate(new) if np.isnan(z).any()]
+            if nan_parts and not any(rails[i][2] == "bridge" for i in nan_parts):
+                c_edges, e_adj = _rail_edge_graph(rails)
+                q_nd = list({c_edges[i][0] for i in nan_parts} | {c_edges[i][1] for i in nan_parts})
+                seen_nd = set(q_nd)
+                has_br_comp = False
+                while q_nd and not has_br_comp:
+                    u_nd = q_nd.pop()
+                    for nb_nd, e_idx in e_adj[u_nd]:
+                        if rails[e_idx][2] == "bridge":
+                            has_br_comp = True
+                            break
+                        if nb_nd not in seen_nd:
+                            seen_nd.add(nb_nd)
+                            q_nd.append(nb_nd)
+                need_ctx = has_br_comp
+        ctx = _bridge_context(frame, cells, box, reach, rails, ground, levels=levels) if need_ctx else None
         old = profile(rails, ground, underpasses, levels=levels, context=ctx)
         if new is None:
             if railprofile.ENABLED and railprofile.JOIN_ON and rails:
@@ -445,8 +472,49 @@ def grade_plans(frame, cells, box, elev, load=None):
         return out
     ground._memo_owner = getattr(elev, "__self__", elev)
     pad = GRADE_HALF_M + 15.0
+    pbox = (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad)
+    if not any(
+        kind == "ground"
+        and fid not in ungraded
+        and _box_hit((xy[:, 0].min(), xy[:, 1].min(), xy[:, 0].max(), xy[:, 1].max()), pbox)
+        for fid, _c, kind, xy in rails
+    ):
+        return []
     out = []
     tunnels = tunnels + coarse_underpasses(frame, cells, box, rails, GRADE_REACH_M)
+    g_only = [r for r in rails if r[2] == "ground"]
+    if load is not None and g_only:
+        import railprofile
+        if railprofile.ENABLED:
+            if not any(r[1] == "tram" for r in g_only):
+                lat0, lon0 = round(float(getattr(frame, "lat0", 0.0)), 7), round(float(getattr(frame, "lon0", 0.0)), 7)
+                g_beds = railprofile.beds(frame, ("beds-dem", lat0, lon0), load, ground, g_only)
+                if not any(np.isnan(zb).any() for zb in g_beds):
+                    g_prof = [(zb, np.asarray(ground(xy), np.float64)) for (_f, _c, _k, xy), zb in zip(g_only, g_beds)]
+                    if railxing.ENABLED:
+                        g_prof = _flushed(frame, cells, box, g_only, g_prof, ground, tunnels)
+                    for (fid, _c, _k, xy), (zb, _zg) in zip(g_only, g_prof):
+                        if fid not in ungraded and _box_hit(
+                            (xy[:, 0].min(), xy[:, 1].min(), xy[:, 0].max(), xy[:, 1].max()), pbox
+                        ):
+                            out.append((fid, xy, zb))
+                    return out
+            elif any(r[2] != "ground" for r in rails):
+                # Keep ground rails plus only non-ground rails connected to tram components
+                c_edges, e_adj = _rail_edge_graph(rails)
+                tram_idx = [i for i, r in enumerate(rails) if r[1] == "tram"]
+                q_nd = list({c_edges[i][0] for i in tram_idx} | {c_edges[i][1] for i in tram_idx})
+                seen_nd = set(q_nd)
+                keep_idx = {i for i, r in enumerate(rails) if r[2] == "ground"}
+                while q_nd:
+                    u_nd = q_nd.pop()
+                    for nb_nd, e_idx in e_adj[u_nd]:
+                        keep_idx.add(e_idx)
+                        if nb_nd not in seen_nd:
+                            seen_nd.add(nb_nd)
+                            q_nd.append(nb_nd)
+                if len(keep_idx) < len(rails):
+                    rails = [rails[i] for i in sorted(keep_idx)]
     prof = _beds(frame, rails, ground, tunnels, load, elev, raw=ground,
                  levels=part_levels, cells=cells, box=box, reach=GRADE_REACH_M)
     if railxing.ENABLED:        # (the bed flush with the road at a level crossing: the ground is graded to it, else the
@@ -454,8 +522,7 @@ def grade_plans(frame, cells, box, elev, load=None):
     for (fid, _c, kind, xy), (zb, _zg) in zip(rails, prof):
         if kind != "ground" or fid in ungraded:
             continue
-        if _box_hit((xy[:, 0].min(), xy[:, 1].min(), xy[:, 0].max(), xy[:, 1].max()),
-                    (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad)):
+        if _box_hit((xy[:, 0].min(), xy[:, 1].min(), xy[:, 0].max(), xy[:, 1].max()), pbox):
             out.append((fid, xy, zb))
     return out
 
@@ -1147,13 +1214,38 @@ def level_bridges(frame, cells, rails, reach_box):
     return out
 
 
+_SEG_ARC_TL = threading.local()
+
+
 def _seg_arc(line, pt):
     """The arc (m) along line of its point nearest pt."""
+    if isinstance(line, np.ndarray) and line.ndim == 2 and len(line) >= 16:
+        last = getattr(_SEG_ARC_TL, "last", None)
+        sig0 = (float(line[0, 0]), float(line[0, 1]), float(line[-1, 0]), float(line[-1, 1]))
+        if last is not None and last[0] is line and last[1] == len(line) and last[2] == sig0:
+            _, _, _, a, ab, inv_l2, s = last
+        else:
+            ln2 = np.asarray(line[:, :2], np.float64)
+            s = _arc(ln2)
+            a = ln2[:-1]
+            ab = np.diff(ln2, axis=0)
+            inv_l2 = 1.0 / np.maximum(ab[:, 0] * ab[:, 0] + ab[:, 1] * ab[:, 1], 1e-12)
+            _SEG_ARC_TL.last = (line, len(line), sig0, a, ab, inv_l2, s)
+        px, py = float(pt[0]), float(pt[1])
+        rx = px - a[:, 0]
+        ry = py - a[:, 1]
+        t = np.clip((rx * ab[:, 0] + ry * ab[:, 1]) * inv_l2, 0.0, 1.0)
+        ex = rx - t * ab[:, 0]
+        ey = ry - t * ab[:, 1]
+        j = int(np.argmin(ex * ex + ey * ey))
+        return float(s[j] + t[j] * (s[j + 1] - s[j]))
     line = np.asarray(line, np.float64)[:, :2]
     s = _arc(line)
     ab = np.diff(line, axis=0)
     t = np.clip(((pt - line[:-1]) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-12), 0.0, 1.0)
-    j = int(np.argmin(dnp.norm(line[:-1] + t[:, None] * ab - pt, axis=1)))
+    ex = line[:-1, 0] + t * ab[:, 0] - float(pt[0])
+    ey = line[:-1, 1] + t * ab[:, 1] - float(pt[1])
+    j = int(np.argmin(ex * ex + ey * ey))
     return float(s[j] + t[j] * (s[j + 1] - s[j]))
 
 
@@ -1203,6 +1295,96 @@ def _coarse_here(frame, box):
 
 
 SEG_HITS_PAIRS = 1 << 18    # segment pairs _seg_hits tests at once (its arrays stay a few MB whatever the lines)
+_SEG_HITS_B_LOCK = threading.Lock()
+_SEG_HITS_B_MEMO = OrderedDict()
+_SEG_HITS_A_TL = threading.local()
+
+
+def _seg_hits_prep_b(b):
+    b_arr = np.asarray(b, np.float64)
+    m = len(b_arr) - 1
+    sig0 = float(b_arr[0, 0]) if m >= 0 and np.isfinite(b_arr[0, 0]) else None
+    sig1 = float(b_arr[-1, 1]) if m >= 0 and np.isfinite(b_arr[-1, 1]) else None
+    mk = (id(b), len(b_arr))
+    if sig0 is not None and sig1 is not None:
+        with _SEG_HITS_B_LOCK:
+            got = _SEG_HITS_B_MEMO.get(mk)
+            if got is not None and got[0] is b and got[1] == sig0 and got[2] == sig1:
+                _SEG_HITS_B_MEMO.move_to_end(mk)
+                return got[3]
+    b_fin = bool(np.isfinite(b_arr).all())
+    if b_fin and m >= 1:
+        b0, b1 = b_arr[:-1], b_arr[1:]
+        bsx0 = np.minimum(b0[:, 0], b1[:, 0])
+        bsx1 = np.maximum(b0[:, 0], b1[:, 0])
+        bsy0 = np.minimum(b0[:, 1], b1[:, 1])
+        bsy1 = np.maximum(b0[:, 1], b1[:, 1])
+        grid = None
+        if m >= 64:
+            inv_g = 1.0 / 64.0
+            gx0 = np.floor(bsx0 * inv_g).astype(np.int64).tolist()
+            gx1 = np.floor(bsx1 * inv_g).astype(np.int64).tolist()
+            gy0 = np.floor(bsy0 * inv_g).astype(np.int64).tolist()
+            gy1 = np.floor(bsy1 * inv_g).astype(np.int64).tolist()
+            grid = {}
+            for j_idx in range(m):
+                x0_j, x1_j, y0_j, y1_j = gx0[j_idx], gx1[j_idx], gy0[j_idx], gy1[j_idx]
+                if x0_j == x1_j and y0_j == y1_j:
+                    grid.setdefault((x0_j, y0_j), []).append(j_idx)
+                elif (x1_j - x0_j + 1) * (y1_j - y0_j + 1) <= 64:
+                    for cx in range(x0_j, x1_j + 1):
+                        for cy in range(y0_j, y1_j + 1):
+                            grid.setdefault((cx, cy), []).append(j_idx)
+                else:
+                    grid.setdefault(None, []).append(j_idx)
+        prep = (b_arr, b_fin, b0, b1, bsx0, bsx1, bsy0, bsy1, grid)
+    else:
+        prep = (b_arr, b_fin, None, None, None, None, None, None, None)
+    if sig0 is not None and sig1 is not None and m >= 4:
+        with _SEG_HITS_B_LOCK:
+            _SEG_HITS_B_MEMO[mk] = (b, sig0, sig1, prep)
+            while len(_SEG_HITS_B_MEMO) > 2048:
+                _SEG_HITS_B_MEMO.popitem(last=False)
+    return prep
+
+
+def _seg_hits_prep_a(a):
+    a_arr = np.asarray(a, np.float64)
+    n = len(a_arr) - 1
+    sig0 = float(a_arr[0, 0]) if n >= 0 and np.isfinite(a_arr[0, 0]) else None
+    sig1 = float(a_arr[-1, 1]) if n >= 0 and np.isfinite(a_arr[-1, 1]) else None
+    last = getattr(_SEG_HITS_A_TL, "last", None)
+    if (sig0 is not None and sig1 is not None and last is not None
+            and last[0] is a and last[1] == len(a_arr) and last[2] == sig0 and last[3] == sig1):
+        return last[4]
+    a_fin = bool(np.isfinite(a_arr).all())
+    if a_fin and n >= 1:
+        a0, a1 = a_arr[:-1], a_arr[1:]
+        eps = 1e-6
+        asx0 = np.minimum(a0[:, 0], a1[:, 0])
+        asx1 = np.maximum(a0[:, 0], a1[:, 0])
+        asy0 = np.minimum(a0[:, 1], a1[:, 1])
+        asy1 = np.maximum(a0[:, 1], a1[:, 1])
+        prep = [
+            a_arr,
+            True,
+            a0,
+            a1,
+            float(asx0.min()) - eps,
+            float(asx1.max()) + eps,
+            float(asy0.min()) - eps,
+            float(asy1.max()) + eps,
+            asx0,
+            asx1,
+            asy0,
+            asy1,
+            None,
+        ]
+    else:
+        prep = [a_arr, False, None, None, 0.0, 0.0, 0.0, 0.0, None, None, None, None, None]
+    if sig0 is not None and sig1 is not None and n >= 4:
+        _SEG_HITS_A_TL.last = (a, len(a_arr), sig0, sig1, prep)
+    return prep
 
 
 def _seg_hits(a, b):
@@ -1212,6 +1394,72 @@ def _seg_hits(a, b):
     n, m = len(a) - 1, len(b) - 1
     if n < 1 or m < 1:
         return []
+    b_arr, b_fin, b0, b1, bsx0, bsx1, bsy0, bsy1, b_grid = _seg_hits_prep_b(b)
+    if b_fin:
+        ap = _seg_hits_prep_a(a)
+        if ap[1]:
+            _, _, a0, a1, ax0, ax1, ay0, ay1, asx0, asx1, asy0, asy1, sa = ap
+            eps = 1e-6
+            if b_grid is not None:
+                inv_g = 1.0 / 64.0
+                qx0, qx1 = int(math.floor(ax0 * inv_g)), int(math.floor(ax1 * inv_g))
+                qy0, qy1 = int(math.floor(ay0 * inv_g)), int(math.floor(ay1 * inv_g))
+                if qx0 == qx1 and qy0 == qy1 and None not in b_grid:
+                    cand = b_grid.get((qx0, qy0))
+                    if not cand:
+                        return []
+                    cand_arr = np.asarray(cand, dtype=np.intp)
+                    jb = cand_arr[
+                        (bsx1[cand_arr] >= ax0) & (bsx0[cand_arr] <= ax1)
+                        & (bsy1[cand_arr] >= ay0) & (bsy0[cand_arr] <= ay1)
+                    ]
+                elif (qx1 - qx0 + 1) * (qy1 - qy0 + 1) <= 24:
+                    cset = set(b_grid.get(None, ()))
+                    for cx in range(qx0, qx1 + 1):
+                        for cy in range(qy0, qy1 + 1):
+                            g_list = b_grid.get((cx, cy))
+                            if g_list:
+                                cset.update(g_list)
+                    if not cset:
+                        return []
+                    cand_arr = np.array(sorted(cset), dtype=np.intp)
+                    jb = cand_arr[
+                        (bsx1[cand_arr] >= ax0) & (bsx0[cand_arr] <= ax1)
+                        & (bsy1[cand_arr] >= ay0) & (bsy0[cand_arr] <= ay1)
+                    ]
+                else:
+                    jb = np.flatnonzero((bsx1 >= ax0) & (bsx0 <= ax1) & (bsy1 >= ay0) & (bsy0 <= ay1))
+            else:
+                jb = np.flatnonzero((bsx1 >= ax0) & (bsx0 <= ax1) & (bsy1 >= ay0) & (bsy0 <= ay1))
+            if not len(jb):
+                return []
+            bx0 = float(bsx0[jb].min()) - eps
+            bx1 = float(bsx1[jb].max()) + eps
+            by0 = float(bsy0[jb].min()) - eps
+            by1 = float(bsy1[jb].max()) + eps
+            ia = np.flatnonzero((asx1 >= bx0) & (asx0 <= bx1) & (asy1 >= by0) & (asy0 <= by1))
+            if not len(ia):
+                return []
+            if sa is None:
+                sa = ap[12] = _arc(ap[0])
+            qb0, qb1 = b0[jb], b1[jb]
+            out = []
+            q, t = qb0, qb1 - qb0
+            mc = len(jb)
+            rows = max(1, SEG_HITS_PAIRS // mc)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                for k0 in range(0, len(ia), rows):
+                    ia_sub = ia[k0:k0 + rows]
+                    p, r = a0[ia_sub], a1[ia_sub] - a0[ia_sub]
+                    den = r[:, None, 0] * t[None, :, 1] - r[:, None, 1] * t[None, :, 0]
+                    d0, d1 = q[None, :, 0] - p[:, None, 0], q[None, :, 1] - p[:, None, 1]
+                    u = (d0 * t[None, :, 1] - d1 * t[None, :, 0]) / den
+                    v = (d0 * r[:, None, 1] - d1 * r[:, None, 0]) / den
+                    ii, jj = np.nonzero((np.abs(den) >= 1e-12) & (u >= 0.0) & (u <= 1.0) & (v >= 0.0) & (v <= 1.0))
+                    if len(ii):
+                        orig_i = ia_sub[ii]
+                        out.extend(float(x) for x in sa[orig_i] + u[ii, jj] * (sa[orig_i + 1] - sa[orig_i]))
+            return out
     out = []
     sa = _arc(a)
     q, t = b[:-1], b[1:] - b[:-1]
@@ -1689,12 +1937,24 @@ OSM_RAILWAY_NOT = {"proposed", "construction", "razed", "dismantled", "demolishe
                    "monorail", "funicular", "miniature", "platform"}
 
 
+def _unbuilt_rows(t):
+    if t is None or not len(t.feature):
+        return set()
+    uc_sum = {}
+    for rj in range(len(t.feature)):
+        if "is_under_construction" in str(t.value[rj] or ""):
+            fi = int(t.feature[rj])
+            uc_sum[fi] = uc_sum.get(fi, 0.0) + (float(t.end[rj]) - float(t.start[rj]))
+    return {fi for fi, sm in uc_sum.items() if sm > 0.5}
+
+
 def _drawn_cols(feats):
     """(plain, bridges, wear) lists over feats' features: drawn()'s class code (_DRAWN_CLASSES, -1 not drawn) with
     bridges False / True and its wear, made in one pass of the Rust a layer (earthfast.rail_drawn_cols)."""
     a, t = feats.attrs, feats.rules.get("flags")
     src = (a.get("subtype"), a.get("class"), a.get("osm_railway"), a.get("osm_highway"), t,
-           *((t.feature, t.start, t.end, t.value) if t is not None else ()), RAIL_LIFECYCLE)
+           *((t.feature, t.start, t.end, t.value) if t is not None else ()), RAIL_LIFECYCLE,
+           *(a.get(k) for k in _STILL_PRESENT_ATTRS))
     got = feats.__dict__.get("_rail_drawn")
     if got is not None and len(got[0]) == len(src) and all(x is y for x, y in zip(got[0], src)):
         return got[1]
@@ -1709,22 +1969,38 @@ def _drawn_cols(feats):
     osm_col, hw_col = a.get("osm_railway"), a.get("osm_highway")
     sub_col, cls_col = a.get("subtype"), a.get("class")
     if osm_col is not None:
+        unbuilt = None
         for i in range(len(feats)):
-            if pl[i] < 0 and bl[i] < 0:
-                continue
             ov = str(osm_col[i] or "")
-            if ov == "demolished" or (ov == "disused" and hw_col is not None and str(hw_col[i] or "")):
+            if ov == "demolished":
                 pl[i] = -1
                 bl[i] = -1
+                continue
+            has_hw = hw_col is not None and bool(str(hw_col[i] or ""))
+            if ov == "disused" and has_hw and not rails_still_present(feats, i):
+                pl[i] = -1
+                bl[i] = -1
+                continue
+            if pl[i] < 0 and bl[i] < 0 and ov in ("abandoned", "historic") and rails_still_present(feats, i):
+                if unbuilt is None:
+                    unbuilt = _unbuilt_rows(t)
+                if i in unbuilt or sub_col is None or str(sub_col[i] or "") != "rail":
+                    continue
+                cls_s = str(cls_col[i] or "") if cls_col is not None else "unknown"
+                if cls_s in ("standard_gauge", "narrow_gauge", "light_rail"):
+                    k = _DRAWN_CLASSES.index(cls_s)
+                    pl[i] = k
+                    bl[i] = k
+                    wl[i] = 2 if ov == "abandoned" else 0
+                elif cls_s == "unknown":
+                    pl[i] = 0
+                    bl[i] = 0
+                    wl[i] = 2 if ov == "abandoned" else 0
+                elif cls_s == "tram":
+                    bl[i] = _DRAWN_CLASSES.index("tram")
+                    wl[i] = 2 if ov == "abandoned" else 0
     elif sub_col is not None and cls_col is not None:
-        unbuilt = set()
-        if t is not None and len(t.feature):
-            uc_sum = {}
-            for rj in range(len(t.feature)):
-                if "is_under_construction" in str(t.value[rj] or ""):
-                    fi = int(t.feature[rj])
-                    uc_sum[fi] = uc_sum.get(fi, 0.0) + (float(t.end[rj]) - float(t.start[rj]))
-            unbuilt = {fi for fi, sm in uc_sum.items() if sm > 0.5}
+        unbuilt = _unbuilt_rows(t)
         for i in range(len(feats)):
             if pl[i] < 0 and str(sub_col[i] or "") == "rail" and str(cls_col[i] or "") == "unknown" and i not in unbuilt:
                 pl[i] = 0
@@ -1769,11 +2045,12 @@ def heritage(feats, i):
 
 
 def rails_still_present(feats, i):
-    """Whether OSM tags indicate physical rails remain in place (heritage/tourism/preserved, rails=yes, or active
-    electrification), even when the line is tagged disused or abandoned."""
+    """Whether OSM tags indicate physical rails remain in place (heritage/tourism/preserved, rails=yes or count >= 1,
+    or active electrification), even when the line is tagged disused or abandoned."""
     if heritage(feats, i):
         return True
-    if _osm_str(feats.attrs.get("osm_rails"), i) in _RAILS_PRESENT:
+    rails_v = _osm_str(feats.attrs.get("osm_rails"), i)
+    if rails_v in _RAILS_PRESENT or (rails_v.isascii() and rails_v.isdigit() and int(rails_v) >= 1):
         return True
     return _osm_str(feats.attrs.get("osm_electrified"), i) not in _NO_ELECTRIFIED
 
@@ -2988,17 +3265,23 @@ def _solve_road_bridge_components(frame, cells, road_bridges, seed_idxs, ground)
         )
         cached = None
         memo_owner = getattr(ground, "_memo_owner", ground)
+        now_rc = time.monotonic()
         try:
             with _ROAD_COMP_LOCK:
                 gmemo = _ROAD_COMP_MEMOS.get(memo_owner)
                 if gmemo is not None:
-                    cached = gmemo.get(ckey)
-                    if cached is not None:
-                        gmemo.move_to_end(ckey)
+                    ent = gmemo.get(ckey)
+                    if ent is not None:
+                        if not ent[1] or now_rc - ent[2] < 180.0:
+                            gmemo.move_to_end(ckey)
+                            cached = ent
         except TypeError:
             gmemo = None
         if cached is not None:
-            solved.extend(cached)
+            if cached[1]:
+                import revisit
+                revisit.fault(lidar=True)
+            solved.extend(cached[0])
             continue
         import revisit
         with revisit.scope() as rb:
@@ -3020,14 +3303,14 @@ def _solve_road_bridge_components(frame, cells, road_bridges, seed_idxs, ground)
             if len(z_vec) == len(ln):
                 comp_res.append((ln, _arc(ln), hw, lv, veh, z_vec))
         comp_tup = tuple(comp_res)
-        if rb.complete:
+        if rb.complete or (rb.n == 0 and rb.lidar > 0):
             try:
                 with _ROAD_COMP_LOCK:
                     gmemo = _ROAD_COMP_MEMOS.get(memo_owner)
                     if gmemo is None:
                         gmemo = OrderedDict()
                         _ROAD_COMP_MEMOS[memo_owner] = gmemo
-                    gmemo[ckey] = comp_tup
+                    gmemo[ckey] = (comp_tup, not rb.complete, time.monotonic())
                     gmemo.move_to_end(ckey)
                     while len(gmemo) > _ROAD_COMP_MEMO_MAX:
                         gmemo.popitem(last=False)

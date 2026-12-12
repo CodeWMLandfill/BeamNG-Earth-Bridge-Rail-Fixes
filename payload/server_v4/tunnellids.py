@@ -74,26 +74,110 @@ def _cross(a, b, p, q):
     return None
 
 
+_CROSS_BOX_TL = threading.local()
+
+
+def _poly_box4(arr):
+    cache = getattr(_CROSS_BOX_TL, "boxes", None)
+    if cache is None:
+        cache = _CROSS_BOX_TL.boxes = {}
+    k = id(arr)
+    n = len(arr)
+    s0, s1 = float(arr[0, 0]), float(arr[-1, 1])
+    got = cache.get(k)
+    if got is not None and got[0] is arr and got[1] == n and got[2] == s0 and got[3] == s1:
+        return got[4]
+    box = (float(arr[:, 0].min()), float(arr[:, 1].min()), float(arr[:, 0].max()), float(arr[:, 1].max()))
+    if math.isfinite(s0) and math.isfinite(s1):
+        if len(cache) >= 4096:
+            cache.clear()
+        cache[k] = (arr, n, s0, s1, box)
+    return box
+
+
 def _crossings(T, R):
     """[(s along T, s along R, sine of the angle)] where the polylines T and R cross. Pure. Each road segment's
     crossing tests against all of T's segments run as arrays (the elementwise float64 operations of _cross, so the same
     bits: tests/test_tunnellids.py checks it against _crossings_ref); only the hits take the Python path below, in T's
     order."""
+    if len(T) < 2 or len(R) < 2:
+        return []
+    lo0, lo1, hi0, hi1 = _poly_box4(T)
+    rx_min, ry_min, rx_max, ry_max = _poly_box4(R)
+    if rx_max < lo0 or rx_min > hi0 or ry_max < lo1 or ry_min > hi1:
+        return []
+    P, Q = R[:-1], R[1:]
+    P0, P1, Q0, Q1 = P[:, 0], P[:, 1], Q[:, 0], Q[:, 1]
+    j_cand = np.flatnonzero(
+        ~(
+            ((P0 > hi0) & (Q0 > hi0))
+            | ((P0 < lo0) & (Q0 < lo0))
+            | ((P1 > hi1) & (Q1 > hi1))
+            | ((P1 < lo1) & (Q1 < lo1))
+        )
+    )
+    if not len(j_cand):
+        return []
+    Pc, Qc = P[j_cand], Q[j_cand]
+    rx0 = float(np.minimum(Pc[:, 0], Qc[:, 0]).min())
+    rx1 = float(np.maximum(Pc[:, 0], Qc[:, 0]).max())
+    ry0 = float(np.minimum(Pc[:, 1], Qc[:, 1]).min())
+    ry1 = float(np.maximum(Pc[:, 1], Qc[:, 1]).max())
+    A, B = T[:-1], T[1:]
+    i_cand = np.flatnonzero(
+        ~(
+            ((A[:, 0] > rx1) & (B[:, 0] > rx1))
+            | ((A[:, 0] < rx0) & (B[:, 0] < rx0))
+            | ((A[:, 1] > ry1) & (B[:, 1] > ry1))
+            | ((A[:, 1] < ry0) & (B[:, 1] < ry0))
+        )
+    )
+    if not len(i_cand):
+        return []
+    Ac = A[i_cand]
+    rvc = B[i_cand] - Ac
+    r0, r1 = rvc[:, 0], rvc[:, 1]
+    if len(i_cand) * len(j_cand) <= 65536:
+        Dc = Qc - Pc
+        # Use transpose view so outer loop is j_cand and inner loop is i_cand, matching the reference order
+        den_m = Dc[:, None, 1] * r0[None, :] - Dc[:, None, 0] * r1[None, :]
+        jj_ok, ii_ok = np.nonzero(np.abs(den_m) >= 1e-12)
+        if not len(jj_ok):
+            return []
+        dn = den_m[jj_ok, ii_ok]
+        w0 = Pc[jj_ok, 0] - Ac[ii_ok, 0]
+        w1 = Pc[jj_ok, 1] - Ac[ii_ok, 1]
+        d0_k, d1_k = Dc[jj_ok, 0], Dc[jj_ok, 1]
+        t_k = (w0 * d1_k - w1 * d0_k) / dn
+        u_k = (w0 * r1[ii_ok] - w1 * r0[ii_ok]) / dn
+        hit_m = (t_k >= 0.0) & (t_k <= 1.0) & (u_k >= 0.0) & (u_k <= 1.0)
+        if not hit_m.any():
+            return []
+        sT = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(T, axis=0).T))]
+        sR = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(R, axis=0).T))]
+        out = []
+        for idx_h in np.flatnonzero(hit_m):
+            ii = int(ii_ok[idx_h])
+            jj = int(jj_ok[idx_h])
+            a = rvc[ii]
+            d = Dc[jj]
+            la = dnp.hypot(a[0], a[1])
+            lb = dnp.hypot(d[0], d[1])
+            if la <= 0 or lb <= 0:
+                continue
+            i = int(i_cand[ii])
+            j = int(j_cand[jj])
+            sin = abs(a[0] * d[1] - a[1] * d[0]) / (la * lb)
+            c = (sT[i] + t_k[idx_h] * la, sR[j] + u_k[idx_h] * lb, float(sin))
+            if not any(abs(c[0] - o[0]) < 0.5 and abs(c[1] - o[1]) < 0.5 for o in out):    # (at a shared vertex)
+                out.append(c)
+        return out
     sT = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(T, axis=0).T))]
     sR = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(R, axis=0).T))]
     out = []
-    lo, hi = T.min(axis=0), T.max(axis=0)
-    lo0, lo1, hi0, hi1 = float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])
-    A = T[:-1]
-    rv = T[1:] - A                          # (the tunnel's segments' vectors)
-    r0, r1 = rv[:, 0], rv[:, 1]
-    la_all = dnp.hypot(r0, r1)
-    for j in range(len(R) - 1):
+    la_sub = dnp.hypot(r0, r1)
+    for j in j_cand:
         p, q = R[j], R[j + 1]
-        px, py = float(p[0]), float(p[1])
-        qx, qy = float(q[0]), float(q[1])
-        if (px > hi0 and qx > hi0) or (px < lo0 and qx < lo0) or (py > hi1 and qy > hi1) or (py < lo1 and qy < lo1):
-            continue
         d = q - p
         den = r0 * d[1] - r1 * d[0]
         ok = np.abs(den) >= 1e-12
@@ -101,7 +185,7 @@ def _crossings(T, R):
             continue
         idx = np.flatnonzero(ok)
         dn = den[idx]
-        w0, w1 = p[0] - A[idx, 0], p[1] - A[idx, 1]
+        w0, w1 = p[0] - Ac[idx, 0], p[1] - Ac[idx, 1]
         t = (w0 * d[1] - w1 * d[0]) / dn
         u = (w0 * r1[idx] - w1 * r0[idx]) / dn
         hit = (t >= 0.0) & (t <= 1.0) & (u >= 0.0) & (u <= 1.0)
@@ -109,11 +193,12 @@ def _crossings(T, R):
             continue
         lb = dnp.hypot(*d)
         for k in np.flatnonzero(hit):
-            i = int(idx[k])
-            la = la_all[i]
+            ii = int(idx[k])
+            la = la_sub[ii]
             if la <= 0 or lb <= 0:
                 continue
-            a = rv[i]
+            a = rvc[ii]
+            i = int(i_cand[ii])
             sin = abs(a[0] * d[1] - a[1] * d[0]) / (la * lb)
             c = (sT[i] + t[k] * la, sR[j] + u[k] * lb, float(sin))
             if not any(abs(c[0] - o[0]) < 0.5 and abs(c[1] - o[1]) < 0.5 for o in out):    # (at a shared vertex)
@@ -186,7 +271,7 @@ def _cap_lid_hw_away_from_portals(xy, hw, rhw, portal_rays):
     l2 = np.maximum((ab * ab).sum(axis=1), 1e-12)
     lo = xy.min(axis=0) - float(hw) - 1.0
     hi = xy.max(axis=0) + float(hw) + 1.0
-    out_steps = np.arange(0.0, 34.0, 2.0, dtype=np.float64)
+    out_steps = np.arange(0.0, 16.0, 2.0, dtype=np.float64)
     min_allow = max(float(rhw), 0.75) + 0.25
     hw_cur = float(hw)
     for p_e, out_u, _thw in portal_rays:
@@ -346,13 +431,15 @@ def lids_of(tunnels, roads, z_at, walk_roads=()):
                     if not np.isfinite(z).all():
                         break
                     dz0 = float(z[0]) - f
-                    if dz0 <= LID_FLOOR_M or dz0 >= lid_min_clear - 0.05:
+                    if dz0 <= LID_FLOOR_M or dz0 >= lid_clear(0.0) - 0.05:
                         break
                     up = np.flatnonzero(z >= f + lid_min_clear)
                     if not len(up):
-                        # (a road that never climbs to its lid's height inside the reach: the lid runs out to the
-                        # ground at the reach's end, as a ramp, not a missing vault cover)
-                        up = np.array([len(z) - 1])
+                        if float(np.max(z)) < f + TUNNEL_OPEN_COVER or float(np.max(z) - z[0]) < 1.25:
+                            break
+                        # (a road dipping into a real col whose banks climb past TUNNEL_OPEN_COVER yet stay below
+                        # major-bore lid_min_clear: run the lid out to the bank crest rather than leaving a notch)
+                        up = np.array([int(np.argmax(z))])
                     k0 = int(up[0])
                     k = k0
                     while (k + 1 < len(z) and (d[k + 1] - d[k0]) <= CREST_WALK_M
@@ -396,29 +483,102 @@ def lids_of(tunnels, roads, z_at, walk_roads=()):
     return out
 
 
+_LID_PACK_LOCK = threading.Lock()
+_LID_PACKS = OrderedDict()
+
+
+def _pack_lids(lids):
+    use_memo = isinstance(lids, (list, tuple)) and len(lids) >= 4
+    key = None
+    if use_memo:
+        key = (tuple(id(it[0]) for it in lids), tuple(float(it[2]) for it in lids))
+        with _LID_PACK_LOCK:
+            got = _LID_PACKS.get(key)
+            if got is not None:
+                _LID_PACKS.move_to_end(key)
+                return got[1]
+    n = len(lids)
+    lx0 = np.empty(n, np.float64)
+    ly0 = np.empty(n, np.float64)
+    lx1 = np.empty(n, np.float64)
+    ly1 = np.empty(n, np.float64)
+    items = []
+    for k, (xy, z, hw) in enumerate(lids):
+        lo, hi = xy.min(axis=0) - hw, xy.max(axis=0) + hw
+        lx0[k], ly0[k], lx1[k], ly1[k] = float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])
+        a = xy[:-1]
+        ab = xy[1:] - a
+        L2 = np.array([float(dnp.matmul(ab[i], ab[i])) for i in range(len(ab))], np.float64)
+        z0 = np.asarray(z[:-1], np.float64)
+        dz = np.asarray(z[1:] - z[:-1], np.float64)
+        items.append((lx0[k], ly0[k], lx1[k], ly1[k], a[:, 0], a[:, 1], ab[:, 0], ab[:, 1], L2, z0, dz, float(hw)))
+    packed = (float(lx0.min()), float(ly0.min()), float(lx1.max()), float(ly1.max()), lx0, ly0, lx1, ly1, items)
+    if key is not None:
+        with _LID_PACK_LOCK:
+            _LID_PACKS[key] = (tuple(lids), packed)
+            while len(_LID_PACKS) > 64:
+                _LID_PACKS.popitem(last=False)
+    return packed
+
+
 def lid_z(lids, x, y):
     """The lids' height at the points (x, y) of their frame (NaN where none). Pure."""
     x = np.asarray(x, np.float64)
     y = np.asarray(y, np.float64)
     out = np.full(x.shape, np.nan)
-    for xy, z, hw in lids:
-        lo, hi = xy.min(axis=0) - hw, xy.max(axis=0) + hw
-        m = (x >= lo[0]) & (x <= hi[0]) & (y >= lo[1]) & (y <= hi[1])
+    if not lids or x.size == 0:
+        return out
+    ux0, uy0, ux1, uy1, lx0, ly0, lx1, ly1, items = _pack_lids(lids)
+    xmin, xmax = float(x.min()), float(x.max())
+    ymin, ymax = float(y.min()), float(y.max())
+    if xmax < ux0 or xmin > ux1 or ymax < uy0 or ymin > uy1:
+        return out
+    hit = np.flatnonzero(~((lx1 < xmin) | (lx0 > xmax) | (ly1 < ymin) | (ly0 > ymax)))
+    if not len(hit):
+        return out
+    for li in hit:
+        lo0, lo1, hi0, hi1, ax, ay, abx, aby, L2_arr, z0_arr, dz_arr, hw = items[int(li)]
+        m = (x >= lo0) & (x <= hi0) & (y >= lo1) & (y <= hi1)
         if not m.any():
             continue
         px, py = x[m], y[m]
-        best = np.full(px.shape, np.inf)
-        bz = np.full(px.shape, np.nan)
-        for i in range(len(xy) - 1):
-            a, b = xy[i], xy[i + 1]
-            ab = b - a
-            L2 = float(dnp.matmul(ab, ab))
-            t = np.zeros(px.shape) if L2 <= 0 else np.clip(((px - a[0]) * ab[0] + (py - a[1]) * ab[1]) / L2, 0, 1)
-            d = dnp.hypot(px - (a[0] + t * ab[0]), py - (a[1] + t * ab[1]))
-            nz = z[i] + t * (z[i + 1] - z[i])
-            w = d < best
-            best = np.where(w, d, best)
-            bz = np.where(w, nz, bz)
+        n_seg = len(ax)
+        if n_seg and px.size * n_seg <= 16384 and px.ndim == 1:
+            pos_l2 = L2_arr > 0.0
+            safe_l2 = np.where(pos_l2, L2_arr, 1.0)
+            t_m = np.where(
+                pos_l2[None, :],
+                np.clip(
+                    ((px[:, None] - ax[None, :]) * abx[None, :] + (py[:, None] - ay[None, :]) * aby[None, :])
+                    / safe_l2[None, :],
+                    0.0,
+                    1.0,
+                ),
+                0.0,
+            )
+            d_m = dnp.hypot(
+                px[:, None] - (ax[None, :] + t_m * abx[None, :]),
+                py[:, None] - (ay[None, :] + t_m * aby[None, :]),
+            )
+            j_min = np.argmin(d_m, axis=1)
+            rows = np.arange(len(px))
+            best = d_m[rows, j_min]
+            bz = z0_arr[j_min] + t_m[rows, j_min] * dz_arr[j_min]
+        else:
+            best = np.full(px.shape, np.inf)
+            bz = np.full(px.shape, np.nan)
+            for i in range(n_seg):
+                L2 = float(L2_arr[i])
+                t = (
+                    np.zeros(px.shape)
+                    if L2 <= 0
+                    else np.clip(((px - ax[i]) * abx[i] + (py - ay[i]) * aby[i]) / L2, 0.0, 1.0)
+                )
+                d = dnp.hypot(px - (ax[i] + t * abx[i]), py - (ay[i] + t * aby[i]))
+                nz = z0_arr[i] + t * dz_arr[i]
+                w = d < best
+                best = np.where(w, d, best)
+                bz = np.where(w, nz, bz)
         bz = np.where(best <= hw, bz, np.nan)
         cur = out[m]
         out[m] = np.where(np.isnan(cur), bz, np.fmax(cur, bz))
@@ -501,9 +661,31 @@ class Lids:
         tlon1, tlat1 = float(t_all[:, 0].max()) + eps_lon, float(t_all[:, 1].max()) + eps_lat
         pad_lat = (LID_REACH_M + 20.0) / M_LAT
         pad_lon = (LID_REACH_M + 20.0) / max(0.05, k)
+        nt_raw = len(raw_tunnels)
+        t_lon0 = np.empty(nt_raw, np.float64)
+        t_lat0 = np.empty(nt_raw, np.float64)
+        t_lon1 = np.empty(nt_raw, np.float64)
+        t_lat1 = np.empty(nt_raw, np.float64)
+        for ti_k, rt_k in enumerate(raw_tunnels):
+            arr_t = np.asarray(rt_k[0], np.float64)[:, :2]
+            t_lon0[ti_k] = float(arr_t[:, 0].min()) - eps_lon
+            t_lat0[ti_k] = float(arr_t[:, 1].min()) - eps_lat
+            t_lon1[ti_k] = float(arr_t[:, 0].max()) + eps_lon
+            t_lat1[ti_k] = float(arr_t[:, 1].max()) + eps_lat
         try:
-            nkeys = list(mapcells.cells_for_bbox(tlat0 - pad_lat, tlon0 - pad_lon,
-                                                 tlat1 + pad_lat, tlon1 + pad_lon))
+            nkey_set = []
+            seen_nk = set()
+            for ti_k in range(nt_raw):
+                for ck_t in mapcells.cells_for_bbox(
+                    t_lat0[ti_k] - pad_lat,
+                    t_lon0[ti_k] - pad_lon,
+                    t_lat1[ti_k] + pad_lat,
+                    t_lon1[ti_k] + pad_lon,
+                ):
+                    if ck_t not in seen_nk:
+                        seen_nk.add(ck_t)
+                        nkey_set.append(ck_t)
+            nkeys = nkey_set
         except Exception:
             nkeys = [key]
         if key not in nkeys:
@@ -538,8 +720,11 @@ class Lids:
                     if c1 <= c0:
                         continue
                     pts_ll = ll[c0:c1]
-                    if (float(pts_ll[:, 0].max()) < tlon0 or float(pts_ll[:, 0].min()) > tlon1
-                            or float(pts_ll[:, 1].max()) < tlat0 or float(pts_ll[:, 1].min()) > tlat1):
+                    r_x0, r_x1 = float(pts_ll[:, 0].min()), float(pts_ll[:, 0].max())
+                    r_y0, r_y1 = float(pts_ll[:, 1].min()), float(pts_ll[:, 1].max())
+                    if r_x1 < tlon0 or r_x0 > tlon1 or r_y1 < tlat0 or r_y0 > tlat1:
+                        continue
+                    if not ((r_x1 >= t_lon0) & (r_x0 <= t_lon1) & (r_y1 >= t_lat0) & (r_y0 <= t_lat1)).any():
                         continue
                 if rs is None:
                     rs = roadsmod.road_specs(nf)

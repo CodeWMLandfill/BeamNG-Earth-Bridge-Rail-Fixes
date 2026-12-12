@@ -639,8 +639,9 @@ def _ensure_border_twinned_tubes(roads, chunks, parts, shoulder, default_th=6.8)
                     if zt_k - 1.5 <= pz_i <= zt_k + max(2.5, th_t - 2.0):
                         covered[ri] = True
                         break
-        if covered.all():
+        if covered.all() or float(np.mean(covered)) >= 0.76:
             continue
+        min_sub_len = 8.0 if covered.any() else 1.5
         half_f = 0.5 * float(fc["w"])
         hw_f = half_f + float(shoulder)
         own_rid = roads._tunnel_road(fc.get("fid")) if fc.get("fid") is not None else None
@@ -657,7 +658,7 @@ def _ensure_border_twinned_tubes(roads, chunks, parts, shoulder, default_th=6.8)
             b_idx = min(len(fxy) - 1, j + 1) if j + 1 < len(fxy) else (len(fxy) - 1)
             sub_xy = fxy[a_idx:b_idx + 1]
             sub_z = fz[a_idx:b_idx + 1]
-            if len(sub_xy) >= 2 and float(dnp.hypot(*np.diff(sub_xy, axis=0).T).sum()) >= 1.5:
+            if len(sub_xy) >= 2 and float(dnp.hypot(*np.diff(sub_xy, axis=0).T).sum()) >= min_sub_len:
                 d_sub = np.gradient(sub_xy, axis=0)
                 d_sub /= np.maximum(dnp.hypot(*d_sub.T), 1e-9)[:, None]
                 u_sub = np.c_[-d_sub[:, 1], d_sub[:, 0]]
@@ -1044,6 +1045,7 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                         samp_gmin[si] = float(gv)
             except Exception:
                 pass
+        surf_hit_mask = np.isfinite(samp_gmin)
         if upper_bores:
             for hp_b, pxy_u, pz_u in upper_bores:
                 au, abu = pxy_u[:-1], np.diff(pxy_u, axis=0)
@@ -1057,7 +1059,7 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                     reach_u = float(hw) + float(hp_b) - 0.65
                     if float(ddu[kku]) <= reach_u:
                         z_up = float(pz_u[kku] + float(tcu[kku]) * (pz_u[kku + 1] - pz_u[kku]))
-                        if zf_i + 3.50 <= z_up < zf_i + th + 0.45 and z_up < samp_gmin[si]:
+                        if zf_i + max(3.50, 0.59 * th + 0.38) <= z_up < zf_i + th + 0.45 and z_up < samp_gmin[si]:
                             samp_gmin[si] = z_up
         if not np.isfinite(samp_gmin).any():
             continue
@@ -1088,7 +1090,8 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                             zt = float(pz[kk] + float(tc[kk]) * (pz[kk + 1] - pz[kk]))
                             if zt <= zf_i + 3.2 and zt > zf_req:
                                 zf_req = zt
-            min_th_i = max(3.35, (zf_req - zf_i) + 3.35)
+            base_min_th = 3.35 if bool(surf_hit_mask[si]) else max(3.35, 0.59 * th)
+            min_th_i = max(base_min_th, (zf_req - zf_i) + 3.35)
             h_avail = samp_gmin[si] - zf_i
             if min_th_i + 0.18 <= h_avail < th + 0.45:
                 target = max(min_th_i, h_avail - 0.38)
@@ -1208,7 +1211,8 @@ def fit(roads, tunnels, cells, chunks, parts):
         zf_mid = float(np.median(z))
         cov_surf = [ln[:3] for ln in others if ln[0] not in own_all and not (len(ln) >= 5 and ln[4])
                     and _same_level_line(ln, xy[len(xy) // 2], zf_mid, th)]
-        cov_tun = [ln[:3] for ln in others if ln[0] not in own_only and (len(ln) >= 5 and ln[4])
+        cov_own_tun = own_all if (c.get("tube_only") and c.get("twin_roads") and c.get("wall_lr") is None) else own_only
+        cov_tun = [ln[:3] for ln in others if ln[0] not in cov_own_tun and (len(ln) >= 5 and ln[4])
                    and _same_level_line(ln, xy[len(xy) // 2], zf_mid, th)]
         oth_cov = fast.Others(cov_surf) if cov_surf else None
         oth_cov_tun = fast.Others(cov_tun) if cov_tun else None

@@ -14,6 +14,7 @@ frame's), so the mesh's bed is the bed the ground is graded to to within the nod
 import math
 import os
 import threading
+import time
 from collections import OrderedDict
 
 import numpy as np
@@ -336,9 +337,20 @@ def clear_memory():
     process)."""
     with _NODES_LOCK:
         _NODES.clear()
+        _LIDAR_NODES.clear()
         _NODES_PTS[0] = 0
     with _TUNNELS_LOCK:
         _TUNNELS.clear()
+        _LIDAR_TUNNELS.clear()
+        _TUNNEL_PART_KEYS.clear()
+
+
+NODE_LIDAR_RETRY_S = 180.0
+_LIDAR_NODES = OrderedDict()
+_NODE_KEY_LOCKS = {}
+_LIDAR_TUNNELS = OrderedDict()
+_TUNNEL_PART_KEYS = OrderedDict()
+_TUNNEL_KEY_LOCKS = {}
 
 
 def _points(node):
@@ -350,25 +362,52 @@ def _node(frame, akey, load, ground, ix, iy):
     lines of a window NODE_M + MARGIN_M round it, laid by railways.profile on ground's heights (the underpasses read in
     the same window). A point two parts of a feature share has the later part's height."""
     ck = (akey, ix, iy)
+    owner = getattr(ground, "_memo_owner", ground)
+    lck = (ck, id(owner), id(railways.RAW_ELEV), id(railways.COARSE_AT))
+    now = time.monotonic()
     with _NODES_LOCK:
         got = _NODES.get(ck)
         if got is not None:
             _NODES.move_to_end(ck)
             return got
-    with revisit.scope() as b:      # (its own reads' faults: this thread's, its pool tasks', the process's)
-        out = _make_node(frame, load, ground, ix, iy)
-    if not b.complete:              # read short (a lidar sheet not there yet, the lidar rule): not kept, so the build
-        return out                  # made again on the full DEM makes the node again too, and reads (and faults) anew
-    with _NODES_LOCK:
-        if ck in _NODES:            # (made meanwhile on another thread: the same node)
-            return _NODES[ck]
-        if not _NODES:              # (cleared from outside: the tests)
-            _NODES_PTS[0] = 0
-        _NODES[ck] = out
-        _NODES_PTS[0] += _points(out)
-        while _NODES_PTS[0] > NODE_MEMO_POINTS and len(_NODES) > 1:
-            _NODES_PTS[0] -= _points(_NODES.popitem(last=False)[1])
-    return out
+        lgot = _LIDAR_NODES.get(lck)
+        if lgot is not None and now - lgot[0] < NODE_LIDAR_RETRY_S:
+            _LIDAR_NODES.move_to_end(lck)
+            revisit.fault(lidar=True)
+            return lgot[1]
+        kl = _NODE_KEY_LOCKS.setdefault(lck, threading.RLock())
+    with kl:
+        now = time.monotonic()
+        with _NODES_LOCK:
+            got = _NODES.get(ck)
+            if got is not None:
+                _NODES.move_to_end(ck)
+                return got
+            lgot = _LIDAR_NODES.get(lck)
+            if lgot is not None and now - lgot[0] < NODE_LIDAR_RETRY_S:
+                _LIDAR_NODES.move_to_end(lck)
+                revisit.fault(lidar=True)
+                return lgot[1]
+        with revisit.scope() as b:  # (its own reads' faults: this thread's, its pool tasks', the process's)
+            out = _make_node(frame, load, ground, ix, iy)
+        if not b.complete:          # read short (a lidar sheet not there yet, the lidar rule): not kept in _NODES
+            if b.n == 0 and b.lidar > 0:
+                with _NODES_LOCK:
+                    _LIDAR_NODES[lck] = (time.monotonic(), out)
+                    while len(_LIDAR_NODES) > 1024:
+                        _LIDAR_NODES.popitem(last=False)
+            return out
+        with _NODES_LOCK:
+            _LIDAR_NODES.pop(lck, None)
+            if ck in _NODES:        # (made meanwhile on another thread: the same node)
+                return _NODES[ck]
+            if not _NODES:          # (cleared from outside: the tests)
+                _NODES_PTS[0] = 0
+            _NODES[ck] = out
+            _NODES_PTS[0] += _points(out)
+            while _NODES_PTS[0] > NODE_MEMO_POINTS and len(_NODES) > 1:
+                _NODES_PTS[0] -= _points(_NODES.popitem(last=False)[1])
+        return out
 
 
 def _make_node(frame, load, ground, ix, iy):
@@ -402,11 +441,20 @@ def _make_node(frame, load, ground, ix, iy):
     return _EMPTY
 
 
-def beds(frame, akey, load, ground, rails):
+def beds(frame, akey, load, ground, rails, _call_nodes=None):
     """Per part of rails ([(fid, class, kind, xy)]): its bed heights (n,) from the nodes round each point, NaN where no node
     has the point (a part the node's window dropped, a tram: the caller lays those by railways.profile)."""
     out = []
-    for fid, cls, kind, xy in rails:
+    call_nodes = {} if _call_nodes is None else _call_nodes
+    t_pre = (
+        tunnel_beds(frame, akey, load, ground, rails, _call_nodes=call_nodes)
+        if any(kind == "tunnel" for _f, _c, kind, _xy in rails)
+        else None
+    )
+    for part_i, (fid, cls, kind, xy) in enumerate(rails):
+        if t_pre is not None and t_pre[part_i] is not None:
+            out.append(t_pre[part_i])
+            continue
         xy = np.asarray(xy, np.float64)
         z = np.full(len(xy), np.nan)
         if cls != "tram" and len(xy):
@@ -421,7 +469,18 @@ def beds(frame, akey, load, ground, rails):
                     m = (ix + dx == cell[0]) & (iy + dy == cell[1]) & (w > 1e-9)
                     if not m.any():
                         continue
-                    node = _node(frame, akey, load, ground, cell[0], cell[1])
+                    ent = call_nodes.get(cell)
+                    if ent is None:
+                        with revisit.scope() as nb:
+                            node = _node(frame, akey, load, ground, cell[0], cell[1])
+                        ent = (node, bool(nb.n), bool(nb.lidar))
+                        call_nodes[cell] = ent
+                    else:
+                        node, n_sh, n_li = ent
+                        if n_sh:
+                            revisit.fault(here=True)
+                        if n_li:
+                            revisit.fault(lidar=True)
                     idx = np.flatnonzero(m)
                     zz = _find(node, fid, kind, cm[idx])
                     ok = np.isfinite(zz)
@@ -430,10 +489,6 @@ def beds(frame, akey, load, ground, rails):
             have = den > 1e-9
             z[have] = num[have] / den[have]
         out.append(z)
-    if any(kind == "tunnel" for _f, _c, kind, _xy in rails):
-        for n, (z, t) in enumerate(zip(out, tunnel_beds(frame, akey, load, ground, rails))):
-            if t is not None:
-                out[n] = t
     return out
 
 
@@ -496,70 +551,185 @@ def _cm(xy):
     return np.round(np.asarray(xy, np.float64).reshape(-1, 2) * 100.0).astype(np.int64)
 
 
-def _tunnel(frame, akey, load, ground, part):
+def _tunnel_walk_chain(frame, load, part, call_walks=None):
+    f_sig = (round(float(getattr(frame, "lat0", 0.0)), 7), round(float(getattr(frame, "lon0", 0.0)), 7))
+    p_arr = np.asarray(part[3], np.float64)
+    mid = p_arr[len(p_arr) // 2]
+    part_sig = (f_sig, str(part[0]), tuple(_cm(mid)[0]))
+    if call_walks is not None:
+        c_got = call_walks.get(part_sig)
+        if c_got is not None:
+            walk_entry, w_sh, w_li = c_got
+            if w_sh:
+                revisit.fault(here=True)
+            if w_li:
+                revisit.fault(lidar=True)
+            return walk_entry
+    with _TUNNELS_LOCK:
+        g_got = _TUNNEL_PART_KEYS.get(part_sig)
+        if g_got is not None:
+            _TUNNEL_PART_KEYS.move_to_end(part_sig)
+            return g_got
+    with revisit.scope() as wb:
+        here = [q for q in _parts_at(frame, load, mid) if q[0] == part[0] and q[2] == "tunnel"]
+        if not here:
+            walk_entry = None
+            chain_sigs = (part_sig,)
+        else:
+            d = [float(np.min(dnp.hypot(*(np.asarray(q[3], np.float64) - np.asarray(mid, np.float64)).T))) for q in here]
+            start = here[int(np.argmin(d))]
+            after, end_b = _walk(frame, load, start, True)
+            before, end_a = _walk(frame, load, start, False)
+            chain = [(q, not rev) for q, rev in reversed(before)] + [(start, False)] + after
+            xy = np.concatenate([
+                np.asarray(q[3], np.float64)[::-1] if rev else np.asarray(q[3], np.float64)
+                for q, rev in chain
+            ])
+            a0, a1 = tuple(_cm(xy[0])[0]), tuple(_cm(xy[-1])[0])
+            if a1 < a0:
+                xy, end_a, end_b = xy[::-1], end_b, end_a
+            t_end_key = (tuple(_cm(xy[0])[0]), tuple(_cm(xy[-1])[0]), len(xy))
+            walk_entry = (t_end_key, xy, end_a, end_b, chain[0][0][1])
+            sigs = [part_sig]
+            for q, _rev in chain:
+                q_arr = np.asarray(q[3], np.float64)
+                if len(q_arr):
+                    sigs.append((f_sig, str(q[0]), tuple(_cm(q_arr[len(q_arr) // 2])[0])))
+            chain_sigs = tuple(sigs)
+    if call_walks is not None:
+        c_val = (walk_entry, bool(wb.n), bool(wb.lidar))
+        for sg in chain_sigs:
+            call_walks[sg] = c_val
+    if wb.complete and walk_entry is not None:
+        with _TUNNELS_LOCK:
+            for sg in chain_sigs:
+                _TUNNEL_PART_KEYS[sg] = walk_entry
+                _TUNNEL_PART_KEYS.move_to_end(sg)
+            while len(_TUNNEL_PART_KEYS) > 4096:
+                _TUNNEL_PART_KEYS.popitem(last=False)
+    return walk_entry
+
+
+def _tunnel(frame, akey, load, ground, part, _call_nodes=None, _call_tunnels=None, _call_walks=None):
     """(cm keys (n, 2), z (n,)) of the whole tunnel holding part, laid once and kept; None if it cannot be."""
-    # the part as the map round its middle has it (not the asking window's copy of it)
-    mid = part[3][len(part[3]) // 2]
-    here = [q for q in _parts_at(frame, load, mid) if q[0] == part[0] and q[2] == "tunnel"]
-    if not here:
+    walk_entry = _tunnel_walk_chain(frame, load, part, call_walks=_call_walks)
+    if walk_entry is None:
         return None
-    d = [float(np.min(dnp.hypot(*(np.asarray(q[3], np.float64) - np.asarray(mid, np.float64)).T))) for q in here]
-    start = here[int(np.argmin(d))]
-    after, end_b = _walk(frame, load, start, True)
-    before, end_a = _walk(frame, load, start, False)
-    chain = [(q, not rev) for q, rev in reversed(before)] + [(start, False)] + after
-    xy = np.concatenate([np.asarray(q[3], np.float64)[::-1] if rev else np.asarray(q[3], np.float64)
-                         for q, rev in chain])
-    # (one orientation whichever part asked: the lower end first, by its centimetres)
-    a0, a1 = tuple(_cm(xy[0])[0]), tuple(_cm(xy[-1])[0])
-    if a1 < a0:
-        xy, end_a, end_b = xy[::-1], end_b, end_a
-    key = (akey, tuple(_cm(xy[0])[0]), tuple(_cm(xy[-1])[0]), len(xy))
+    t_end_key, xy, end_a, end_b, cls = walk_entry
+    key = (akey, *t_end_key)
+    owner = getattr(ground, "_memo_owner", ground)
+    lkey = (key, id(owner), id(railways.RAW_ELEV), id(railways.COARSE_AT))
+    now = time.monotonic()
     with _TUNNELS_LOCK:
         if key in _TUNNELS:
             _TUNNELS.move_to_end(key)
             return _TUNNELS[key]
-    with revisit.scope() as b:
-        g = np.asarray(ground(xy), np.float64).reshape(len(xy))
-
-        def portal(end):
-            if end is None:
-                return None
-            q, pt = end
-            z = beds(frame, akey, load, ground, [(q[0], q[1], q[2], np.asarray(pt, np.float64)[None])])[0][0]
-            if not np.isfinite(z):
-                z = float(np.asarray(ground(np.asarray(pt, np.float64)[None]), np.float64).ravel()[0])
-            return float(z)
-        za, zb = portal(end_a), portal(end_b)
-        s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy, axis=0).T))]
-        cls = chain[0][0][1]
-        fast.require(662, "rail_tunnel_bed")
-        z = np.asarray(fast._ef.rail_tunnel_bed(np.ascontiguousarray(s), np.ascontiguousarray(g), za, zb,
-                                                float(railways.LINE_GRADE.get(cls, railways.GRADE)),
-                                                float(railways.TUNNEL_NEED_M)), np.float64)
-    got = (_cm(xy), z)
-    if b.complete:      # (a short read: laid again by the build made again)
+        lgot = _LIDAR_TUNNELS.get(lkey)
+        if lgot is not None and now - lgot[0] < NODE_LIDAR_RETRY_S:
+            _LIDAR_TUNNELS.move_to_end(lkey)
+            revisit.fault(lidar=True)
+            return lgot[1]
+        tkl = _TUNNEL_KEY_LOCKS.setdefault(lkey, threading.RLock())
+    if _call_tunnels is not None:
+        c_tun = _call_tunnels.get(key)
+        if c_tun is not None:
+            got_c, t_sh, t_li = c_tun
+            if t_sh:
+                revisit.fault(here=True)
+            if t_li:
+                revisit.fault(lidar=True)
+            return got_c
+    with tkl:
+        now = time.monotonic()
         with _TUNNELS_LOCK:
-            _TUNNELS[key] = got
-            while len(_TUNNELS) > TUNNEL_MEMO:
-                _TUNNELS.popitem(last=False)
-    return got
+            if key in _TUNNELS:
+                _TUNNELS.move_to_end(key)
+                return _TUNNELS[key]
+            lgot = _LIDAR_TUNNELS.get(lkey)
+            if lgot is not None and now - lgot[0] < NODE_LIDAR_RETRY_S:
+                _LIDAR_TUNNELS.move_to_end(lkey)
+                revisit.fault(lidar=True)
+                return lgot[1]
+        with revisit.scope() as b:
+            g = np.asarray(ground(xy), np.float64).reshape(len(xy))
+
+            def portal(end):
+                if end is None:
+                    return None
+                q, pt = end
+                z = beds(
+                    frame,
+                    akey,
+                    load,
+                    ground,
+                    [(q[0], q[1], q[2], np.asarray(pt, np.float64)[None])],
+                    _call_nodes=_call_nodes,
+                )[0][0]
+                if not np.isfinite(z):
+                    z = float(np.asarray(ground(np.asarray(pt, np.float64)[None]), np.float64).ravel()[0])
+                return float(z)
+
+            za, zb = portal(end_a), portal(end_b)
+            s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy, axis=0).T))]
+            fast.require(662, "rail_tunnel_bed")
+            z = np.asarray(
+                fast._ef.rail_tunnel_bed(
+                    np.ascontiguousarray(s),
+                    np.ascontiguousarray(g),
+                    za,
+                    zb,
+                    float(railways.LINE_GRADE.get(cls, railways.GRADE)),
+                    float(railways.TUNNEL_NEED_M),
+                ),
+                np.float64,
+            )
+        got = (_cm(xy), z)
+        if _call_tunnels is not None:
+            _call_tunnels[key] = (got, bool(b.n), bool(b.lidar))
+        if b.complete:      # (a short read: laid again by the build made again)
+            with _TUNNELS_LOCK:
+                _LIDAR_TUNNELS.pop(lkey, None)
+                _TUNNELS[key] = got
+                while len(_TUNNELS) > TUNNEL_MEMO:
+                    _TUNNELS.popitem(last=False)
+        elif b.n == 0 and b.lidar > 0:
+            with _TUNNELS_LOCK:
+                _LIDAR_TUNNELS[lkey] = (time.monotonic(), got)
+                while len(_LIDAR_TUNNELS) > 512:
+                    _LIDAR_TUNNELS.popitem(last=False)
+        return got
 
 
-def tunnel_beds(frame, akey, load, ground, rails):
+def tunnel_beds(frame, akey, load, ground, rails, _call_nodes=None):
     """Per part of rails: None, or for a tunnel part its bed (n,) from its whole tunnel laid once (_tunnel): each point's
     bed at its centimetre (or one off, as _find), else the tunnel's nearest point's."""
     out = []
+    call_nodes = {} if _call_nodes is None else _call_nodes
+    call_tunnels = {}
+    call_walks = {}
+    idx_by_cm = {}
     for r in rails:
         if r[2] != "tunnel" or not len(r[3]):
             out.append(None)
             continue
-        t = _tunnel(frame, akey, load, ground, r)
+        t = _tunnel(
+            frame,
+            akey,
+            load,
+            ground,
+            r,
+            _call_nodes=call_nodes,
+            _call_tunnels=call_tunnels,
+            _call_walks=call_walks,
+        )
         if t is None:
             out.append(None)
             continue
         cm, z = t
-        idx = {(int(x), int(y)): k for k, (x, y) in enumerate(cm.tolist())}
+        idx = idx_by_cm.get(id(cm))
+        if idx is None:
+            idx = {(int(x), int(y)): k for k, (x, y) in enumerate(cm.tolist())}
+            idx_by_cm[id(cm)] = idx
         mine = _cm(r[3])
         zz = np.full(len(mine), np.nan)
         for n, (x, y) in enumerate(mine.tolist()):

@@ -138,6 +138,45 @@ jobs:
               if not info['compatible']:
                   raise SystemExit(f'Upstream executable incompatible ({tag}): {info[\"reason\"]}')
 
+              # 0. Strict AST PYZ-import allowlist audit for active server overlay
+              mode_to_sub = {'direct': 'server', 'server_v2': 'server_v2', 'server_v3': 'server_v3', 'server_v4': 'server_v4'}
+              ov_sub = mode_to_sub.get(info.get('solverMode') or '')
+              if ov_sub and (payload_dir / ov_sub).is_dir():
+                  s0, _t0, _c0, _p0, _l0, e0 = patch_server.archive_entries(orig_bytes)
+                  pe0 = [e for e in e0 if e[5] == b'z'][0]
+                  pz0 = zlib.decompress(orig_bytes[s0 + pe0[1]:s0 + pe0[1] + pe0[2]]) if pe0[4] else orig_bytes[s0 + pe0[1]:s0 + pe0[1] + pe0[2]]
+                  _o0, _m0, toc0 = patch_server._read_pyz_toc(pz0)
+                  allowed = set(sys.stdlib_module_names) | set(sys.builtin_module_names) | {str(k).split('.', 1)[0] for k in toc0}
+                  for e in e0:
+                      nm = str(e[7]).replace(chr(92), '/')
+                      allowed.add(nm.split('/', 1)[0] if '/' in nm else nm.split('.', 1)[0])
+                  ov_dir = payload_dir / ov_sub
+                  allowed |= {p.stem for p in ov_dir.glob('*.py')}
+                  unbundled = []
+                  for pyf in sorted(ov_dir.glob('*.py')):
+                      tree = ast.parse(pyf.read_text(encoding='utf-8'), filename=pyf.name)
+                      def _walk_imp(nd):
+                          if isinstance(nd, ast.If):
+                              t = nd.test
+                              if (isinstance(t, ast.Name) and t.id == 'TYPE_CHECKING') or (isinstance(t, ast.Attribute) and t.attr == 'TYPE_CHECKING'):
+                                  for st in nd.orelse:
+                                      _walk_imp(st)
+                                  return
+                          if isinstance(nd, ast.Import):
+                              for a in nd.names:
+                                  pkg = a.name.split('.', 1)[0]
+                                  if pkg not in allowed:
+                                      unbundled.append(f'{pyf.name}:{nd.lineno}:{pkg}')
+                          elif isinstance(nd, ast.ImportFrom) and nd.level == 0 and nd.module:
+                              pkg = nd.module.split('.', 1)[0]
+                              if pkg not in allowed:
+                                  unbundled.append(f'{pyf.name}:{nd.lineno}:{pkg}')
+                          for ch in ast.iter_child_nodes(nd):
+                              _walk_imp(ch)
+                      _walk_imp(tree)
+                  if unbundled:
+                      raise SystemExit(f'Unbundled PyInstaller imports in {ov_sub} ({tag}): {unbundled[:10]}')
+
               # 1. Mod-only apply + byte-exact restore
               mod_only = patch_server.install_target(
                   exe, payload_dir, apply_immediately=True, apply_fixes=False, enable_reporter=True

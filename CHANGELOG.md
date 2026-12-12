@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.6.12
+
+### Bridge Abutments, Divided Overpasses, Rail Tracks, River Seams & Packaging Hardening
+- Aligns staggered twin bridge abutments, equalizes C-D and divided overpass abutments, matches wider multi-lane ground approach ends on partial bridges, and filters spurious deck joint shifts (`roads`, `grading`, `roadmesh`, `PLANS_FORMAT = 96` on `v3` / `114` on `v4`).
+- Rejects stale pre-bridge LiDAR elevations, preserves elevated LiDAR dips and soffit floors, clears crossing cores on long/sunken spans and lateral viaduct overlaps, and clamps core fill (`roads`, `grading`, `roadmesh`).
+- Trims parallel upper decks over lower decks, feathers deck trims, tapers deferred noise walls and unparapeted ledges, blends at-grade curb islands, shields ground aprons, and fixes sidewalk walks, river seams, median seating, retaining wall materials, footbridge deduplication, and surface quay filtering (`roads`, `grading`, `roadmesh`, `fences`, `guardrails`, `islands`, `medians`, `riverlines`, `roadsurf3`, `roadsurf3_decks`, `seatiles`, `buildings`, `surface`).
+- Preserves physical abandoned, disused, and historic railway tracks when physical rail attributes remain present (`railways`).
+- Expands `server_v3` (32 modules) and `server_v4` (31 modules) overlays, adds PEP 562 `__getattr__` export inspection in `resources/patch_server.py`, and adds strict AST PyInstaller PYZ import allowlist auditing in `.github/workflows/upstream-compat.yml`.
+
 ## v0.6.11
 
 ### BeamNG.Earth 1.11.0-beta / 1.11.1-beta / dev.685+ Compatibility & CI Hardening

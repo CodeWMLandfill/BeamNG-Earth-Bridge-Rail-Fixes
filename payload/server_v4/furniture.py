@@ -1961,8 +1961,17 @@ def place(roads, walks, box, curb_h=0.15, wires=None, town=False, left_hand=Fals
         )
         if not sup_all.all():
             rows = [r for r, ok in zip(rows, sup_all.tolist()) if ok]
-    rows = under_decks(rows, list(decks), wires)
-    lenses = under_decks(lamp_lenses(rows), list(decks))
+    deck_list = list(decks)
+    rows = under_decks(rows, deck_list, wires)
+    if deck_list and rows:
+        keep_rows = []
+        for r in rows:
+            hl = lamp_lenses([r])
+            if hl and not under_decks(hl, deck_list):
+                continue
+            keep_rows.append(r)
+        rows = keep_rows
+    lenses = under_decks(lamp_lenses(rows), deck_list)
     rows = [r[:8] if len(r) == 9 else r for r in rows]     # (a mapped lamp's colour: its lens's, not the row's)
     return rows + lenses
 

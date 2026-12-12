@@ -38,7 +38,7 @@ log = logging.getLogger("earthd.gradesep")
 MODE = os.environ.get("BNE_GRADESEP", "tunnels")
 ON = MODE == "on"
 TUNNELS = MODE in ("on", "tunnels")
-VERSION = 2             # in MapData.versions(): every cell's ranges (cell_facts) and tiles made again on a change
+VERSION = 3             # in MapData.versions(): every cell's ranges (cell_facts) and tiles made again on a change
 DEM_ZOOM = 15
 SEP_M = 4.0             # m the upper line's ground stands above the lower one's (medians of four heights each)
 SIDE_M = 2.0            # m ... at least, on each side of each line
@@ -66,6 +66,18 @@ JOINED_ENDS = os.environ.get("BNE_GRADESEP_JOINED", "on") != "off"   # a junctio
                             # within END_M of the node count for the underpass test (_underpasses)
 NEAR_M = 60.0           # m round the cell's own lines that neighbours' lines are taken from
 RAIL_HALF_M = 2.5       # m: a track's half width (its ballast)
+SPUR_TUNNEL_CLASSES = frozenset({"motorway", "trunk"})
+SPUR_MIN_SEG_M = 180.0
+SPUR_MIN_SPAN_M = 140.0
+SPUR_BRIDGE_PAD_M = 12.0
+SPUR_CHORD_MIN_M = 120.0
+SPUR_CHORD_MAX_M = 700.0
+SPUR_MAX_CHORD_GRADE = 0.065
+SPUR_MIN_PROMINENCE_M = 28.0
+SPUR_MIN_WALL_GRADE = 0.20
+SPUR_WALL_WIN_M = 40.0
+SPUR_PORTAL_COVER_M = 5.5
+SPUR_MIN_BORE_M = 80.0
 
 
 def hook(md, key):
@@ -376,11 +388,128 @@ def _drop_collinear_portal_bridges(cand, smp, pts, starts, kinds):
     return cand[keep], smp.reshape(-1, 8, 2)[keep].reshape(-1, 2)
 
 
+def _spur_tunnels(md, feats):
+    """Infer covered mountain-spur tunnel spans on unflagged motorway/trunk mainlines that pierce a steep,
+    high-prominence raw DEM ridge over a low-grade valley chord with zero internal road connectors."""
+    if feats is None or not len(feats) or "class" not in feats.attrs:
+        return {}, []
+    cls_col = feats.attrs["class"]
+    cand = [i for i in range(len(feats)) if str(cls_col[i]) in SPUR_TUNNEL_CLASSES]
+    if not cand:
+        return {}, []
+    cand_set = set(cand)
+    sub_r = feats.rules.get("subclass") if hasattr(feats, "rules") else None
+    if sub_r is not None and len(sub_r.feature):
+        for fj, fv in zip(sub_r.feature.tolist(), sub_r.value.tolist()):
+            if int(fj) in cand_set and str(fv) == "link":
+                cand_set.discard(int(fj))
+    if not cand_set:
+        return {}, []
+    conn_r = feats.rules.get("connectors") if hasattr(feats, "rules") else None
+    int_conns = {}
+    if conn_r is not None and len(conn_r.feature):
+        for fj, fs, fe in zip(conn_r.feature.tolist(), conn_r.start.tolist(), conn_r.end.tolist()):
+            fi = int(fj)
+            if fi in cand_set:
+                pos = 0.5 * (float(fs) + float(fe))
+                if 0.002 < pos < 0.998:
+                    int_conns.setdefault(fi, []).append(pos)
+    import revisit
+    tags = roads._tag_ranges_list(feats)
+    out, why = {}, []
+    dem = None
+    for i in sorted(cand_set):
+        parts = feats.parts(i)
+        if len(parts) != 1 or len(parts[0]) != 1:
+            continue
+        ring = np.asarray(parts[0][0], np.float64)
+        if len(ring) < 2:
+            continue
+        kx = 111320.0 * np.cos(np.radians(float(np.mean(ring[:, 1]))))
+        ds = dnp.hypot(np.diff(ring[:, 0]) * kx, np.diff(ring[:, 1]) * 111320.0)
+        s_ring = np.r_[0.0, np.cumsum(ds)]
+        l_tot = float(s_ring[-1])
+        if l_tot < SPUR_MIN_SEG_M:
+            continue
+        conns = int_conns.get(i, ())
+        for ga, gb in roads.ground_ranges(tags[i]):
+            sa = float(ga) * l_tot + (SPUR_BRIDGE_PAD_M if ga > 1e-3 else 0.0)
+            sb = float(gb) * l_tot - (SPUR_BRIDGE_PAD_M if gb < 1.0 - 1e-3 else 0.0)
+            if sb - sa < SPUR_MIN_SPAN_M:
+                continue
+            n_st = max(18, int(np.ceil((sb - sa) / 8.0)) + 1)
+            us = np.linspace(sa, sb, n_st)
+            ulo = np.interp(us, s_ring, ring[:, 0])
+            ula = np.interp(us, s_ring, ring[:, 1])
+            try:
+                if dem is None:
+                    dem = _dem(md)
+                uz = np.asarray(dem.sample(ula, ulo, DEM_ZOOM), np.float64).reshape(-1)
+            except Exception as exc:
+                log.debug("gradesep spur ground: %s: %s", type(exc).__name__, exc)
+                revisit.fault()
+                return {}, []
+            if len(uz) != n_st or not np.isfinite(uz).all():
+                continue
+            hull = []
+            for k in range(n_st):
+                while len(hull) >= 2:
+                    k0, k1 = hull[-2], hull[-1]
+                    if (us[k1] - us[k0]) * (uz[k] - uz[k0]) - (uz[k1] - uz[k0]) * (us[k] - us[k0]) < -1e-9:
+                        hull.pop()
+                    else:
+                        break
+                hull.append(k)
+            step_m = (sb - sa) / (n_st - 1)
+            win = max(1, int(round(SPUR_WALL_WIN_M / max(step_m, 1e-6))))
+            for h0, h1 in zip(hull[:-1], hull[1:]):
+                if h1 - h0 < 6:
+                    continue
+                s0, s1 = float(us[h0]), float(us[h1])
+                lc = s1 - s0
+                if lc < SPUR_CHORD_MIN_M:
+                    continue
+                z0, z1 = float(uz[h0]), float(uz[h1])
+                if abs(z1 - z0) / lc > SPUR_MAX_CHORD_GRADE:
+                    continue
+                ss = us[h0:h1 + 1]
+                zz = uz[h0:h1 + 1]
+                cov = zz - (z0 + (z1 - z0) * (ss - s0) / lc)
+                pk_rel = int(np.argmax(cov))
+                if float(cov[pk_rel]) < SPUR_MIN_PROMINENCE_M:
+                    continue
+                base_idx = np.flatnonzero(cov >= 1.0)
+                if len(base_idx) < 4:
+                    continue
+                l_base = float(ss[int(base_idx[-1])] - ss[int(base_idx[0])])
+                if l_base < SPUR_CHORD_MIN_M or l_base > SPUR_CHORD_MAX_M:
+                    continue
+                if pk_rel < win or (len(ss) - 1 - pk_rel) < win:
+                    continue
+                up_g = (zz[win:pk_rel + 1] - zz[:pk_rel + 1 - win]) / (ss[win:pk_rel + 1] - ss[:pk_rel + 1 - win])
+                dn_g = (zz[pk_rel:len(ss) - win] - zz[pk_rel + win:]) / (ss[pk_rel + win:] - ss[pk_rel:len(ss) - win])
+                if float(np.max(up_g)) < SPUR_MIN_WALL_GRADE or float(np.max(dn_g)) < SPUR_MIN_WALL_GRADE:
+                    continue
+                above = np.flatnonzero(cov >= SPUR_PORTAL_COVER_M)
+                if len(above) < 4:
+                    continue
+                ta = round(float(ss[int(above[0])]) / l_tot, 6)
+                tb = round(float(ss[int(above[-1])]) / l_tot, 6)
+                if (tb - ta) * l_tot < SPUR_MIN_BORE_M:
+                    continue
+                if any(ta - 0.005 <= c <= tb + 0.005 for c in conns):
+                    continue
+                out.setdefault(i, []).append((ta, tb, "tunnel"))
+                why.append((i, ta, tb, 4))
+    return out, why
+
+
 def _spans(md, key, feats):
     if feats is None or not len(feats) or "subtype" not in feats.attrs:
         return {}
+    spur_out, spur_why = _spur_tunnels(md, feats)
     if not ON and not np.isin(_layer_rows(feats)[3], (2, 3)).any():
-        return {}                   # (tunnels only, and the cell has none)
+        return _merged(feats, spur_out, spur_why) if spur_out else {}                   # (tunnels only, and the cell has none)
     import revisit
     try:
         others = _neighbours(md, key)
@@ -433,7 +562,8 @@ def _spans(md, key, feats):
         cand, smp = cand[one], smp.reshape(-1, 8, 2)[one].reshape(-1, 2)
     cand, smp = _drop_collinear_portal_bridges(cand, smp, pts, starts, kinds)
     oi_l, oa_l, ob_l = oi.tolist(), oa.tolist(), ob.tolist()
-    out, why = {}, []                   # (why: (row, from, to, how) for probes, feats._gradesep_why)
+    out = {k_i: list(v_i) for k_i, v_i in spur_out.items()}
+    why = list(spur_why)                   # (why: (row, from, to, how) for probes, feats._gradesep_why)
 
     def back(rows, xs):                 # (fractions in the frame's metric as the level ranges measure them)
         if not rows:

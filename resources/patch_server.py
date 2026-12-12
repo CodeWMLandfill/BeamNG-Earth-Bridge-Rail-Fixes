@@ -30,8 +30,8 @@ import uuid
 import zipfile
 import zlib
 
-VERSION = "0.6.11"
-MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_6_11"
+VERSION = "0.6.12"
+MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_6_12"
 MARKER_PREFIX = "EARTH_BRIDGE_RAIL_FIXES_"
 TAG = "earthBridgeRailFixes"
 MAX_SOLVER_FAST_VERSION = 305
@@ -85,39 +85,69 @@ V2_FULL_OVERLAY_MODULES = (
     "tunnellids",
 )
 V3_FULL_OVERLAY_MODULES = (
+    "blockworker",
     "bridgetypes",
     "buildings",
     "carriageways",
+    "cdae",
+    "dem",
     "fences",
+    "footbridges",
     "furniture",
     "gradesep",
     "grading",
     "guardrails",
+    "islands",
+    "mapcells",
+    "mapdata",
+    "mappedpoles",
+    "medians",
     "plancache",
     "portals",
     "railprofile",
     "rails",
     "railways",
+    "riverlines",
     "roadmesh",
     "roads",
+    "roadsurf3",
+    "roadsurf3_decks",
+    "seatiles",
+    "sidewalks",
+    "surface",
     "tunnellids",
+    "tunnelrec",
 )
 V4_FULL_OVERLAY_MODULES = (
+    "blockworker",
     "bridgetypes",
     "buildings",
     "carriageways",
+    "cdae",
+    "dem",
     "fences",
+    "footbridges",
     "furniture",
     "gradesep",
     "grading",
     "guardrails",
+    "islands",
+    "mapcells",
+    "mapdata",
+    "mappedpoles",
+    "medians",
     "plancache",
     "portals",
     "railprofile",
     "rails",
     "railways",
+    "riverlines",
     "roadmesh",
     "roads",
+    "roadsurf3",
+    "roadsurf3_decks",
+    "seatiles",
+    "sidewalks",
     "surface",
     "tunnellids",
 )
@@ -1065,6 +1095,50 @@ def _default_payload_dir():
     return cand if (cand / "server" / "earthd.py").is_file() else None
 
 
+def _extract_pep562_getattr_exports(src, filename):
+    """Extract attribute names explicitly handled by a top-level PEP 562 def __getattr__(name)."""
+    found = set()
+    try:
+        tree = ast.parse(src, filename=filename)
+    except SyntaxError:
+        return found
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.name != "__getattr__":
+            continue
+        if not node.args.args:
+            continue
+        param = node.args.args[0].arg
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Compare):
+                continue
+            sides = [sub.left] + list(sub.comparators)
+            if not any(isinstance(s, ast.Name) and s.id == param for s in sides):
+                continue
+            for op, comp in zip(sub.ops, sub.comparators):
+                if isinstance(op, ast.Eq):
+                    if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+                        found.add(comp.value)
+                    elif isinstance(sub.left, ast.Constant) and isinstance(sub.left.value, str):
+                        found.add(sub.left.value)
+                elif isinstance(op, ast.In) and isinstance(comp, (ast.Tuple, ast.List, ast.Set)):
+                    for elt in comp.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            found.add(elt.value)
+    return found
+
+
+def _extract_module_exports(src, filename):
+    co = compile(src, filename, "exec")
+    names = {
+        inst.argval
+        for inst in dis.get_instructions(co)
+        if inst.opname in ("STORE_NAME", "STORE_GLOBAL")
+    }
+    if "__getattr__" in names:
+        names.update(_extract_pep562_getattr_exports(src, filename))
+    return frozenset(names)
+
+
 def _payload_module_exports(payload_dir):
     if payload_dir is None:
         return None
@@ -1086,12 +1160,7 @@ def _payload_module_exports(payload_dir):
     exports = {}
     for mod in mods:
         src = (srv / f"{mod}.py").read_text(encoding="utf-8")
-        co = compile(src, f"{mod}.py", "exec")
-        exports[mod] = frozenset(
-            inst.argval
-            for inst in dis.get_instructions(co)
-            if inst.opname in ("STORE_NAME", "STORE_GLOBAL")
-        )
+        exports[mod] = _extract_module_exports(src, f"{mod}.py")
     if len(_PAYLOAD_EXPORTS_MEMO) >= 8:
         _PAYLOAD_EXPORTS_MEMO.clear()
     _PAYLOAD_EXPORTS_MEMO[memo_key] = exports
@@ -1118,12 +1187,7 @@ def _payload_overlay_module_exports(payload_dir, subdir="server_v2", modules=V2_
     exports = {}
     for mod in modules:
         src = (srv / f"{mod}.py").read_text(encoding="utf-8")
-        co = compile(src, f"{mod}.py", "exec")
-        exports[mod] = frozenset(
-            inst.argval
-            for inst in dis.get_instructions(co)
-            if inst.opname in ("STORE_NAME", "STORE_GLOBAL")
-        )
+        exports[mod] = _extract_module_exports(src, f"{mod}.py")
     if len(_PAYLOAD_V2_EXPORTS_MEMO) >= 16:
         _PAYLOAD_V2_EXPORTS_MEMO.clear()
     _PAYLOAD_V2_EXPORTS_MEMO[memo_key] = exports

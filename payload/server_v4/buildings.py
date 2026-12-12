@@ -4171,6 +4171,61 @@ def _in_median(c, roads_xy):
     return False
 
 
+_BRIDGEHOUSE_NAMES = ("bridgehouse", "bridge house", "bridge tender", "bridgetender")
+_PILLAR_STUB_CLS = frozenset({"", "none", "service", "industrial", "transportation"})
+
+
+def _is_bridge_tend_pillar(ring, at, bridges_xy, deck_lines, water_xy, roads_xy, has_parts):
+    """True for unheighted movable-bridge machinery houses or tiny bridge-abutment pillar stubs."""
+    area = abs(_area2(ring)) * 0.5
+    if area >= 250.0:
+        return False
+    h = at.get("height")
+    nf = at.get("num_floors")
+    has_h = (h is not None and np.isfinite(h) and float(h) > 0.0) or (
+        nf is not None and np.isfinite(nf) and float(nf) > 0.0
+    )
+    name = str(at.get("name") or "").strip().lower()
+    if any(k in name for k in _BRIDGEHOUSE_NAMES):
+        return (not has_h) or area < 160.0
+    if has_h or has_parts or area >= 120.0:
+        return False
+    cls = str(at.get("class") or "").strip().lower()
+    if cls not in _PILLAR_STUB_CLS:
+        return False
+    c = ring.mean(0)
+    br_list = list(bridges_xy or ()) + [d for d in (deck_lines or ()) if d is not None]
+    if not br_list:
+        return False
+    db_min = 1e9
+    for ln in br_list:
+        ln_a = np.asarray(ln, np.float64)[:, :2]
+        if len(ln_a) >= 2:
+            d_br = _line_dist(c, [ln_a])
+            if d_br < db_min:
+                db_min = d_br
+                if db_min <= 8.5:
+                    break
+    if db_min > 28.0:
+        return False
+    dr = _line_dist(c, roads_xy) if roads_xy else 1e9
+    dw = 1e9
+    if water_xy:
+        for w, _holes in water_xy:
+            if w[:, 0].min() - 15.0 <= c[0] <= w[:, 0].max() + 15.0 and \
+                    w[:, 1].min() - 15.0 <= c[1] <= w[:, 1].max() + 15.0:
+                d_w = _line_dist(c, [w])
+                if d_w < dw:
+                    dw = d_w
+                    if dw <= 12.0:
+                        break
+    if db_min <= 8.5 and (dr <= 7.0 or dw <= 15.0):
+        return True
+    if area < 55.0 and dr <= 22.0 and dw <= 12.0:
+        return True
+    return False
+
+
 def _ml_false(ring, bridges_xy, water_xy, roads_xy=None):
     """A machine-learned footprint (Microsoft's, Google's) that is a bridge deck, a boat or a vehicle: a road bridge
     runs through it, its centre lies on mapped water (Tower Bridge's river: barges as brick buildings, 2026-10-18), on
@@ -5434,6 +5489,9 @@ def tile_buildings(frame, x0, y0, x1, y1, layers, elev, water=None, part_layers=
                     at = dict(at, _parts_drawn=True)
             ring = clean_ring(np.stack([e - x0, n - y0], 1))
             if ring is None or _area2(ring) / 2 < MIN_AREA_M2:
+                continue
+            if _is_bridge_tend_pillar(ring, at, bridges_xy, deck_lines, water_xy,
+                                       ml_roads_xy if ml_roads_xy is not None else roads_xy, bool(bparts)):
                 continue
             if rails_xy and on_rail_bed(ring, rails_xy):        # (a building on a railway's bed: BNE_RAIL_XING)
                 continue
