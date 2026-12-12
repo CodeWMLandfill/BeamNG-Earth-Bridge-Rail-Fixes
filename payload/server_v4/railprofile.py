@@ -115,8 +115,9 @@ def _propagate_switch_lifts(rails, off, z0, z1, inside):
     tun_nodes = set()
     if tun_pts:
         tp = np.vstack(tun_pts)
+        chain_snap_m = float(getattr(roads, "CHAIN_SNAP_M", 0.5))
         for u, nxy in enumerate(_nodes):
-            if np.any(dnp.hypot(tp[:, 0] - nxy[0], tp[:, 1] - nxy[1]) <= roads.CHAIN_SNAP_M):
+            if np.any(dnp.hypot(tp[:, 0] - nxy[0], tp[:, 1] - nxy[1]) <= chain_snap_m):
                 tun_nodes.add(u)
     has_box = inside is not None and all(math.isfinite(float(v)) for v in inside)
     bx0, by0, bx1, by1 = (tuple(float(v) for v in inside) if has_box else (0.0, 0.0, 0.0, 0.0))

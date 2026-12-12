@@ -30,8 +30,8 @@ import uuid
 import zipfile
 import zlib
 
-VERSION = "0.6.12"
-MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_6_12"
+VERSION = "0.6.13"
+MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_6_13"
 MARKER_PREFIX = "EARTH_BRIDGE_RAIL_FIXES_"
 TAG = "earthBridgeRailFixes"
 MAX_SOLVER_FAST_VERSION = 305
@@ -765,10 +765,17 @@ def patch_roads_lua_bytes(raw_bytes, fallback_bytes=None):
         norm,
         "function M.nextWalk(",
         "function M.reset(",
-        ("if viewAt and viewAt.x and viewAt.y and (e.renderOnly or e.what == 'wire' or not dir) then",),
+        (
+            "if viewAt and viewAt.x and viewAt.y and (e.renderOnly or e.what == 'wire' or not dir) then",
+            "if viewAt and viewAt.x and viewAt.y and (drawn or not dir) and t and t.cx then",
+        ),
         "      if viewAt and (e.renderOnly or e.what == 'wire') then\n",
         "      if viewAt and viewAt.x and viewAt.y and (e.renderOnly or e.what == 'wire' or not dir) then\n",
         "nextWalk_viewAt",
+        fallback_pair=(
+            "    if viewAt and drawn and t and t.cx then\n",
+            "    if viewAt and viewAt.x and viewAt.y and (drawn or not dir) and t and t.cx then\n",
+        ),
     )
     norm = _patch_lua_section(
         norm,
@@ -879,6 +886,11 @@ def unpatch_roads_lua_bytes(raw_bytes):
     norm = norm.replace(
         "      if viewAt and viewAt.x and viewAt.y and (e.renderOnly or e.what == 'wire' or not dir) then\n",
         "      if viewAt and (e.renderOnly or e.what == 'wire') then\n",
+        1,
+    )
+    norm = norm.replace(
+        "    if viewAt and viewAt.x and viewAt.y and (drawn or not dir) and t and t.cx then\n",
+        "    if viewAt and drawn and t and t.cx then\n",
         1,
     )
     norm = norm.replace(
@@ -1272,6 +1284,48 @@ def _scan_missing_exports_in_code(co, replaced_set, payload_exports, aliases, mi
                 return
 
 
+def _extract_code_exports(co):
+    names = {
+        inst.argval
+        for inst in dis.get_instructions(co)
+        if inst.opname in ("STORE_NAME", "STORE_GLOBAL")
+    }
+    return frozenset(names)
+
+
+_STDLIB_OR_BUILTIN_MODS = frozenset(getattr(sys, "stdlib_module_names", ())) | frozenset(sys.builtin_module_names)
+
+
+def _overlay_reverse_exports_missing(payload_dir, subdir, overlay_mods, upstream_exports):
+    """Return True if any overlay module imports/loads an attribute missing from non-overlaid upstream modules."""
+    if payload_dir is None or not upstream_exports:
+        return False
+    srv = Path(payload_dir) / subdir
+    if not srv.is_dir():
+        return False
+    checked_exports = {
+        m: exp
+        for m, exp in upstream_exports.items()
+        if m not in _STDLIB_OR_BUILTIN_MODS and exp is not None and len(exp) >= 2
+    }
+    if not checked_exports:
+        return False
+    checked_set = set(checked_exports)
+    for mod in overlay_mods:
+        py_path = srv / f"{mod}.py"
+        if not py_path.is_file():
+            continue
+        try:
+            co = compile(py_path.read_text(encoding="utf-8"), py_path.name, "exec")
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+        missing_rev = []
+        _scan_missing_exports_in_code(co, checked_set, checked_exports, {}, missing_rev)
+        if missing_rev:
+            return True
+    return False
+
+
 def _has_earthd_dispatch_hook(earthd_co):
     for c in earthd_co.co_consts:
         if hasattr(c, "co_name") and c.co_name == "Connection":
@@ -1430,6 +1484,7 @@ def _detect_pyz_patch_tier_and_mode(data, offset, toc, payload_dir=None, extra_m
                     if ov_exports is not None:
                         replaced_ov = set(overlay_mods)
                         missing_ov = []
+                        upstream_exports_ov = {}
                         for mod_name, (k, p_off, p_len) in toc.items():
                             if (
                                 mod_name in replaced_ov
@@ -1446,6 +1501,14 @@ def _detect_pyz_patch_tier_and_mode(data, offset, toc, payload_dir=None, extra_m
                             _scan_missing_exports_in_code(co, replaced_ov, ov_exports, {}, missing_ov)
                             if missing_ov:
                                 return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
+                            if mod_name not in _STDLIB_OR_BUILTIN_MODS:
+                                fn_norm = (getattr(co, "co_filename", "") or "").replace("\\", "/")
+                                if "site-packages" not in fn_norm and "/lib/" not in fn_norm.lower():
+                                    mod_exp = _extract_code_exports(co)
+                                    if "__getattr__" not in mod_exp:
+                                        upstream_exports_ov[mod_name] = mod_exp
+                        if _overlay_reverse_exports_missing(eff_payload, subdir, overlay_mods, upstream_exports_ov):
+                            return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
                     return TIER_FULL_SOLVER, smode
             return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
 
@@ -1524,6 +1587,7 @@ def _detect_source_patch_tier_and_mode(root, payload_dir=None):
                     if ov_exports is not None:
                         replaced_ov = set(overlay_mods)
                         missing_ov = []
+                        upstream_exports_ov = {}
                         for py_file in sorted(server_dir.glob("*.py")):
                             mod_name = py_file.stem
                             if (
@@ -1534,12 +1598,16 @@ def _detect_source_patch_tier_and_mode(root, payload_dir=None):
                             ):
                                 continue
                             try:
-                                co = compile(py_file.read_text(encoding="utf-8"), py_file.name, "exec")
+                                src_text = py_file.read_text(encoding="utf-8")
+                                co = compile(src_text, py_file.name, "exec")
                             except (OSError, SyntaxError, UnicodeDecodeError):
                                 continue
                             _scan_missing_exports_in_code(co, replaced_ov, ov_exports, {}, missing_ov)
                             if missing_ov:
                                 return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
+                            upstream_exports_ov[mod_name] = _extract_module_exports(src_text, py_file.name)
+                        if _overlay_reverse_exports_missing(eff_payload, subdir, overlay_mods, upstream_exports_ov):
+                            return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
                     return TIER_FULL_SOLVER, smode
             return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
 
@@ -4214,7 +4282,7 @@ def _unpatch_onedir_in_place(root, backup_root=None):
     bak_elf = (Path(backup_root) / elf_rel).read_bytes() if (backup_root and (Path(backup_root) / elf_rel).is_file()) else None
     if elf_p.is_file() and _carchive_has_any_brf(elf_p.read_bytes()):
         orig_mode = elf_p.stat().st_mode
-        elf_p.write_bytes(_unpatch_carchive_brf(elf_p.read_bytes(), backup_bytes=bak_elf))
+        _atomic_write_bytes(elf_p, _unpatch_carchive_brf(elf_p.read_bytes(), backup_bytes=bak_elf))
         try:
             os.chmod(elf_p, orig_mode)
         except OSError:
@@ -4224,16 +4292,16 @@ def _unpatch_onedir_in_place(root, backup_root=None):
         bug_p.unlink()
     roads_p = root / f"{internal_rel}/{MOD_ROADS_LUA}"
     if roads_p.is_file():
-        roads_p.write_bytes(unpatch_roads_lua_bytes(roads_p.read_bytes()))
+        _atomic_write_bytes(roads_p, unpatch_roads_lua_bytes(roads_p.read_bytes()))
     act_p = root / f"{internal_rel}/{MOD_ACTIONS_JSON}"
     if act_p.is_file():
-        act_p.write_bytes(unpatch_actions_json_bytes(act_p.read_bytes()))
+        _atomic_write_bytes(act_p, unpatch_actions_json_bytes(act_p.read_bytes()))
     key_p = root / f"{internal_rel}/{MOD_KEYMAP_JSON}"
     if key_p.is_file():
-        key_p.write_bytes(unpatch_keymap_json_bytes(key_p.read_bytes()))
+        _atomic_write_bytes(key_p, unpatch_keymap_json_bytes(key_p.read_bytes()))
     scr_p = root / f"{internal_rel}/{MOD_SCRIPT_LUA}"
     if scr_p.is_file():
-        scr_p.write_bytes(unpatch_modscript_bytes(scr_p.read_bytes()))
+        _atomic_write_bytes(scr_p, unpatch_modscript_bytes(scr_p.read_bytes()))
 
 
 def _build_onedir_plan_and_patch(root, payload_dir, apply_fixes, enable_reporter, payload_sha, in_place=False):
@@ -4331,8 +4399,7 @@ def _build_onedir_plan_and_patch(root, payload_dir, apply_fixes, enable_reporter
         for rel, new_bytes in plan.items():
             dest = root / rel
             orig_mode = dest.stat().st_mode if dest.is_file() else None
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(new_bytes)
+            _atomic_write_bytes(dest, new_bytes)
             if orig_mode is not None:
                 try:
                     os.chmod(dest, orig_mode)

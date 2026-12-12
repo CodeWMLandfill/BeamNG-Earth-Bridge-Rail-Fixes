@@ -1799,7 +1799,7 @@ def _abut_embt_wing_mask(xy, z_cur, v_env_raw, open_abuts, grid, i0, j0, cell=GR
         dy = xy[:, 1] - float(pa[1])
         s_out = dx * float(ua[0]) + dy * float(ua[1])
         lat_d = np.abs(-dx * float(ua[1]) + dy * float(ua[0]))
-        ok_env = ~np.isfinite(v_env_raw) | ((v_env_raw <= float(za) + 0.45) & ((v_env_raw - z_cur) <= 0.48))
+        ok_env = ~np.isfinite(v_env_raw) | (v_env_raw <= float(za) + 0.45)
         in_wing |= (
             ok_env
             & (s_out >= -0.6)
@@ -1818,7 +1818,9 @@ def _abut_embt_wing_mask(xy, z_cur, v_env_raw, open_abuts, grid, i0, j0, cell=GR
         np.minimum(grid[lj, li], grid[lj, li + 1]),
         np.minimum(grid[lj + 1, li], grid[lj + 1, li + 1]),
     )
-    ok = in_wing & np.isfinite(z_cmin) & (z_cur >= z_cmin - BURIED_STEP_M)
+    z_loc = _grid_local_lat_z(xy, grid, i0, j0, np.full(len(xy), np.nan, dtype=np.float64), cell=cell)
+    ok_loc = ~np.isfinite(z_loc) | ((z_loc - z_cur) <= 0.48)
+    ok = in_wing & ok_loc & np.isfinite(z_cmin) & (z_cur >= z_cmin - BURIED_STEP_M)
     return (ok, z_cmin) if return_cmin else ok
 
 

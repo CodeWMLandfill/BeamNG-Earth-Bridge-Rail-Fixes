@@ -4186,13 +4186,13 @@ def _is_bridge_tend_pillar(ring, at, bridges_xy, deck_lines, water_xy, roads_xy,
         nf is not None and np.isfinite(nf) and float(nf) > 0.0
     )
     name = str(at.get("name") or "").strip().lower()
-    if any(k in name for k in _BRIDGEHOUSE_NAMES):
-        return (not has_h) or area < 160.0
-    if has_h or has_parts or area >= 120.0:
-        return False
-    cls = str(at.get("class") or "").strip().lower()
-    if cls not in _PILLAR_STUB_CLS:
-        return False
+    is_bridgehouse = any(k in name for k in _BRIDGEHOUSE_NAMES)
+    if not is_bridgehouse:
+        if has_h or has_parts or area >= 120.0:
+            return False
+        cls = str(at.get("class") or "").strip().lower()
+        if cls not in _PILLAR_STUB_CLS:
+            return False
     c = ring.mean(0)
     br_list = list(bridges_xy or ()) + [d for d in (deck_lines or ()) if d is not None]
     if not br_list:
@@ -4206,6 +4206,8 @@ def _is_bridge_tend_pillar(ring, at, bridges_xy, deck_lines, water_xy, roads_xy,
                 db_min = d_br
                 if db_min <= 8.5:
                     break
+    if is_bridgehouse:
+        return db_min <= 18.0 and ((not has_h) or area < 160.0)
     if db_min > 28.0:
         return False
     dr = _line_dist(c, roads_xy) if roads_xy else 1e9

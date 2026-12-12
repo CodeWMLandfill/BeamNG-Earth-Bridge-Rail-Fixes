@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.13
+
+### Critical Rail Profiling Hotfix, Upstream `roads.lua` Compatibility & Safety Hardening
+- Fixes `AttributeError: roads.CHAIN_SNAP_M` in `railprofile._propagate_switch_lifts` across all four payload tiers (`server`, `server_v2`, `server_v3`, `server_v4`) when profiling rail regions containing both a bridge join lift and a tunnel end.
+- Adds `nextWalk_viewAt` fallback support in `resources/patch_server.py` for upstream `roads.lua` refactors (`4f148c1d1`, per-tile walk-cost cache) with byte-exact roundtrip unpatching across `v1.10.1-beta` through `origin/dev`.
+- Fixes convex embankment abutment apron culling in `roadmesh._abut_embt_wing_mask` (using local 1 m terrain rather than the 2 m step envelope for burial checks), requires bridge proximity (`<= 18 m`) in `buildings._is_bridge_tend_pillar` before dropping named bridge houses, and namespaces add-on `PLANS_FORMAT` / `FACTS_FORMAT` keys into the `9000+` range to prevent upstream revisit/bakepack cache collisions.
+- Adds bidirectional (reverse overlay -> upstream) export validation in `resources/patch_server.py` and switches Linux onedir patch/unpatch writes to `_atomic_write_bytes`.
+
 ## v0.6.12
 
 ### Bridge Abutments, Divided Overpasses, Rail Tracks, River Seams & Packaging Hardening
