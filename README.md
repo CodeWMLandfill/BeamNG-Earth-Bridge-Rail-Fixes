@@ -12,12 +12,12 @@ Global census snapshot and structural archetype verification across worldwide Ov
 - **Archetype Elimination Progress:** `905 / 2,615` structural archetypes cleared (`5,040,500` structures eliminated by archetype, `1,541,620` directly verified clean)
 - **Overall Feature Completion:** `6,582,120 / 8,949,780` (`73.55%`)
 
-| Category | Categorized | Verified Clean | Archetypes Cleared | Completion % |
-| --- | ---: | ---: | ---: | ---: |
-| Bridges | 5,838,328 | 516,232 | 261 / 1,244 | 65.56% |
-| Railways | 1,934,028 | 708,351 | 345 / 392 | 98.48% |
-| Tunnels | 1,177,424 | 317,037 | 299 / 979 | 72.15% |
-| **Combined Total** | **8,949,780** | **1,541,620** | **905 / 2,615** | **73.55%** |
+| Category | Categorized | Directly Verified | Cleared by Archetype | Archetypes Cleared | Completion % |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bridges | 5,838,328 | 516,232 | 3,311,653 | 261 / 1,244 | 65.56% |
+| Railways | 1,934,028 | 708,351 | 1,196,357 | 345 / 392 | 98.48% |
+| Tunnels | 1,177,424 | 317,037 | 532,490 | 299 / 979 | 72.15% |
+| **Combined Total** | **8,949,780** | **1,541,620** | **5,040,500** | **905 / 2,615** | **73.55%** |
 
 ## Before & After
 
