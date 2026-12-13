@@ -1078,7 +1078,7 @@ def _facts_load(feats, kind, extra):
 # (bakepack.py), in place of the code hash; the plans' key holds it too (plancache.plans_format). Bump it whenever a
 # change makes other facts (level ranges, specs, lane flow, grade separations or their inputs' rules), or players keep
 # the old ones; tests/test_bake_formats.py fails until it is bumped.
-FACTS_FORMAT = 9039   # 9039: v0.6.15 cross-cell dual spec lane-match & 3-cell transitivity; 9038: v0.6.13 namespaced add-on format (avoids upstream 35+ collision); divided freeway overpass bridge extension past median gap; 37: ... 36: cross-cell home dual cap sync, unmapped minor bridge approach width, gradesep portal/sea-level fixes; 35: drop unflagged service-road bridges whose interiors connect directly to ground ways (at-grade elevated parking networks); 34: merge local and cross-cell neighbour/lane-section level ranges instead of overwriting with incomplete home_copy, and honor lanesections.replaced_roads in bridge/chain part queries; 33: discard facts published from fallback layers; 32: a segment Overture merged from several OSM ways takes the surface most of it has (merged_surface; Sulzburg's Herrenweg, GitHub #1506), 2026-11-24; 31: small machine-learned outlines (sheds, garages) kept where OSM maps a house within 20 m (osmml.py, 2026-11-19); 30: the street walls without the machine-learned building outlines OSM's buildings make stale (osmml.py: an ML outline where OSM maps a cell's buildings, or overlapping an OSM one, left out of the buildings layer; Fells Point's demolished rowhouses on vacant lots, the user 2026-11-18): the widths of town streets between buildings (_wall_capped, _laned_walled), 2026-11-18; 29: a mapped width (Overture's width rule, OpenStreetMap's width) wider than WIDTH_PLATFORM_X x the road's lanes and a shoulder each side is a right-of-way, not the carriageway: left out by every reader of a mapped width (width_rejected, its lanes the most any lane data gives the road, read from its home copy; MA Route 2's 100 ft on a two-lane trunk, GitHub #901), 2026-11-17; 28: a long feature's level ranges from its home copy laid on this copy's own extent (home_ranges: the copies of a segment are cut to other lengths per cell; the Main-Weser-Bahn's bridge in Treysa lay 100 m off in one; PR #1399), 2026-11-16; 27: a motorway link mapped with 3 or more lanes, with no width or turn:lanes, that its diverge gives 2 or more fewer lanes takes what it gives (_lane_overrides, tapers::ramp_lane_rule; rampoverrides' I-65 Exit 76 correction by way id deleted: the road revamp's R1, 2026-11-16); 26: a cycleway with sidewalk=both / left / right is a street closed to cars, a road with its sidewalks (STYLE "cycleway", the user's London report 2026-11-12), 2026-11-12; 25: a town street of a mapped lane count between buildings takes its sidewalks out to them and, a two-lane primary, its parking lanes (roads._laned_walled; Eastern Avenue at Fells Point, the user's reports 18 and 19), 2026-11-12; 23: deterministic maths (GitHub #1169: the same facts on Windows, Linux and every glibc / CPU), 2026-11-12; 22: the roads layer's max_height_m rule (vehicle height limits) and the rail parts of a long segment where the map puts them (pmtiles anchors, railways MIN_PART_M: short rail bridges kept), Robitnik's PR #1193; 21: a motorway's or trunk road's built-up land read 90 m out (URBAN_HIGHWAY_BESIDE_M, PR #1117: its urban flag, widths); 20: a road's measured width and wall clearance from its own copy of the road in each cell, not whichever cell's copy the process measured first (roadwidth._memo_key), 2026-11-12; 19: a road joined at a bridge's end node is not a crossing under it on any system (earthfast levelrules END_EPS_M: the bridge's reach hung on the last bit of the C library's hypot, other level ranges on Ubuntu 22.04 / Windows than on a newer glibc at Vienna's S1 Rautenweg), 2026-11-12; 18: a town street's carriageway kept clear of the walls along it where the map gives no width (roads._wall_capped, roadwidth.clearance_row: Campulung, Setagaya, Trastevere; GitHub #1184, #543), 2026-11-12; 17: a junction standing over a tunnel the DEM shows open is an underpass: its arms' crossings by the node count (gradesep.JOINED_ENDS, Vienna's S1 under Rautenweg, GitHub #1083), 2026-11-12; 16: a merged highway's ways of other lane counts as lane sections of their own (lanesections.py, PR #880 by DerEifrige-f), the default widths of roads without a mapped width measured on aerials (WIDTH_TABLE: regions, town one-way streets, no parking on top of a mapped lane count), narrow winding rural roads (WINDING_*), 2026-11-12; 15: the road centrelines rounded and curvature continuous by default (roadsmooth.py), 2026-11-12; 14: the regional gravel rule needs REGIONAL_MIN_ROADS mapped roads, not one road's segments (GitHub #834), and a residential / unclassified street with built-up land beside it stays paved (REGIONAL_BESIDE_SHARE, GitHub #824); flagstone / tiles paving cobble (PR #971); 13: a grade separation's bridge spans a skew crossing (the bridged road's half width over the tangent added: a track at 45 deg under the A4 at Glaireuse cut a trench through its carriageway past a square deck, GitHub #1020), its fractions and every bridge/tunnel reach's in sub_polyline's metric (gradesep._metric, _ring_kx: on a 15 km road the deck stood 8.7 m off its crossing); 12: a long road's copy far from its home takes the grade separations its neighbour cells found too (_home_far: the A4 at Glaireuse, GitHub #1020); 11: an underpass in a cutting the DEM shows (gradesep._underpasses: a longer road tunnel with the ground over it under TUNNEL_OPEN_COVER, SEP_M under the line over it either side: Highway 3 at Hameenlinna, GitHub #1009) bridged by the roads over it; 10: a short ground gap between a tunnel's portal and a bridge of the same road made bridge (_portal_decks: CA-1's northbound Tom Lantos bore, a 22 % drop onto its bridge); 9: underpasses: a tunnel's portal kept where its own approach road joins it (_tunnel_reach, the I-280 underpass at Millbrae), a road's home cell takes the grade separations every cell it crosses found for it (_gradesep_elsewhere: CA-1's bridge over Wilder Tunnel); 8: bridge parts retain mapped local level transitions (PR #873), a segment's tunnel ranges joined only over a gap inside one source way (PR #927, was: any gap under 30 m); 7: PR #843 (restored highway shoulders, regional merge marking profiles: Spec.state); 6: busways (PR #836) and walkway spans (PR #842) in the cells; 5: PR #505's Spec.france (French road scenery flag); 4: pass roads with a mapped or default two-lane count stay mountain roads (the Stelvio); 3: PR #471 lane counts (validated highway counts, two-lane highway default) and #686 (Swedish dual carriageways, 2.75 m lanes); 2: OSM's own surface first, "unpaved" on car roads gravel, regional gravel for untagged minor roads
+FACTS_FORMAT = 9040   # 9040: v0.7.0 preserve ground dual-carriageway width in bridge_specs and partial-range ground complement in _widen_unmapped_minor_bridges; 9039: v0.6.15 cross-cell dual spec lane-match & 3-cell transitivity; 9038: v0.6.13 namespaced add-on format (avoids upstream 35+ collision); divided freeway overpass bridge extension past median gap; 37: ... 36: cross-cell home dual cap sync, unmapped minor bridge approach width, gradesep portal/sea-level fixes; 35: drop unflagged service-road bridges whose interiors connect directly to ground ways (at-grade elevated parking networks); 34: merge local and cross-cell neighbour/lane-section level ranges instead of overwriting with incomplete home_copy, and honor lanesections.replaced_roads in bridge/chain part queries; 33: discard facts published from fallback layers; 32: a segment Overture merged from several OSM ways takes the surface most of it has (merged_surface; Sulzburg's Herrenweg, GitHub #1506), 2026-11-24; 31: small machine-learned outlines (sheds, garages) kept where OSM maps a house within 20 m (osmml.py, 2026-11-19); 30: the street walls without the machine-learned building outlines OSM's buildings make stale (osmml.py: an ML outline where OSM maps a cell's buildings, or overlapping an OSM one, left out of the buildings layer; Fells Point's demolished rowhouses on vacant lots, the user 2026-11-18): the widths of town streets between buildings (_wall_capped, _laned_walled), 2026-11-18; 29: a mapped width (Overture's width rule, OpenStreetMap's width) wider than WIDTH_PLATFORM_X x the road's lanes and a shoulder each side is a right-of-way, not the carriageway: left out by every reader of a mapped width (width_rejected, its lanes the most any lane data gives the road, read from its home copy; MA Route 2's 100 ft on a two-lane trunk, GitHub #901), 2026-11-17; 28: a long feature's level ranges from its home copy laid on this copy's own extent (home_ranges: the copies of a segment are cut to other lengths per cell; the Main-Weser-Bahn's bridge in Treysa lay 100 m off in one; PR #1399), 2026-11-16; 27: a motorway link mapped with 3 or more lanes, with no width or turn:lanes, that its diverge gives 2 or more fewer lanes takes what it gives (_lane_overrides, tapers::ramp_lane_rule; rampoverrides' I-65 Exit 76 correction by way id deleted: the road revamp's R1, 2026-11-16); 26: a cycleway with sidewalk=both / left / right is a street closed to cars, a road with its sidewalks (STYLE "cycleway", the user's London report 2026-11-12), 2026-11-12; 25: a town street of a mapped lane count between buildings takes its sidewalks out to them and, a two-lane primary, its parking lanes (roads._laned_walled; Eastern Avenue at Fells Point, the user's reports 18 and 19), 2026-11-12; 23: deterministic maths (GitHub #1169: the same facts on Windows, Linux and every glibc / CPU), 2026-11-12; 22: the roads layer's max_height_m rule (vehicle height limits) and the rail parts of a long segment where the map puts them (pmtiles anchors, railways MIN_PART_M: short rail bridges kept), Robitnik's PR #1193; 21: a motorway's or trunk road's built-up land read 90 m out (URBAN_HIGHWAY_BESIDE_M, PR #1117: its urban flag, widths); 20: a road's measured width and wall clearance from its own copy of the road in each cell, not whichever cell's copy the process measured first (roadwidth._memo_key), 2026-11-12; 19: a road joined at a bridge's end node is not a crossing under it on any system (earthfast levelrules END_EPS_M: the bridge's reach hung on the last bit of the C library's hypot, other level ranges on Ubuntu 22.04 / Windows than on a newer glibc at Vienna's S1 Rautenweg), 2026-11-12; 18: a town street's carriageway kept clear of the walls along it where the map gives no width (roads._wall_capped, roadwidth.clearance_row: Campulung, Setagaya, Trastevere; GitHub #1184, #543), 2026-11-12; 17: a junction standing over a tunnel the DEM shows open is an underpass: its arms' crossings by the node count (gradesep.JOINED_ENDS, Vienna's S1 under Rautenweg, GitHub #1083), 2026-11-12; 16: a merged highway's ways of other lane counts as lane sections of their own (lanesections.py, PR #880 by DerEifrige-f), the default widths of roads without a mapped width measured on aerials (WIDTH_TABLE: regions, town one-way streets, no parking on top of a mapped lane count), narrow winding rural roads (WINDING_*), 2026-11-12; 15: the road centrelines rounded and curvature continuous by default (roadsmooth.py), 2026-11-12; 14: the regional gravel rule needs REGIONAL_MIN_ROADS mapped roads, not one road's segments (GitHub #834), and a residential / unclassified street with built-up land beside it stays paved (REGIONAL_BESIDE_SHARE, GitHub #824); flagstone / tiles paving cobble (PR #971); 13: a grade separation's bridge spans a skew crossing (the bridged road's half width over the tangent added: a track at 45 deg under the A4 at Glaireuse cut a trench through its carriageway past a square deck, GitHub #1020), its fractions and every bridge/tunnel reach's in sub_polyline's metric (gradesep._metric, _ring_kx: on a 15 km road the deck stood 8.7 m off its crossing); 12: a long road's copy far from its home takes the grade separations its neighbour cells found too (_home_far: the A4 at Glaireuse, GitHub #1020); 11: an underpass in a cutting the DEM shows (gradesep._underpasses: a longer road tunnel with the ground over it under TUNNEL_OPEN_COVER, SEP_M under the line over it either side: Highway 3 at Hameenlinna, GitHub #1009) bridged by the roads over it; 10: a short ground gap between a tunnel's portal and a bridge of the same road made bridge (_portal_decks: CA-1's northbound Tom Lantos bore, a 22 % drop onto its bridge); 9: underpasses: a tunnel's portal kept where its own approach road joins it (_tunnel_reach, the I-280 underpass at Millbrae), a road's home cell takes the grade separations every cell it crosses found for it (_gradesep_elsewhere: CA-1's bridge over Wilder Tunnel); 8: bridge parts retain mapped local level transitions (PR #873), a segment's tunnel ranges joined only over a gap inside one source way (PR #927, was: any gap under 30 m); 7: PR #843 (restored highway shoulders, regional merge marking profiles: Spec.state); 6: busways (PR #836) and walkway spans (PR #842) in the cells; 5: PR #505's Spec.france (French road scenery flag); 4: pass roads with a mapped or default two-lane count stay mountain roads (the Stelvio); 3: PR #471 lane counts (validated highway counts, two-lane highway default) and #686 (Swedish dual carriageways, 2.75 m lanes); 2: OSM's own surface first, "unpaved" on car roads gravel, regional gravel for untagged minor roads
 
 
 def _facts_baked(feats, kind, extra):
@@ -5543,7 +5543,20 @@ def _widen_unmapped_minor_bridges(feats, out, ground, lv=None):
         rngs = lv.get(i) if isinstance(lv, dict) else None
         if rngs is None:
             rngs = level_ranges(feats, i)
-        if not (any(k == "bridge" for _, _, k in rngs) and any(k == "ground" for _, _, k in rngs)):
+        if not any(k == "bridge" for _, _, k in rngs):
+            continue
+        has_gr = any(k == "ground" for _, _, k in rngs)
+        if not has_gr:
+            spans = sorted((float(a), float(b)) for a, b, k in rngs if k != "ground" and float(b) > float(a))
+            cur_end = 0.0
+            for sa, sb in spans:
+                if sa > cur_end + 1e-4:
+                    has_gr = True
+                    break
+                cur_end = max(cur_end, sb)
+            if not has_gr and cur_end < 1.0 - 1e-4:
+                has_gr = True
+        if not has_gr:
             continue
         gw = min(float(gsp.width), 16.0)
         cw = float(sp.width)
@@ -5808,6 +5821,10 @@ def _bridge_specs_local(feats, want="bridge", ground_fallback=None, use_cache=Tr
             dc = dual_carriageways(feats, grp)
             for i in idxs:
                 if dc[i] is not None and (dc[i].width < out[i].width or dc[i].oneway != out[i].oneway):
+                    gsp = ground[i]
+                    if (gsp is not None and gsp.oneway and gsp.median is not None
+                            and float(dc[i].width) < float(gsp.width) - 1e-6):
+                        continue
                     out[i] = dc[i]
     if want == "bridge" and ground_fallback is None:
         _widen_unmapped_minor_bridges(feats, out, ground, lv=lv)
@@ -7093,6 +7110,165 @@ def _same_lv_feasible(lines, hi, sh, lo, sl, arcs, zs, edges, deg, clr, shared_c
     return True
 
 
+def _clear_deck_edge_ground(lines, zs, ground_fn, widths, lift=None, max_ceilings=None):
+    """Lift interior deck nodes gently when cross-sloped lateral edge ground (+-0.42*w) pokes <=0.60 m above the deck."""
+    if ground_fn is None or widths is None or not lines or len(zs) != len(lines):
+        return zs, None
+    lift_m = max(float(DECK_CLEAR if lift is None else lift), 0.05)
+    pts_all = []
+    meta = []
+    for k, (ln, zk) in enumerate(zip(lines, zs)):
+        w = float(widths[k]) if widths[k] is not None else 0.0
+        xy = np.asarray(ln, np.float64)[:, :2]
+        z_arr = np.asarray(zk, np.float64)
+        n = len(xy)
+        if w <= 2.0 or n < 3 or len(z_arr) != n or not np.isfinite(z_arr).all():
+            continue
+        seg = np.diff(xy, axis=0)
+        sl = dnp.hypot(seg[:, 0], seg[:, 1])
+        if float(sl.sum()) <= 2.0:
+            continue
+        hw0 = 0.40 * w
+        hw1 = 0.42 * w
+        start_idx = len(pts_all)
+        recs = []
+        # Sample interior vertices and <=1 m sub-segment stations on both +-0.40*w and +-0.42*w edges.
+        for j in range(n - 1):
+            lj = float(sl[j])
+            if lj <= 1e-6:
+                continue
+            nx, ny = -float(seg[j, 1]) / lj, float(seg[j, 0]) / lj
+            if j > 0:
+                px, py = float(xy[j, 0]), float(xy[j, 1])
+                recs.append((j, 0.0, len(pts_all)))
+                pts_all.append((px, py))
+                pts_all.append((px + hw0 * nx, py + hw0 * ny))
+                pts_all.append((px - hw0 * nx, py - hw0 * ny))
+                pts_all.append((px + hw1 * nx, py + hw1 * ny))
+                pts_all.append((px - hw1 * nx, py - hw1 * ny))
+            n_sub = max(2, int(math.ceil(lj / 1.0)))
+            for si_sub in range(1, n_sub):
+                t_sub = float(si_sub) / float(n_sub)
+                mx = float(xy[j, 0] + t_sub * seg[j, 0])
+                my = float(xy[j, 1] + t_sub * seg[j, 1])
+                recs.append((j, t_sub, len(pts_all)))
+                pts_all.append((mx, my))
+                pts_all.append((mx + hw0 * nx, my + hw0 * ny))
+                pts_all.append((mx - hw0 * nx, my - hw0 * ny))
+                pts_all.append((mx + hw1 * nx, my + hw1 * ny))
+                pts_all.append((mx - hw1 * nx, my - hw1 * ny))
+        if recs:
+            meta.append((k, xy, sl, z_arr, recs, start_idx))
+    if not pts_all:
+        return zs, None
+    g_all = np.asarray(ground_fn(np.asarray(pts_all, np.float64)), np.float64)
+    if len(g_all) != len(pts_all):
+        return zs, None
+    out = [np.asarray(z, np.float64).copy() for z in zs]
+    edge_floors = [None] * len(lines)
+    any_changed = False
+    for k, _xy, sl, z_arr, recs, _start in meta:
+        n = len(z_arr)
+        s = np.r_[0.0, np.cumsum(sl)]
+        fl = z_arr.copy()
+        for j, t, pi in recs:
+            g_c = float(g_all[pi])
+            vals = [float(g_all[pi + q]) for q in range(1, 5) if math.isfinite(float(g_all[pi + q]))]
+            if not vals:
+                continue
+            g_e = max(vals)
+            z_cur = float(z_arr[j]) if t == 0.0 else float((1.0 - t) * z_arr[j] + t * z_arr[j + 1])
+            poke = g_e - z_cur
+            cross_rise = math.isfinite(g_c) and (g_e > g_c + 0.05)
+            if not (poke <= 0.60 and (poke > 0.0 or (cross_rise and poke > -lift_m))):
+                continue
+            z_req = g_e + lift_m
+            if t == 0.0:
+                if z_req > fl[j]:
+                    fl[j] = z_req
+            elif j > 0 and j + 1 < n - 1:
+                dz = z_req - z_cur
+                if z_arr[j] + dz > fl[j]:
+                    fl[j] = z_arr[j] + dz
+                if z_arr[j + 1] + dz > fl[j + 1]:
+                    fl[j + 1] = z_arr[j + 1] + dz
+            elif j == 0 and t >= 0.15:
+                z1_need = float(z_arr[0]) + (z_req - float(z_arr[0])) / max(t, 0.25)
+                if z1_need > fl[1]:
+                    fl[1] = z1_need
+            elif j + 1 == n - 1 and (1.0 - t) >= 0.15:
+                zm2_need = float(z_arr[-1]) + (z_req - float(z_arr[-1])) / max(1.0 - t, 0.25)
+                if zm2_need > fl[n - 2]:
+                    fl[n - 2] = zm2_need
+        if not (fl > z_arr + 1e-4).any():
+            continue
+        lim = np.array([0.148 if (i == 0 or i == n - 2) else 0.1495 for i in range(n - 1)], np.float64)
+        step_lim = lim * np.maximum(sl, 1e-6)
+        cap_f = z_arr.copy()
+        cap_b = z_arr.copy()
+        for i in range(n - 1):
+            cap_f[i + 1] = max(z_arr[i + 1], cap_f[i] + step_lim[i])
+        for i in range(n - 2, -1, -1):
+            cap_b[i] = max(z_arr[i], cap_b[i + 1] + step_lim[i])
+        cap = np.minimum(cap_f, cap_b)
+        if max_ceilings is not None and max_ceilings[k] is not None:
+            cap = np.minimum(cap, np.maximum(np.asarray(max_ceilings[k], np.float64), z_arr))
+        fl = np.maximum(z_arr, np.minimum(fl, np.maximum(cap, z_arr)))
+        fl[0], fl[-1] = z_arr[0], z_arr[-1]
+        if not (fl > z_arr + 1e-4).any():
+            continue
+        # Avoid sharp crest kinks at the first/last interior vertex when an end segment climbs > 0.135.
+        if n >= 4:
+            g0 = (float(fl[1]) - float(fl[0])) / max(float(sl[0]), 1e-6)
+            if g0 > 0.135:
+                need_v2 = float(fl[1]) + (g0 - 0.08) * float(sl[1])
+                if need_v2 > fl[2]:
+                    fl[2] = min(need_v2, float(cap[2]))
+            gn = (float(fl[n - 2]) - float(fl[n - 1])) / max(float(sl[n - 2]), 1e-6)
+            if gn > 0.135:
+                need_vm3 = float(fl[n - 2]) + (gn - 0.08) * float(sl[n - 3])
+                if need_vm3 > fl[n - 3]:
+                    fl[n - 3] = min(need_vm3, float(cap[n - 3]))
+        # Propagate forward/backward grade limits so _lift_smooth and the floor stay strictly within lim.
+        for i in range(n - 1):
+            if fl[i + 1] > fl[i] + step_lim[i]:
+                fl[i + 1] = max(z_arr[i + 1], fl[i] + step_lim[i])
+        for i in range(n - 2, -1, -1):
+            if fl[i] > fl[i + 1] + step_lim[i]:
+                fl[i] = max(z_arr[i], fl[i + 1] + step_lim[i])
+        fl[0], fl[-1] = z_arr[0], z_arr[-1]
+        z_new = _lift_smooth(s, z_arr, fl)
+        z_new = np.maximum(z_new, fl)
+        z_new[0], z_new[-1] = z_arr[0], z_arr[-1]
+        for i in range(n - 1):
+            if z_new[i + 1] > z_new[i] + step_lim[i]:
+                z_new[i + 1] = max(fl[i + 1], z_new[i] + step_lim[i])
+        for i in range(n - 2, -1, -1):
+            if z_new[i] > z_new[i + 1] + step_lim[i]:
+                z_new[i] = max(fl[i], z_new[i + 1] + step_lim[i])
+        z_new[0], z_new[-1] = z_arr[0], z_arr[-1]
+        out[k] = z_new
+        edge_floors[k] = fl
+        any_changed = True
+    return (out, edge_floors) if any_changed else (zs, None)
+
+
+def _merge_min_floors(min_f, extra_f):
+    if extra_f is None:
+        return min_f
+    if min_f is None:
+        return extra_f
+    out = []
+    for a, b in zip(min_f, extra_f):
+        if a is None:
+            out.append(b)
+        elif b is None:
+            out.append(a)
+        else:
+            out.append(np.maximum(np.asarray(a, np.float64), np.asarray(b, np.float64)))
+    return out
+
+
 def _deck_profile(lines, ground_fn, crossings, clear, grade, lift, levels, widths, pins, crest, fast=False,
                   level_clear=None, specs=None, core_clear=True):
     """deck_profile's solve (crest as there, used as given)."""
@@ -7102,8 +7278,10 @@ def _deck_profile(lines, ground_fn, crossings, clear, grade, lift, levels, width
     base_clear = DECK_ROAD_CLEAR if clear is None else clear
     if levels is None or len(lines) < 2:
         min_f = _twin_min_floors(lines, zs, crossings, base_clear) if crossings else None
-        return _clamp_deck_segment_cliffs(lines, zs, min_floors=min_f, max_grade=0.155, trigger_grade=0.175,
-                                          ground_fn=ground_fn, pins=pins, levels=levels)
+        zs = _clamp_deck_segment_cliffs(lines, zs, min_floors=min_f, max_grade=0.155, trigger_grade=0.175,
+                                        ground_fn=ground_fn, pins=pins, levels=levels)
+        zs, _ef = _clear_deck_edge_ground(lines, zs, ground_fn, widths, lift=lift)
+        return zs
     arcs = [np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(ln[:, :2], axis=0).T))] for ln in lines]
     over = _deck_crossings(lines)
     def _clr(lo_idx):
@@ -7132,11 +7310,14 @@ def _deck_profile(lines, ground_fn, crossings, clear, grade, lift, levels, width
             min_f = _twin_min_floors(lines, zs, crossings, base_clear)
             zs = _clamp_deck_segment_cliffs(lines, zs, min_floors=min_f, max_grade=0.155, trigger_grade=0.175,
                                             ground_fn=ground_fn, pins=pins, levels=levels)
+            zs, ef = _clear_deck_edge_ground(lines, zs, ground_fn, widths, lift=lift)
             return _level_twins(lines, zs, ground_fn, widths, levels=levels, specs=specs, pins=pins,
-                                lift=DECK_CLEAR if lift is None else lift, min_floors=min_f)
+                                lift=DECK_CLEAR if lift is None else lift, min_floors=_merge_min_floors(min_f, ef))
         min_f = _twin_min_floors(lines, zs, crossings, base_clear) if crossings else None
-        return _clamp_deck_segment_cliffs(lines, zs, min_floors=min_f, max_grade=0.155, trigger_grade=0.175,
-                                          ground_fn=ground_fn, pins=pins, levels=levels)
+        zs = _clamp_deck_segment_cliffs(lines, zs, min_floors=min_f, max_grade=0.155, trigger_grade=0.175,
+                                        ground_fn=ground_fn, pins=pins, levels=levels)
+        zs, _ef = _clear_deck_edge_ground(lines, zs, ground_fn, widths, lift=lift)
+        return zs
     # curve mode: one round. Its grades carry a requirement along the line to the parts joined to it whatever their
     # level, so a ramp under the upper deck rose with it and lifted it again each round (the Morrison Bridge 21 ->
     # 41 m over the Willamette, 2026-10-19)
@@ -7234,12 +7415,15 @@ def _deck_profile(lines, ground_fn, crossings, clear, grade, lift, levels, width
         max_c = _twin_max_ceilings(lines, zs, extra_pairs, base_clear, widths=widths) if extra_pairs else None
         zs = _clamp_deck_segment_cliffs(lines, zs, min_floors=min_f, max_grade=0.155, trigger_grade=0.175,
                                         ground_fn=ground_fn, pins=pins, levels=levels, max_ceilings=max_c)
+        zs, ef = _clear_deck_edge_ground(lines, zs, ground_fn, widths, lift=lift, max_ceilings=max_c)
         return _level_twins(lines, zs, ground_fn, widths, levels=levels, specs=specs, pins=pins,
-                            lift=DECK_CLEAR if lift is None else lift, min_floors=min_f, exclude=stack_pairs,
-                            max_ceilings=max_c)
-    return _clamp_deck_segment_cliffs(lines, zs, min_floors=None,
-                                      max_grade=0.155, trigger_grade=0.175, ground_fn=ground_fn,
-                                      pins=pins, levels=levels)
+                            lift=DECK_CLEAR if lift is None else lift, min_floors=_merge_min_floors(min_f, ef),
+                            exclude=stack_pairs, max_ceilings=max_c)
+    zs = _clamp_deck_segment_cliffs(lines, zs, min_floors=None,
+                                    max_grade=0.155, trigger_grade=0.175, ground_fn=ground_fn,
+                                    pins=pins, levels=levels)
+    zs, _ef = _clear_deck_edge_ground(lines, zs, ground_fn, widths, lift=lift)
+    return zs
 
 
 def _relax_multi_span_joints(lines, zs, min_floors=None, ground_fn=None, pins=None, levels=None,
@@ -12286,7 +12470,7 @@ def _bridge_part_dup(va, vb):
         return True
     la = _length(xa)
     lb = _length(xb)
-    if min(la, lb) < 2.0 or min(la, lb) < 0.75 * max(la, lb):
+    if min(la, lb) < 2.0:
         return False
     ca = xa[-1] - xa[0]
     cb = xb[-1] - xb[0]
@@ -12552,7 +12736,7 @@ class BridgeProfiles:
             k_cur = self._canon_key(k) if self.CANON_LOAD else k
             old = pool.get(k_cur)
             if old is not None:
-                if v[4] > old[4]:
+                if (round(_length(v[1]), 1), int(v[4])) > (round(_length(old[1]), 1), int(old[4])):
                     pool[k_cur] = v
                 continue
             if not self.CANON_LOAD:
@@ -12566,9 +12750,9 @@ class BridgeProfiles:
             if matched is None:
                 pool[k] = v
                 continue
-            rk_new = (int(v[4]), round(_length(v[1]), 3), -int(k[1]) if isinstance(k[1], int) else 0)
+            rk_new = (round(_length(v[1]), 1), int(v[4]), -int(k[1]) if isinstance(k[1], int) else 0)
             vo = pool[matched]
-            rk_old = (int(vo[4]), round(_length(vo[1]), 3), -int(matched[1]) if isinstance(matched[1], int) else 0)
+            rk_old = (round(_length(vo[1]), 1), int(vo[4]), -int(matched[1]) if isinstance(matched[1], int) else 0)
             with _ALIAS_LOCK:
                 al = self.__dict__.setdefault("_bridge_alias", {})
                 if rk_new > rk_old:
@@ -13445,7 +13629,7 @@ class BridgeProfiles:
                                     pts_h.append(np.array([px_e[ek], py_e[ek]], np.float64))
                         extra_pts.extend(pts_h)
                         extra_meta.append((j, s_val, r_req[3] if len(r_req) > 3 else None, float(r_req[2]),
-                                           j == ci and abs(s_val - sc) <= 16.0, base_idx,
+                                           j == ci and abs(s_val - sc) <= max(DECK_ROAD_HALF - 0.5, 0.0), base_idx,
                                            len(pts_h)))
 
             # Catch non-intersecting carriageway-overlapping ground lanes beneath elevated viaducts.
@@ -13779,11 +13963,14 @@ class BridgeProfiles:
                                 pass
                 out = _clamp_deck_segment_cliffs(lines, out, min_floors=min_f, max_grade=0.155, trigger_grade=0.175,
                                                  ground_fn=base, pins=pins, levels=levels)
+                out, ef_obs = _clear_deck_edge_ground(lines, out, self._ground, widths_l, lift=DECK_CLEAR)
                 out = _level_twins(lines, out, base, widths_l, levels=levels, specs=specs_l, pins=pins,
-                                   lift=DECK_CLEAR, min_floors=min_f, exclude=obs_stack_pairs)
+                                   lift=DECK_CLEAR, min_floors=_merge_min_floors(min_f, ef_obs), exclude=obs_stack_pairs)
         elif any(not np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(out, zs)):
             out = _clamp_deck_segment_cliffs(lines, out, max_grade=0.155, trigger_grade=0.175, ground_fn=base,
                                              pins=pins, levels=levels)
+            out, _ef_obs = _clear_deck_edge_ground(lines, out, self._ground, [pool[k][0].width for k in comp],
+                                                   lift=DECK_CLEAR)
         hook = DECK_Z_HOOK
         if hook is not None:
             # (a carriageway's deck: the height its roads and decks were solved for together, grading's
@@ -20538,7 +20725,7 @@ def _make_part_jobs(n, parts, twin_pairs, twinned, tunnels, layouts, open_parts=
         elif not n_walk and not m_walk:
             dz_ov = np.abs(P_z - zq) <= TWIN_DZ_M
             span_ok = (d < half_n + half_m + roadmesh.TUNNEL_SHOULDER) & z_ov & par & dz_ov
-            core_ov = span_ok & (d < half_n + half_m + 0.10)
+            core_ov = span_ok & (d < half_n + half_m + 0.85)
             shared = _expand_touching(core_ov, span_ok) if core_ov.any() else np.zeros(K, bool)
             if half_n > half_m + 1e-6:
                 is_host = True
@@ -20609,6 +20796,45 @@ def _make_part_jobs(n, parts, twin_pairs, twinned, tunnels, layouts, open_parts=
         if right_hit.any():
             wall_r = np.where(right_hit, np.minimum(wall_r, L_wall), wall_r)
             deck_r = np.where(right_hit & trim_deck, np.minimum(deck_r, L_seam), deck_r)
+
+    if shared_l.any() or shared_r.any():
+        # Bound expanded shared-chamber outer walls away from any third parallel bore on the far side.
+        sh_set = set(shared_roads)
+        max_exp = max(float(np.max(exp_l)), float(np.max(exp_r)))
+        for m_k, (fid_k, spec_k, xy_k, z_k, _) in enumerate(parts):
+            if m_k == n or len(xy_k) < 2:
+                continue
+            rk = _tunnel_road(fid_k)
+            if rk == road_fid or rk in sh_set or (min(n, m_k), max(n, m_k)) in twin_pairs or _goes_on(xy, xy_k):
+                continue
+            half_k = float(spec_k.width) / 2.0
+            reach_k = max_exp + half_k + roadmesh.TUNNEL_SHOULDER + 1.0
+            xy_ka = np.asarray(xy_k, np.float64)
+            if (xy_ka.max(0) < xy_min - reach_k).any() or (xy_ka.min(0) > xy_max + reach_k).any():
+                continue
+            z_ka = np.asarray(z_k, np.float64)
+            th_k = _part_tunnel_h(tunnels, fid_k)
+            dk, qk, zqk, T_qk = _poly_near_info(P_xy, xy_ka, z_ka)
+            z_ov_k = (P_z <= zqk + th_k + 0.8) & (zqk <= P_z + th_n + 0.8)
+            par_k = np.abs((T_n * T_qk).sum(1)) >= 0.70
+            lat_k = ((qk - P_xy) * U_n).sum(1)
+            near_edge_k = dk - half_k
+            if shared_l.any():
+                hit_kl = shared_l & z_ov_k & par_k & (lat_k > 0.0) & (near_edge_k < exp_l + roadmesh.TUNNEL_SHOULDER)
+                if hit_kl.any():
+                    outer_sh = exp_l - roadmesh.TUNNEL_SHOULDER
+                    seam_kl = 0.5 * (outer_sh + near_edge_k) - 0.05
+                    lim_kl = np.maximum(outer_sh + 0.35, np.minimum(exp_l, seam_kl))
+                    lim_kl = np.minimum(lim_kl, np.maximum(outer_sh, near_edge_k - 0.05))
+                    exp_l = np.where(hit_kl, np.minimum(exp_l, lim_kl), exp_l)
+            if shared_r.any():
+                hit_kr = shared_r & z_ov_k & par_k & (lat_k < 0.0) & (near_edge_k < exp_r + roadmesh.TUNNEL_SHOULDER)
+                if hit_kr.any():
+                    outer_sh = exp_r - roadmesh.TUNNEL_SHOULDER
+                    seam_kr = 0.5 * (outer_sh + near_edge_k) - 0.05
+                    lim_kr = np.maximum(outer_sh + 0.35, np.minimum(exp_r, seam_kr))
+                    lim_kr = np.minimum(lim_kr, np.maximum(outer_sh, near_edge_k - 0.05))
+                    exp_r = np.where(hit_kr, np.minimum(exp_r, lim_kr), exp_r)
 
     any_w = bool((wall_l < full_wall - 0.05).any() or (wall_r < full_wall - 0.05).any()
                  or shared_l.any() or shared_r.any() or no_tube_m.any())

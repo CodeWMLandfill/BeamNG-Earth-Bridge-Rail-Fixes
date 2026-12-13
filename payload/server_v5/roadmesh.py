@@ -4843,10 +4843,33 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
         p_lo, p_hi = float(d_proj.min()), float(d_proj.max())
         lmaj = p_hi - p_lo
         lmin = float(d_lat.max() - d_lat.min())
-        if lmaj < 8.0 or lmaj < 1.6 * max(lmin, 1e-6):
+        if lmaj < 8.0 or (lmaj < 16.0 and lmaj < 1.6 * max(lmin, 1e-6)) or lmaj < 1.05 * max(lmin, 1e-6):
             continue
         dz_med = float(np.median(dpts[:, 2]))
+        if lmaj < 2.2 * max(lmin, 1e-6):
+            # Obliquely clipped wide deck skins can rotate PCA slightly off the carriageway tangent;
+            # align u_ax to the local lane-marking tangent when markings clearly agree with the deck axis.
+            m_near_mask = (
+                (dnp.hypot(m_v_pts[:, 0] - cen[0], m_v_pts[:, 1] - cen[1]) <= max(lmaj, lmin) * 0.75 + 15.0)
+                & (np.abs(m_v_pts[:, 2] - dz_med) <= 2.50)
+                & (m_v_pw < 0.22)
+                & (np.abs(dnp.matmul(m_v_u, u_ax)) >= 0.78)
+            )
+            if m_near_mask.any():
+                u_cand = m_v_u[m_near_mask]
+                sgn_u = np.where(dnp.matmul(u_cand, u_ax) >= 0.0, 1.0, -1.0)[:, None]
+                u_med = np.median(u_cand * sgn_u, axis=0)
+                nm = float(dnp.hypot(u_med[0], u_med[1]))
+                if nm > 1e-6:
+                    u_ax = u_med / nm
+                    u_lat = np.array([-u_ax[1], u_ax[0]], np.float64)
+                    d_proj = dnp.matmul(dpts[:, :2] - cen, u_ax)
+                    d_lat = dnp.matmul(dpts[:, :2] - cen, u_lat)
+                    p_lo, p_hi = float(d_proj.min()), float(d_proj.max())
+                    lmaj = p_hi - p_lo
+                    lmin = float(d_lat.max() - d_lat.min())
         half_w = max(1.5, 0.5 * lmin)
+        ax_cos = 0.85 if lmaj < 2.0 * max(lmin, 1e-6) else 0.94
 
         rel_m = m_v_pts[:, :2] - cen
         mp = dnp.matmul(rel_m, u_ax)
@@ -4855,7 +4878,7 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
         corr = (
             (np.abs(mlat) <= half_w * 0.90)
             & (np.abs(mz - dz_med) <= 2.50)
-            & (np.abs(dnp.matmul(m_v_u, u_ax)) >= 0.94)
+            & (np.abs(dnp.matmul(m_v_u, u_ax)) >= ax_cos)
             & (m_v_pw < 0.22)
         )
         if not corr.any():
@@ -4863,7 +4886,8 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
         mp_c, mlat_c, mi_c = mp[corr], mlat[corr], m_v_mi[corr]
         mxy_c, mu_c = m_v_pts[corr, :2], m_v_u[corr]
 
-        seg_ok = (np.abs(m_seg_z - dz_med) <= 2.50) & (np.abs(dnp.matmul(m_seg_u, u_ax)) >= 0.90) if len(m_seg_a) else np.zeros(0, bool)
+        seg_cos = min(0.90, ax_cos)
+        seg_ok = (np.abs(m_seg_z - dz_med) <= 2.50) & (np.abs(dnp.matmul(m_seg_u, u_ax)) >= seg_cos) if len(m_seg_a) else np.zeros(0, bool)
         if seg_ok.any():
             sa_p = dnp.matmul(m_seg_a[seg_ok] - cen, u_ax)
             sb_p = dnp.matmul(m_seg_b[seg_ok] - cen, u_ax)
@@ -7148,6 +7172,49 @@ def _taper_unparapeted_abut_reach(rl, rr, sl, sr, cl, cr_, left, right, u, abuts
     return rl_out, rr_out
 
 
+def _relax_pinched_edge_z(edge_xy, z_edge, max_grade=0.14):
+    """Relax interior edge z where tight curvature pinches horizontal spacing into a steep local tilt."""
+    z_in = np.asarray(z_edge, np.float64)
+    k = len(z_in)
+    if k < 3:
+        return z_in, False
+    xy = np.asarray(edge_xy, np.float64)[:, :2]
+    ds = dnp.hypot(np.diff(xy[:, 0]), np.diff(xy[:, 1]))
+    dz = np.abs(np.diff(z_in))
+    if not (dz > max_grade * np.maximum(ds, 1e-4) + 1e-6).any():
+        return z_in, False
+    tot_ds = float(np.sum(ds))
+    eff_g = max(float(max_grade), abs(float(z_in[-1] - z_in[0])) / max(tot_ds, 1e-4) + 1e-4)
+    lim = eff_g * np.maximum(ds, 1e-4)
+    zf = z_in.copy()
+    for i in range(1, k - 1):
+        lo, hi = zf[i - 1] - lim[i - 1], zf[i - 1] + lim[i - 1]
+        if zf[i] < lo:
+            zf[i] = lo
+        elif zf[i] > hi:
+            zf[i] = hi
+    for i in range(k - 2, 0, -1):
+        lo, hi = zf[i + 1] - lim[i], zf[i + 1] + lim[i]
+        if zf[i] < lo:
+            zf[i] = lo
+        elif zf[i] > hi:
+            zf[i] = hi
+    zb = z_in.copy()
+    for i in range(k - 2, 0, -1):
+        lo, hi = zb[i + 1] - lim[i], zb[i + 1] + lim[i]
+        if zb[i] < lo:
+            zb[i] = lo
+        elif zb[i] > hi:
+            zb[i] = hi
+    for i in range(1, k - 1):
+        lo, hi = zb[i - 1] - lim[i - 1], zb[i - 1] + lim[i - 1]
+        if zb[i] < lo:
+            zb[i] = lo
+        elif zb[i] > hi:
+            zb[i] = hi
+    return 0.5 * (zf + zb), True
+
+
 def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=None, parapet_h=PARAPET_H,
          low_parapet_decks=(), pads=()):
     """The bridge decks of a tile as one colliding mesh: per "deck" chunk a slab of opaque concrete
@@ -7363,6 +7430,10 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
         bk = _bank_rows(c, k) if active_field is None else None
         if bk is not None:                      # (roadshape: a banked shaped deck, tilted across)
             zl, zr = tilted(left, right, z, bk, el), tilted(left, right, z, bk, er)
+        zl_rel = zr_rel = False
+        if active_field is None and not c.get("tunnel"):
+            zl, zl_rel = _relax_pinched_edge_z(el, zl)
+            zr, zr_rel = _relax_pinched_edge_z(er, zr)
         L = np.c_[el, zl] - origin
         R = np.c_[er, zr] - origin
         # (a chunk's "dd": its bridge's slab and girders, roads.deck_depth of its span, split 1.2 : 1.0 as the full deck)
@@ -7384,9 +7455,15 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
                 cols_top = [L]
                 for j_w in range(1, n_w):
                     ej = el + (j_w / n_w) * (er - el)
-                    zj = active_field.at(ej) if active_field is not None else (
-                        tilted(left, right, z, bk, ej) if bk is not None else z
-                    )
+                    if active_field is not None:
+                        zj = active_field.at(ej)
+                    elif zl_rel or zr_rel:
+                        t_w = j_w / n_w
+                        zj = (1.0 - t_w) * zl + t_w * zr
+                    elif bk is not None:
+                        zj = tilted(left, right, z, bk, ej)
+                    else:
+                        zj = z
                     cols_top.append(np.c_[ej, zj] - origin)
                 cols_top.append(R)
             else:
@@ -7464,6 +7541,17 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
         for p_idx, parapet in enumerate(parapets_by_deck.get(n, ())):
             h = reconciled_h[("deck", n, p_idx)]
             pz = active_field.at(parapet['edge']) if active_field is not None else parapet['z']
+            if active_field is None and (zl_rel or zr_rel):
+                pe2 = np.asarray(parapet["edge"], np.float64)[:, :2]
+                pz = np.asarray(pz, np.float64).copy()
+                for e_xy, e_z, rel_flag in ((el[:, :2], zl, zl_rel), (er[:, :2], zr, zr_rel)):
+                    if not rel_flag or len(e_xy) < 2:
+                        continue
+                    d_pe = dnp.hypot(pe2[:, None, 0] - e_xy[None, :, 0], pe2[:, None, 1] - e_xy[None, :, 1])
+                    near_j = np.argmin(d_pe, axis=1)
+                    hit_p = d_pe[np.arange(len(pe2)), near_j] <= 0.15
+                    if hit_p.any():
+                        pz[hit_p] = e_z[near_j[hit_p]]
             bp, bt_, buv = barrier_solid(parapet["edge"], -parapet["out"], pz, h, parapet["v"])
             P.append(bp - origin)
             UV.append(buv)
@@ -10767,7 +10855,7 @@ def tunnel(chunks, origin, walls=()):
                                    LOW_CAP_M if cap_m is None else min(LOW_CAP_M, float(cap_m)), 2 if stone else 0,
                                    side_r=cap_r)
             _clip_exterior_outside_bores(
-                P, bi, bore_envs, p_skirt_start if fitd is not None else p_idx_start,
+                P, bi, bore_envs, p_idx_start if (fitd is None or end_has_trim) else p_skirt_start,
                 ref_pt=mid[at] - origin_arr[:2], z_top_extra=4.5, z_bot_extra=4.5,
                 self_end_s=self_end_s, self_dir=tt_f, self_excl_s=self_excl,
             )

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.16
+
+### Wave 2 Archetype Fixes: Underpasses, Approach Widths, Deck Seams & Parallel Tunnels
+- **Underpass lift caps & wide-motorway clearance:** Excludes junction arms already rising with parallel twin abutments in `grading._end_lift_calc`, honors `span_interior_crossing` for short raisable overpasses in `grading.bridge_lifts`, and aligns `roads.BridgeProfiles._solve` `near_x` skip radius to `DECK_ROAD_HALF` so outer lanes of wide motorways keep full headroom (`PLANS_FORMAT = 9101` on `v3`, `9119` on `v4`, `9219` on `v5`).
+- **Approach width preservation & lateral deck edge clearance:** Prevents bridge-only dual-carriageway pairing from shrinking one-way ground dual specs in `roads._bridge_specs_local` (`FACTS_FORMAT = 9040` on `v3`/`v4`, `9041` on `v5`), recognizes partial-range ground complements in `roads._widen_unmapped_minor_bridges`, and samples lateral deck edges in `roads._clear_deck_edge_ground` / `_deck_profile`.
+- **Deck twist kinks, collinear bridge sub-spans & wide-deck markings:** Caps chain-skip branch approach lifts (`grading._Planner._chain_skip_lift_cap`), relaxes tight curved sloped deck edges (`roadmesh._relax_pinched_edge_z`), deduplicates collinear cell-clipped bridge sub-spans (`roads._bridge_part_dup`), and fills wide oblique deck skin abutment marking voids (`roadmesh._fill_post_clean_abutment_mark_voids`).
+- **Parallel tunnel bore merging & trimmed portal re-clipping:** Widens parallel bore merge overlap to `0.85 m` and clamps outer walls away from third parallel bores (`roads._make_part_jobs`), and re-clips trimmed portal headwalls outside sibling bore clearance prisms (`roadmesh.tunnel`).
+
 ## v0.6.15
 
 ### Global Archetype Fixes: Cell Borders, Piers, Underpasses, Tunnels & Railways
