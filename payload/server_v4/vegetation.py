@@ -318,6 +318,41 @@ def _conifer_share(lat, lon):
     return np.where(_north_america(lat, lon), share, other)
 
 
+def rs_cells(road_layers):
+    """Return sorted road home cells judged by roadsurf when active, else []."""
+    import roadsurf
+    if not getattr(roadsurf, "ON", False):
+        return []
+    candidates_fn = getattr(roadsurf, "candidates", None)
+    if candidates_fn is None:
+        return []
+    import roads as roadsmod
+    home_cells_fn = getattr(roadsmod, "_home_cells", None)
+    if home_cells_fn is None:
+        return []
+    out = set()
+    for f in road_layers:
+        if f is None or not len(f.kind):
+            continue
+        cand = np.flatnonzero(candidates_fn(f))
+        if len(cand):
+            homes = home_cells_fn(f)
+            out.update(str(homes[i]) for i in cand.tolist())
+    return sorted(out)
+
+
+def rs_tag(cells):
+    """Return digest of roadsurf verdicts for cells when supported, else ''."""
+    import roadsurf
+    if not cells or not getattr(roadsurf, "ON", False):
+        return ""
+    cells_tags_fn = getattr(roadsurf, "cells_tags", None)
+    if cells_tags_fn is None:
+        return ""
+    t = cells_tags_fn(cells)
+    return t[0] if t else ""
+
+
 class Vegetation:
     def __init__(self, md, cache_dir=None):
         self.md = md
@@ -424,25 +459,47 @@ class Vegetation:
                 else:
                     log.exception("vegetation: building cell %s", (x, y))
 
-    def ready(self, key):
+    def cell_ident(self):
+        """Return cache namespace identity for the current vegetation inputs."""
+        if not self.dir:
+            return None
+        return f"v{VERSION}:{getattr(self.md, 'release', 'x')}"
+
+    def peek(self, key):
+        """Return cached cell Items from memory if present, else None."""
+        k = (int(key[1]), int(key[2]))
+        with self._lock:
+            return self._mem.get(k)
+
+    def is_short(self, key):
+        """Return False (cells are only cached in _mem when complete)."""
+        return False
+
+    @staticmethod
+    def rs_of(items):
+        """Return (home_cells, verdict_tag) associated with items."""
+        return getattr(items, "rs", None) or ([], "")
+
+    def ready(self, key, folder=None):
         k = (int(key[1]), int(key[2]))
         with self._lock:
             if k in self._mem:
                 return True
-        if k in self._on_disk:
+        if folder is None and k in self._on_disk:
             return True
-        p = self._path(*k)
+        p = self._path(*k, folder=folder)
         if p and os.path.exists(p):
-            self._on_disk.add(k)        # (the warm thread asks at every new place: each cell's file checked once)
+            if folder is None:
+                self._on_disk.add(k)        # (the warm thread asks at every new place: each cell's file checked once)
             return True
         return False
 
-    def _path(self, x, y):
-        rel = f'{getattr(self.md, "release", "x")}{natural.veg_key()}'     # (a switch's cells their own folder)
+    def _path(self, x, y, folder=None):
+        rel = str(folder) if folder is not None else f'{getattr(self.md, "release", "x")}{natural.veg_key()}'     # (a switch's cells their own folder)
         return os.path.join(self.dir, str(rel), str(x), f"{y}.npz") if self.dir else None
 
-    def _load(self, x, y):
-        p = self._path(x, y)
+    def _load(self, x, y, folder=None):
+        p = self._path(x, y, folder=folder)
         fields = ("lon", "lat", "height", "radius", "kind", "group", "rank", "yaw", "scale")
         if p and os.path.exists(p):
             # (a damaged file, empty or cut short after a crash: removed and built again, staging.read_npz)

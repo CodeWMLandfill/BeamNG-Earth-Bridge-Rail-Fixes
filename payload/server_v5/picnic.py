@@ -370,6 +370,28 @@ def _layer_marks(feats):
     return out
 
 
+def osm_fn(osm, pending):
+    """Return osm.cells lookup callback tracking pending cells, or None."""
+    if osm is None:
+        return None
+    return lambda keys: osm.cells(keys, wait=False, pending=pending)
+
+
+def pending_fault(pending):
+    """Mark current revisit thread fault when picnic cells are still pending."""
+    if not pending:
+        return 0
+    import revisit
+    revisit.fault(here=True)
+    try:
+        import jobtrace
+        if getattr(jobtrace, "ON", False) and hasattr(jobtrace, "picnic_pending"):
+            jobtrace.picnic_pending(pending)
+    except ImportError:
+        pass
+    return 1
+
+
 def rows(frame, infra_fn, land_fn, box, elev, osm_fn=None, bld_fn=None, decks=()):
     """Forest rows [group, x, y, z, yaw, scale, height, rank] of picnic tables and grills whose
     mapped spot is inside box and inside a park. osm_fn(keys) is the OpenStreetMap picnic features

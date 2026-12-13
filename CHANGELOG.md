@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.7.1
+
+### Upstream `v1.11.3-beta` & `dev.741` Compatibility Hotfix
+- **Fixed `BeamNG.Earth v1.11.3-beta` road-corner & vegetation crash:** Updated `server_v4` (`roads.road_specs` `passages` keyword argument called by `roadcorners.py`, and `vegetation` cache/verdict helpers called by `blockworker.py`) alongside `server_v3`/`server_v5` `road_specs(..., passages=True)` signatures.
+- **Added `dev.741` `picnic` compatibility:** Added `osm_fn` and `pending_fault` helpers in `server_v5/picnic.py`.
+
 ## v0.7.0
 
 ### `v1.11.3-beta` Compatibility Fix, Wave 4-12 Global Archetype Fixes & Full Lua/Solver Hardening

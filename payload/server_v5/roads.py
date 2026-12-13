@@ -3953,14 +3953,14 @@ def dual_cap(gap, w, lanes=None, other=None):
 
 
 
-def road_specs(feats, urban_fn=None, widths=None, left_hand=False):
+def road_specs(feats, urban_fn=None, widths=None, left_hand=False, passages=True):
     """Per feature: None (left out) or (width m, surface kind). urban_fn(lat, lon) -> bool array (built-up
     land cover), None = rural everywhere; called once for every candidate's points (its cost is per
     call: 2026-10-11, one call per road made 4.4 of a physics block's 6 s). Pure given urban_fn.
     Remembered on feats (mapdata keeps decoded cells in memory: every tile of a cell asked again). A bus station's drive
     lanes are the map's roads here like any other (tq410: their widening by what this process's road jobs had found
     made the bridge ranges, plans, paint and tapers depend on the order tiles were built)."""
-    return list(_road_specs_kept(feats, urban_fn, widths, left_hand))
+    return list(_road_specs_kept(feats, urban_fn, widths, left_hand, passages))
 
 
 def _specs_extra(feats, widths, left_hand):
@@ -4344,7 +4344,7 @@ def _harmonize_cross_cell_specs(feats, got, fetch_local, *, require_named_home=F
     return True
 
 
-def _road_specs_kept(feats, urban_fn=None, widths=None, left_hand=False):
+def _road_specs_kept(feats, urban_fn=None, widths=None, left_hand=False, passages=True):
     """road_specs' list itself, the one remembered on feats when it was (callers must not change it)."""
     st = feats.__dict__
     sync_on = cross_cell_sync_on()
