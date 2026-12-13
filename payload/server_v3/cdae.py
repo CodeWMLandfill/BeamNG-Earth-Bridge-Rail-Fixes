@@ -850,6 +850,30 @@ def _hole_covers_point(px, py, hole_mask, grid_meta):
     return False
 
 
+def _quad_clears_roof(qx, qy, px_c, py_c, fz_c, dz_ds_in, t_in, th, graded_z, grid_meta):
+    """True when the un-holed terrain quad covering (qx, qy) sits strictly above the tunnel vault roof."""
+    if not grid_meta:
+        return True
+    xs = grid_meta.get("xs")
+    ys = grid_meta.get("ys")
+    sq = float(grid_meta.get("sq") or 0.0)
+    if xs is None or ys is None or sq <= 0.0 or len(xs) < 2 or len(ys) < 2:
+        return True
+    ix = int(np.floor((float(qx) - float(xs[0])) / sq))
+    iy = int(np.floor((float(qy) - float(ys[0])) / sq))
+    if not (0 <= ix < len(xs) - 1 and 0 <= iy < len(ys) - 1):
+        return True
+    x0, x1 = float(xs[ix]), float(xs[ix + 1])
+    y0, y1 = float(ys[iy]), float(ys[iy + 1])
+    corners = np.array([[x0, y0], [x1, y0], [x0, y1], [x1, y1]], dtype=np.float64)
+    cz = np.asarray(graded_z(corners), dtype=np.float64).reshape(-1)
+    if len(cz) != 4 or not np.all(np.isfinite(cz)):
+        return False
+    ds_c = (corners[:, 0] - float(px_c)) * float(t_in[0]) + (corners[:, 1] - float(py_c)) * float(t_in[1])
+    fz_corners = float(fz_c) + ds_c * float(dz_ds_in)
+    return bool(np.all(cz >= fz_corners + float(th) - 0.05))
+
+
 def inspect_portal_terrain_clearance(tunnel_bores, graded_z, hole_mask=None, grid_meta=None, tile="",
                                      mouth_depth_m=4.0, sill_tol_m=0.38):
     """Flag open tunnel portal mouths (and twin-arch median strips) blocked by non-hole terrain above floor."""
@@ -892,6 +916,7 @@ def inspect_portal_terrain_clearance(tunnel_bores, graded_z, hole_mask=None, gri
             if tl <= 1e-9:
                 continue
             t_in = t_in / tl
+            dz_ds_in = float((z[-2] - z[-1]) if from_end else (z[1] - z[0])) / tl
             left = np.array([-t_in[1], t_in[0]], dtype=np.float64)
             # Include shared twin-arch median probes when a parallel bore has an open mouth alongside
             for idx_b, (_bfid, bxy, bz, bhalf, _bth, (bm0, bm1)) in enumerate(closed_bores):
@@ -920,6 +945,8 @@ def inspect_portal_terrain_clearance(tunnel_bores, graded_z, hole_mask=None, gri
                         continue
                     dz = float(gz_arr[0]) - fz_c
                     if float(sill_tol_m) < dz <= th + 0.75:
+                        if dz >= th - 0.05 and _quad_clears_roof(qx, qy, px_c, py_c, fz_c, dz_ds_in, t_in, th, graded_z, grid_meta):
+                            continue
                         if worst is None or dz > worst[0]:
                             worst = (dz, qx, qy, fz_c)
             if worst is not None:

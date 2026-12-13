@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.15
+
+### Global Archetype Fixes: Cell Borders, Piers, Underpasses, Tunnels & Railways
+- **Cross-cell dual specs, rail approach cliffs & pier grounding:** Prevents mismatched-lane copies from shrinking cross-cell dual carriageway widths (`roads._sync_cross_cell_dual_specs`, `FACTS_FORMAT = 9039` on `v3`/`v4`, `9040` on `v5`), includes railway crossings and endpoint dedup keys in short-stub junction raises (`grading._end_lift_raw_calc`, `_ground_table`), and anchors bridge-span terrain queries in `roads.pier_sites` so region-split grading preserves consistent under-deck pier footing bounds.
+- **Underpass clearance, stacked decks & sloped soffits:** Preserves span identity in `grading.bridge_chain`, skips mid-viaduct mainline obstacle pinning on short joining gore stubs, keeps non-crossing wide parallel twins co-level in `roads._deck_stacks`, and scales unprofiled downhill bridge soffit sag allowance in `grading._apply_under_deck_bounds` (`PLANS_FORMAT = 9100` on `v3`, `9118` on `v4`, `9218` on `v5`).
+- **Tunnel portals, headroom & bore clearance:** Skips overhead `arch_raise` soil quads lying strictly above tunnel roofs (`cdae.inspect_portal_terrain_clearance`), preserves full-height and steep-ramp bore clearance prisms while safely capping intersecting portal overhead roads (`portals._cap_chunk_th_under_surface`), and keeps vertical portal cliff holes punched (`roads.spare_carriageways`).
+- **Railway classification, motorway masking & curvature headroom:** Restores `railways.wear` parity with `raildrawn`, keeps maximum motorway half-width across duplicate multi-cell copies (`railways`, `rails.tile_chunks`), makes multi-cell rail bridge retention symmetric (`railways._merge_multicell_bridges`), and evaluates geodetic elevation samples in frame ENU for long-span curvature headroom (`railways.flat_rail_crossing`, `_coarse_underpasses_single`).
+
 ## v0.6.14
 
 ### `server_v5` Upstream Compatibility, Divided Overpass Alignment, Underpass & Seam Fixes

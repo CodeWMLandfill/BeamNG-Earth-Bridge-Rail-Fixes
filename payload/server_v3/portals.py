@@ -976,15 +976,24 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
         d = np.gradient(xy_s, axis=0)
         d /= np.maximum(dnp.hypot(*d.T), 1e-9)[:, None]
         left = np.c_[-d[:, 1], d[:, 0]]
+        grade_s = np.abs(np.gradient(z_s, s_q)) if tot_len > 1e-6 else np.zeros(nsamp, np.float64)
         surf_cross = []
         surf_para = []
         for ln in others:
-            if ln[0] in own_all or (len(ln) >= 5 and ln[4]) or (len(ln) >= 7 and ln[6]):
+            if (len(ln) >= 5 and ln[4]) or (len(ln) >= 7 and ln[6]):
                 continue
             lxy = ln[2]
             if (lxy.max(axis=0) < c_lo).any() or (lxy.min(axis=0) > c_hi).any():
                 continue
-            if _line_crosses_tube(lxy, xy_s, d):
+            is_cross = _line_crosses_tube(lxy, xy_s, d)
+            if ln[0] in own_all:
+                ln_rid = ln[3] if len(ln) >= 4 else None
+                if own_roads is not None:
+                    if ln_rid in own_roads:
+                        continue
+                elif not is_cross:
+                    continue
+            if is_cross:
                 surf_cross.append(ln[:3])
             else:
                 surf_para.append(ln[:3])
@@ -1017,8 +1026,7 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
         q_rows = []
         for si in range(nsamp):
             sv_i = float(s_q[si])
-            if (port_c[0] and sv_i < 8.0) or (port_c[1] and (tot_len - sv_i) < 8.0):
-                continue
+            near_port_i = (port_c[0] and sv_i < 8.0) or (port_c[1] and (tot_len - sv_i) < 8.0)
             hl_i = max(0.25, float(wl_s[si]) - 0.25)
             hr_i = max(0.25, float(wr_s[si]) - 0.25)
             if oth_c is not None:
@@ -1028,9 +1036,8 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                         q_pts.append(q)
                         q_rows.append(si)
             if oth_p is not None:
-                if (port_c[0] and sv_i < 8.0) or (port_c[1] and (tot_len - sv_i) < 8.0):
-                    continue
-                for off in (-hr_i, -0.5 * hr_i, 0.0, 0.5 * hl_i, hl_i):
+                p_offs = (0.0,) if near_port_i else (-hr_i, -0.5 * hr_i, 0.0, 0.5 * hl_i, hl_i)
+                for off in p_offs:
                     q = xy_s[si] + left[si] * off
                     if not oth_p.clear(q, None, 0.0):
                         q_pts.append(q)
@@ -1062,7 +1069,8 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                     reach_u = float(hw) + float(hp_b) - 0.65
                     if float(ddu[kku]) <= reach_u:
                         z_up = float(pz_u[kku] + float(tcu[kku]) * (pz_u[kku + 1] - pz_u[kku]))
-                        if zf_i + max(3.50, 0.59 * th + 0.38) <= z_up < zf_i + th + 0.45 and z_up < samp_gmin[si]:
+                        h_prism_u = max(3.35, min(4.02, 0.59 * th) + 0.45 * float(grade_s[si]))
+                        if zf_i + max(3.50, h_prism_u + 0.12) <= z_up < zf_i + th + 0.45 and z_up < samp_gmin[si]:
                             samp_gmin[si] = z_up
         if not np.isfinite(samp_gmin).any():
             continue
@@ -1093,11 +1101,19 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                             zt = float(pz[kk] + float(tc[kk]) * (pz[kk + 1] - pz[kk]))
                             if zt <= zf_i + 3.2 and zt > zf_req:
                                 zf_req = zt
-            base_min_th = 3.35 if bool(surf_hit_mask[si]) else max(3.35, 0.59 * th)
+            sv_i = float(s_q[si])
+            near_port_i = (port_c[0] and sv_i < 8.0) or (port_c[1] and (tot_len - sv_i) < 8.0)
+            h_prism_i = max(3.35, min(4.02, 0.59 * th) + 0.45 * float(grade_s[si]))
+            base_min_th = 3.35 if (bool(surf_hit_mask[si]) and not near_port_i) else h_prism_i
             min_th_i = max(base_min_th, (zf_req - zf_i) + 3.35)
             h_avail = samp_gmin[si] - zf_i
-            if min_th_i + 0.18 <= h_avail < th + 0.45:
-                target = max(min_th_i, h_avail - 0.38)
+            eff_min_i = max(min_th_i, h_prism_i) if h_avail >= h_prism_i + 0.05 else min_th_i
+            hi_lim_h = (th - 0.05) if near_port_i else (th + 0.45)
+            can_cap = (min_th_i + 0.18 <= h_avail) or (
+                not bool(surf_hit_mask[si]) and h_avail >= max(min_th_i, h_prism_i) + 0.12
+            )
+            if can_cap and eff_min_i + 0.05 <= h_avail < hi_lim_h:
+                target = max(eff_min_i, h_avail - 0.38)
                 if target < th - 0.25:
                     cap_th[si] = target
                     capped_mask[si] = True
@@ -1112,10 +1128,12 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
         cap_s = s_q[capped_mask]
         near_cap = np.array([float(np.min(np.abs(cap_s - float(sv)))) <= 8.0 for sv in s_c], dtype=bool)
         min_port_len = 8.0
-        if port_c[0]:
+        cross_near_p0 = bool(port_c[0] and np.any(capped_mask & surf_hit_mask & (s_q < min_port_len)))
+        cross_near_p1 = bool(port_c[1] and np.any(capped_mask & surf_hit_mask & ((tot_len - s_q) < min_port_len)))
+        if port_c[0] and not cross_near_p0:
             near_cap[s_c < min_port_len] = False
             near_cap[0] = False
-        if port_c[1]:
+        if port_c[1] and not cross_near_p1:
             near_cap[(tot_len - s_c) < min_port_len] = False
             near_cap[-1] = False
         if not near_cap.any():
@@ -1126,8 +1144,8 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                 c["concrete"] = True
             continue
         idx_on = np.flatnonzero(near_cap)
-        lo_lim = 1 if port_c[0] else 0
-        hi_lim = (len(xy) - 2) if port_c[1] else (len(xy) - 1)
+        lo_lim = 1 if (port_c[0] and not cross_near_p0) else 0
+        hi_lim = (len(xy) - 2) if (port_c[1] and not cross_near_p1) else (len(xy) - 1)
         m0 = max(lo_lim, int(idx_on[0]))
         m1 = min(hi_lim, int(idx_on[-1]))
         if m1 == m0:
@@ -1140,7 +1158,12 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
         pieces = []
         if m0 > 0:
             pieces.append(_slice_tube_chunk(c, 0, m0 + 1, port_c[0], False))
-        mid_ch = _slice_tube_chunk(c, m0, m1 + 1, False, False, th_min)
+        mid_ch = _slice_tube_chunk(
+            c, m0, m1 + 1,
+            port_c[0] if m0 == 0 else False,
+            port_c[1] if m1 == len(xy) - 1 else False,
+            th_min,
+        )
         if th_min < float(default_th) - 0.05:
             mid_ch["concrete"] = True
         pieces.append(mid_ch)

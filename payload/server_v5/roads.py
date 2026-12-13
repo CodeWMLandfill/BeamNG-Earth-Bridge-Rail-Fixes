@@ -1366,7 +1366,7 @@ def _facts_load(feats, kind, extra):
 # (bakepack.py), in place of the code hash; the plans' key holds it too (plancache.plans_format). Bump it whenever a
 # change makes other facts (level ranges, specs, lane flow, grade separations or their inputs' rules), or players keep
 # the old ones; tests/test_bake_formats.py fails until it is bumped.
-FACTS_FORMAT = 9039   # 9039: server_v5 (dev.728) namespaced add-on format on top of upstream 35 (avoids upstream & v4 9038 collision)
+FACTS_FORMAT = 9040   # 9040: v0.6.15 cross-cell dual spec lane-match & 3-cell transitivity; 9039: server_v5 (dev.728) namespaced add-on format on top of upstream 35
 
 
 # The measured widths' specs' own version (road_specs with widths: in their facts key's extra, beside FACTS_FORMAT, so
@@ -3708,10 +3708,12 @@ def _sync_cross_cell_dual_specs(feats, got, fetch_local, *, require_named_home=F
         if sp is not None and homes[i] != me[0] and (not require_named_home or _is_dual_cand(i, sp))
     ]
     home_dual = [i for i, sp in enumerate(got) if sp is not None and homes[i] == me[0] and _is_dual_cand(i, sp)]
+    need_home_dual = [i for i in need_home if _is_dual_cand(i, got[i])]
+    all_dual = home_dual + need_home_dual
     away = {homes[i] for i in need_home}
     reached_cells = None
-    if home_dual:
-        boxes = _feature_boxes(feats)[np.asarray(home_dual, np.int64)]
+    if all_dual:
+        boxes = _feature_boxes(feats)[np.asarray(all_dual, np.int64)]
         reached = _cells_reached(hook, boxes)
         if reached is None:
             reached_cells = None
@@ -3719,10 +3721,10 @@ def _sync_cross_cell_dual_specs(feats, got, fetch_local, *, require_named_home=F
         else:
             reached_cells = set(reached) - {me[0]}
             away |= reached_cells
-    if not need_home and not (home_dual and (reached_cells is None or reached_cells)):
+    if not need_home and not (all_dual and (reached_cells is None or reached_cells)):
         return True
     try:
-        ask = None if (home_dual and reached_cells is None) else away
+        ask = None if (all_dual and reached_cells is None) else away
         near_list = _near_layers(hook, ask)
         near = {f.__dict__["_bnge_cell"][0]: f for f in near_list
                 if f is not None and f.__dict__.get("_bnge_cell") and f.__dict__["_bnge_cell"][0] != me[0]}
@@ -3751,13 +3753,14 @@ def _sync_cross_cell_dual_specs(feats, got, fetch_local, *, require_named_home=F
                 merged = _merge_home_spec(got[i], other_specs[j])
                 if (got[i].median is None and other_specs[j].median is None
                         and got[i].oneway and other_specs[j].oneway and got[i].cls == other_specs[j].cls
+                        and got[i].lanes == other_specs[j].lanes
                         and got[i].cls in DUAL_CLASSES and got[i].width < merged.width - 1e-6):
                     merged = merged._replace(width=got[i].width)
                 got[i] = merged
 
-    if home_dual and near:
+    if all_dual and near:
         nb_names = sorted(near) if reached_cells is None else sorted(c for c in reached_cells if c in near)
-        for i in home_dual:
+        for i in all_dual:
             fid_i = feats.ids[i]
             for cname in nb_names:
                 other_specs, pos = _get_other(cname)
@@ -3767,6 +3770,7 @@ def _sync_cross_cell_dual_specs(feats, got, fetch_local, *, require_named_home=F
                 if other_specs[j].median is not None:
                     got[i] = _merge_home_spec(other_specs[j], got[i])
                 elif (other_specs[j].oneway and got[i].oneway and other_specs[j].cls == got[i].cls
+                      and other_specs[j].lanes == got[i].lanes
                       and other_specs[j].cls in DUAL_CLASSES and other_specs[j].width < got[i].width - 1e-6):
                     got[i] = got[i]._replace(width=other_specs[j].width)
     return True
@@ -3798,7 +3802,7 @@ def _road_specs_kept(feats, urban_fn=None, widths=None, left_hand=False):
     got = memo.get(k)
     if got is None:             # (the measured widths on the specs without them: those are asked for too, _bridge_reach)
         keep = True             # (specs made while a download failed are not remembered: asked again, PR #634)
-        extra = _specs_extra(feats, widths, left_hand) + ("home_v4",)
+        extra = _specs_extra(feats, widths, left_hand) + ("home_v5",)
         cid = _fact_cell(feats.__dict__)
         # (the land cover's too, by this process's urban_fn: its own Surface, the same all along; a city layer's
         # specs with its parking widths were ~0.37 s of each of its road tiles after every reload, 2026-11-02)
@@ -8239,10 +8243,11 @@ def _deck_stacks(lines, levels, widths, step=STACK_SAMPLE_STEP_M, zs=None, pins=
                 # Parallel same-level twin carriageways that do not cross are side-by-side lanes unless
                 # already separated by a full bridge clearance (>= clr_req, e.g. Y-fork dropping 9 m underneath).
                 is_twin_same = (min(i, j), max(i, j)) in twin_same and not cross_by_pair.get((i, j))
-                # Parallel side-by-side twins only waive vertical headroom where their deck edges do not overhang
-                # the adjacent carriageway's interior (matching world_audit's 0.5 m inner edge clearance margin).
-                min_twin_sep = (max(0.5 * max(float(widths[i]), float(widths[j])),
-                                    0.5 * (float(widths[i]) + float(widths[j])) - 0.30)
+                # Parallel side-by-side twins whose centerlines stay outside each other's carriageway
+                # (dd >= 0.5 * max(w_i, w_j)) are merged co-level by _merge_overlaps/_level_twins unless
+                # already separated by a full bridge clearance (>= clr_req); only stacked centerlines
+                # (dd < 0.5 * max(w_i, w_j)) promote into a vertical stack on sub-clearance Pass-1 dips.
+                min_twin_sep = (0.5 * max(float(widths[i]), float(widths[j]))
                                 if is_twin_same else 0.0)
                 # If two same-level decks cross at grade (|dz| < STACK_SAME_MIN_DZ at the exact intersection),
                 # never promote off-center longitudinal slope samples into a false vertical overpass stack.
@@ -11762,6 +11767,12 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
     s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy, axis=0).T))]
     L = float(s[-1])
     _g_memo = {}
+    # Sample anchors along the full bridge polyline (<= 40 m spacing) so every planning
+    # region crossed by the bridge retains near-border samples when Grader.apply splits
+    # queries by region, ensuring consistent under-deck terrain bounds for pier footings.
+    _n_anc = max(2, min(64, int(dmath.ceil(L / 40.0)) + 1)) if L > 1e-6 else 2
+    _s_anc = np.linspace(0.0, L, _n_anc)
+    _xy_anchors = np.column_stack([dnp.interp(_s_anc, s, xy[:, 0]), dnp.interp(_s_anc, s, xy[:, 1])])
 
     def _ground_cached(pts_in):
         arr = np.asarray(pts_in, np.float64).reshape(-1, 2)
@@ -11778,7 +11789,11 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
             else:
                 out_g[idx_g] = val_g
         if miss_p:
-            res_g = np.asarray(ground_fn(np.asarray(miss_p, np.float64)), np.float64).reshape(-1)
+            q_arr = np.asarray(miss_p, np.float64)
+            # Anchor every query with sampled bridge-span points so cell-based ground_fn
+            # (Grader.apply under-deck bounds) always loads the full bridge cell extent.
+            q_full = np.vstack([q_arr, _xy_anchors])
+            res_g = np.asarray(ground_fn(q_full), np.float64).reshape(-1)[:len(q_arr)]
             for (idx_g, key_g), val_g in zip(miss_i, res_g):
                 fv = float(val_g)
                 _g_memo[key_g] = fv
@@ -19618,17 +19633,21 @@ def spare_carriageways(mask, parts, cells, frame, cx, cy, square, u=None, height
                         or not _foreign_ground_hit(px, py, zu, bore_parts, bore_heights, others,
                                                    mouths=bore_mouths, square=square, open_parts=eff_open)):
                     continue
-                if (square > 0.0 and iy + 1 < n and ix + 1 < n
-                        and oth.clear((px, py), None, 0.0)
-                        and oth.clear((px + 0.5 * square, py + 0.5 * square), None, 0.0)):
+                if square > 0.0 and iy + 1 < n and ix + 1 < n:
                     u_sq = u[iy:iy + 2, ix:ix + 2]
                     u_max = float(np.max(u_sq))
-                    if u_max - float(np.min(u_sq)) > 0.65:
+                    u_span = u_max - float(np.min(u_sq))
+                    margin_graze = (
+                        oth.clear((px, py), None, 0.0)
+                        and oth.clear((px + 0.5 * square, py + 0.5 * square), None, 0.0)
+                    )
+                    if (margin_graze and u_span > 0.65) or u_span >= 3.0:
+                        drop_tol = 0.65 if margin_graze else 3.0
                         keep_cliff_mouth = False
                         for di_y in (0, 1):
                             for di_x in (0, 1):
                                 uc = float(u[iy + di_y, ix + di_x])
-                                if uc < u_max - 0.65 and _point_in_open_tunnel_mouth(
+                                if uc <= u_max - drop_tol and _point_in_open_tunnel_mouth(
                                     px + di_x * square, py + di_y * square, uc, bore_parts, bore_heights,
                                     mouths=bore_mouths, square=square, margin=0.0,
                                 ):

@@ -1078,7 +1078,7 @@ def _facts_load(feats, kind, extra):
 # (bakepack.py), in place of the code hash; the plans' key holds it too (plancache.plans_format). Bump it whenever a
 # change makes other facts (level ranges, specs, lane flow, grade separations or their inputs' rules), or players keep
 # the old ones; tests/test_bake_formats.py fails until it is bumped.
-FACTS_FORMAT = 9038   # 9038: v0.6.13 namespaced add-on format; divided freeway overpass bridge extension past median gap; 37: ... 36: cross-cell home dual cap sync, unmapped minor bridge approach width, gradesep portal/sea-level fixes; 35: drop unflagged service-road bridges whose interiors connect directly to ground ways (at-grade elevated parking networks); 34: merge local and cross-cell neighbour/lane-section level ranges instead of overwriting with incomplete home_copy, and honor lanesections.replaced_roads in bridge/chain part queries; 33: discard facts published from fallback layers; 32: a segment Overture merged from several OSM ways takes the surface most of it has (merged_surface; Sulzburg's Herrenweg, GitHub #1506), 2026-11-24; 31: small machine-learned outlines (sheds, garages) kept where OSM maps a house within 20 m (osmml.py, 2026-11-19); 30: the street walls without the machine-learned building outlines OSM's buildings make stale (osmml.py: an ML outline where OSM maps a cell's buildings, or overlapping an OSM one, left out of the buildings layer; Fells Point's demolished rowhouses on vacant lots, the user 2026-11-18): the widths of town streets between buildings (_wall_capped, _laned_walled), 2026-11-18; 29: a mapped width (Overture's width rule, OpenStreetMap's width) wider than WIDTH_PLATFORM_X x the road's lanes and a shoulder each side is a right-of-way, not the carriageway: left out by every reader of a mapped width (width_rejected, its lanes the most any lane data gives the road, read from its home copy; MA Route 2's 100 ft on a two-lane trunk, GitHub #901), 2026-11-17; 28: a long feature's level ranges from its home copy laid on this copy's own extent (home_ranges: the copies of a segment are cut to other lengths per cell; the Main-Weser-Bahn's bridge in Treysa lay 100 m off in one; PR #1399), 2026-11-16; 27: a motorway link mapped with 3 or more lanes, with no width or turn:lanes, that its diverge gives 2 or more fewer lanes takes what it gives (_lane_overrides, tapers::ramp_lane_rule; rampoverrides' I-65 Exit 76 correction by way id deleted: the road revamp's R1, 2026-11-16); 26: a cycleway with sidewalk=both / left / right is a street closed to cars, a road with its sidewalks (STYLE "cycleway", the user's London report 2026-11-12), 2026-11-12; 25: a town street of a mapped lane count between buildings takes its sidewalks out to them and, a two-lane primary, its parking lanes (roads._laned_walled; Eastern Avenue at Fells Point, the user's reports 18 and 19), 2026-11-12; 23: deterministic maths (GitHub #1169: the same facts on Windows, Linux and every glibc / CPU), 2026-11-12; 22: the roads layer's max_height_m rule (vehicle height limits) and the rail parts of a long segment where the map puts them (pmtiles anchors, railways MIN_PART_M: short rail bridges kept), Robitnik's PR #1193; 21: a motorway's or trunk road's built-up land read 90 m out (URBAN_HIGHWAY_BESIDE_M, PR #1117: its urban flag, widths); 20: a road's measured width and wall clearance from its own copy of the road in each cell, not whichever cell's copy the process measured first (roadwidth._memo_key), 2026-11-12; 19: a road joined at a bridge's end node is not a crossing under it on any system (earthfast levelrules END_EPS_M: the bridge's reach hung on the last bit of the C library's hypot, other level ranges on Ubuntu 22.04 / Windows than on a newer glibc at Vienna's S1 Rautenweg), 2026-11-12; 18: a town street's carriageway kept clear of the walls along it where the map gives no width (roads._wall_capped, roadwidth.clearance_row: Campulung, Setagaya, Trastevere; GitHub #1184, #543), 2026-11-12; 17: a junction standing over a tunnel the DEM shows open is an underpass: its arms' crossings by the node count (gradesep.JOINED_ENDS, Vienna's S1 under Rautenweg, GitHub #1083), 2026-11-12; 16: a merged highway's ways of other lane counts as lane sections of their own (lanesections.py, PR #880 by DerEifrige-f), the default widths of roads without a mapped width measured on aerials (WIDTH_TABLE: regions, town one-way streets, no parking on top of a mapped lane count), narrow winding rural roads (WINDING_*), 2026-11-12; 15: the road centrelines rounded and curvature continuous by default (roadsmooth.py), 2026-11-12; 14: the regional gravel rule needs REGIONAL_MIN_ROADS mapped roads, not one road's segments (GitHub #834), and a residential / unclassified street with built-up land beside it stays paved (REGIONAL_BESIDE_SHARE, GitHub #824); flagstone / tiles paving cobble (PR #971); 13: a grade separation's bridge spans a skew crossing (the bridged road's half width over the tangent added: a track at 45 deg under the A4 at Glaireuse cut a trench through its carriageway past a square deck, GitHub #1020), its fractions and every bridge/tunnel reach's in sub_polyline's metric (gradesep._metric, _ring_kx: on a 15 km road the deck stood 8.7 m off its crossing); 12: a long road's copy far from its home takes the grade separations its neighbour cells found too (_home_far: the A4 at Glaireuse, GitHub #1020); 11: an underpass in a cutting the DEM shows (gradesep._underpasses: a longer road tunnel with the ground over it under TUNNEL_OPEN_COVER, SEP_M under the line over it either side: Highway 3 at Hameenlinna, GitHub #1009) bridged by the roads over it; 10: a short ground gap between a tunnel's portal and a bridge of the same road made bridge (_portal_decks: CA-1's northbound Tom Lantos bore, a 22 % drop onto its bridge); 9: underpasses: a tunnel's portal kept where its own approach road joins it (_tunnel_reach, the I-280 underpass at Millbrae), a road's home cell takes the grade separations every cell it crosses found for it (_gradesep_elsewhere: CA-1's bridge over Wilder Tunnel); 8: bridge parts retain mapped local level transitions (PR #873), a segment's tunnel ranges joined only over a gap inside one source way (PR #927, was: any gap under 30 m); 7: PR #843 (restored highway shoulders, regional merge marking profiles: Spec.state); 6: busways (PR #836) and walkway spans (PR #842) in the cells; 5: PR #505's Spec.france (French road scenery flag); 4: pass roads with a mapped or default two-lane count stay mountain roads (the Stelvio); 3: PR #471 lane counts (validated highway counts, two-lane highway default) and #686 (Swedish dual carriageways, 2.75 m lanes); 2: OSM's own surface first, "unpaved" on car roads gravel, regional gravel for untagged minor roads
+FACTS_FORMAT = 9039   # 9039: v0.6.15 cross-cell dual spec lane-match & 3-cell transitivity; 9038: v0.6.13 namespaced add-on format; divided freeway overpass bridge extension past median gap; 37: ... 36: cross-cell home dual cap sync, unmapped minor bridge approach width, gradesep portal/sea-level fixes
 
 
 def _facts_baked(feats, kind, extra):
@@ -3066,10 +3066,12 @@ def _sync_cross_cell_dual_specs(feats, got, fetch_local, *, require_named_home=F
         if sp is not None and homes[i] != me[0] and (not require_named_home or _is_dual_cand(i, sp))
     ]
     home_dual = [i for i, sp in enumerate(got) if sp is not None and homes[i] == me[0] and _is_dual_cand(i, sp)]
+    need_home_dual = [i for i in need_home if _is_dual_cand(i, got[i])]
+    all_dual = home_dual + need_home_dual
     away = {homes[i] for i in need_home}
     reached_cells = None
-    if home_dual:
-        boxes = _feature_boxes(feats)[np.asarray(home_dual, np.int64)]
+    if all_dual:
+        boxes = _feature_boxes(feats)[np.asarray(all_dual, np.int64)]
         reached = _cells_reached(hook, boxes)
         if reached is None:
             reached_cells = None
@@ -3077,10 +3079,10 @@ def _sync_cross_cell_dual_specs(feats, got, fetch_local, *, require_named_home=F
         else:
             reached_cells = set(reached) - {me[0]}
             away |= reached_cells
-    if not need_home and not (home_dual and (reached_cells is None or reached_cells)):
+    if not need_home and not (all_dual and (reached_cells is None or reached_cells)):
         return True
     try:
-        ask = None if (home_dual and reached_cells is None) else away
+        ask = None if (all_dual and reached_cells is None) else away
         near_list = _near_layers(hook, ask)
         near = {f.__dict__["_bnge_cell"][0]: f for f in near_list
                 if f is not None and f.__dict__.get("_bnge_cell") and f.__dict__["_bnge_cell"][0] != me[0]}
@@ -3109,13 +3111,14 @@ def _sync_cross_cell_dual_specs(feats, got, fetch_local, *, require_named_home=F
                 merged = _merge_home_spec(got[i], other_specs[j])
                 if (got[i].median is None and other_specs[j].median is None
                         and got[i].oneway and other_specs[j].oneway and got[i].cls == other_specs[j].cls
+                        and got[i].lanes == other_specs[j].lanes
                         and got[i].cls in DUAL_CLASSES and got[i].width < merged.width - 1e-6):
                     merged = merged._replace(width=got[i].width)
                 got[i] = merged
 
-    if home_dual and near:
+    if all_dual and near:
         nb_names = sorted(near) if reached_cells is None else sorted(c for c in reached_cells if c in near)
-        for i in home_dual:
+        for i in all_dual:
             fid_i = feats.ids[i]
             for cname in nb_names:
                 other_specs, pos = _get_other(cname)
@@ -3125,6 +3128,7 @@ def _sync_cross_cell_dual_specs(feats, got, fetch_local, *, require_named_home=F
                 if other_specs[j].median is not None:
                     got[i] = _merge_home_spec(other_specs[j], got[i])
                 elif (other_specs[j].oneway and got[i].oneway and other_specs[j].cls == got[i].cls
+                      and other_specs[j].lanes == got[i].lanes
                       and other_specs[j].cls in DUAL_CLASSES and other_specs[j].width < got[i].width - 1e-6):
                     got[i] = got[i]._replace(width=other_specs[j].width)
     return True
@@ -3156,7 +3160,7 @@ def _road_specs_kept(feats, urban_fn=None, widths=None, left_hand=False):
     got = memo.get(k)
     if got is None:             # (the measured widths on the specs without them: those are asked for too, _bridge_reach)
         keep = True             # (specs made while a download failed are not remembered: asked again, PR #634)
-        extra = _specs_extra(feats, widths, left_hand) + ("home_v4",)
+        extra = _specs_extra(feats, widths, left_hand) + ("home_v5",)
         cid = _fact_cell(feats.__dict__)
         # (the land cover's too, by this process's urban_fn: its own Surface, the same all along; a city layer's
         # specs with its parking widths were ~0.37 s of each of its road tiles after every reload, 2026-11-02)
@@ -7623,10 +7627,11 @@ def _deck_stacks(lines, levels, widths, step=STACK_SAMPLE_STEP_M, zs=None, pins=
                 # Parallel same-level twin carriageways that do not cross are side-by-side lanes unless
                 # already separated by a full bridge clearance (>= clr_req, e.g. Y-fork dropping 9 m underneath).
                 is_twin_same = (min(i, j), max(i, j)) in twin_same and not cross_by_pair.get((i, j))
-                # Parallel side-by-side twins only waive vertical headroom where their deck edges do not overhang
-                # the adjacent carriageway's interior (matching world_audit's 0.5 m inner edge clearance margin).
-                min_twin_sep = (max(0.5 * max(float(widths[i]), float(widths[j])),
-                                    0.5 * (float(widths[i]) + float(widths[j])) - 0.30)
+                # Parallel side-by-side twins whose centerlines stay outside each other's carriageway
+                # (dd >= 0.5 * max(w_i, w_j)) are merged co-level by _merge_overlaps/_level_twins unless
+                # already separated by a full bridge clearance (>= clr_req); only stacked centerlines
+                # (dd < 0.5 * max(w_i, w_j)) promote into a vertical stack on sub-clearance Pass-1 dips.
+                min_twin_sep = (0.5 * max(float(widths[i]), float(widths[j]))
                                 if is_twin_same else 0.0)
                 # If two same-level decks cross at grade (|dz| < STACK_SAME_MIN_DZ at the exact intersection),
                 # never promote off-center longitudinal slope samples into a false vertical overpass stack.
@@ -11136,6 +11141,12 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
     s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy, axis=0).T))]
     L = float(s[-1])
     _g_memo = {}
+    # Sample anchors along the full bridge polyline (<= 40 m spacing) so every planning
+    # region crossed by the bridge retains near-border samples when Grader.apply splits
+    # queries by region, ensuring consistent under-deck terrain bounds for pier footings.
+    _n_anc = max(2, min(64, int(dmath.ceil(L / 40.0)) + 1)) if L > 1e-6 else 2
+    _s_anc = np.linspace(0.0, L, _n_anc)
+    _xy_anchors = np.column_stack([dnp.interp(_s_anc, s, xy[:, 0]), dnp.interp(_s_anc, s, xy[:, 1])])
 
     def _ground_cached(pts_in):
         arr = np.asarray(pts_in, np.float64).reshape(-1, 2)
@@ -11152,7 +11163,11 @@ def pier_sites(xy, z, width, ground_fn, road_lines=(), wet_fn=None, depth=None, 
             else:
                 out_g[idx_g] = val_g
         if miss_p:
-            res_g = np.asarray(ground_fn(np.asarray(miss_p, np.float64)), np.float64).reshape(-1)
+            q_arr = np.asarray(miss_p, np.float64)
+            # Anchor every query with sampled bridge-span points so cell-based ground_fn
+            # (Grader.apply under-deck bounds) always loads the full bridge cell extent.
+            q_full = np.vstack([q_arr, _xy_anchors])
+            res_g = np.asarray(ground_fn(q_full), np.float64).reshape(-1)[:len(q_arr)]
             for (idx_g, key_g), val_g in zip(miss_i, res_g):
                 fv = float(val_g)
                 _g_memo[key_g] = fv
@@ -19082,17 +19097,21 @@ def spare_carriageways(mask, parts, cells, frame, cx, cy, square, u=None, height
                         or not _foreign_ground_hit(px, py, zu, bore_parts, bore_heights, others,
                                                    mouths=bore_mouths, square=square, open_parts=eff_open)):
                     continue
-                if (square > 0.0 and iy + 1 < n and ix + 1 < n
-                        and oth.clear((px, py), None, 0.0)
-                        and oth.clear((px + 0.5 * square, py + 0.5 * square), None, 0.0)):
+                if square > 0.0 and iy + 1 < n and ix + 1 < n:
                     u_sq = u[iy:iy + 2, ix:ix + 2]
                     u_max = float(np.max(u_sq))
-                    if u_max - float(np.min(u_sq)) > 0.65:
+                    u_span = u_max - float(np.min(u_sq))
+                    margin_graze = (
+                        oth.clear((px, py), None, 0.0)
+                        and oth.clear((px + 0.5 * square, py + 0.5 * square), None, 0.0)
+                    )
+                    if (margin_graze and u_span > 0.65) or u_span >= 3.0:
+                        drop_tol = 0.65 if margin_graze else 3.0
                         keep_cliff_mouth = False
                         for di_y in (0, 1):
                             for di_x in (0, 1):
                                 uc = float(u[iy + di_y, ix + di_x])
-                                if uc < u_max - 0.65 and _point_in_open_tunnel_mouth(
+                                if uc <= u_max - drop_tol and _point_in_open_tunnel_mouth(
                                     px + di_x * square, py + di_y * square, uc, bore_parts, bore_heights,
                                     mouths=bore_mouths, square=square, margin=0.0,
                                 ):

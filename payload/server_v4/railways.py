@@ -800,7 +800,11 @@ def _merge_multicell_bridges(frame, cells, rails, near, lv_map=None):
             cand_lines = [rxy for rxy, _pad in cand_r]
             crosses = any(bool(h) for h in roads._crossings_by([bxy], cand_lines))
             if not crosses:
-                crosses = any(float(_point_to_poly_dist(bxy, rxy).min()) <= pad for rxy, pad in cand_r)
+                crosses = any(
+                    float(_point_to_poly_dist(bxy, rxy).min()) <= pad
+                    or float(_point_to_poly_dist(rxy, bxy).min()) <= pad
+                    for rxy, pad in cand_r
+                )
             if crosses:
                 kept_br.append((bxy, bb, blv))
         if kept_br:
@@ -1249,6 +1253,17 @@ def _seg_arc(line, pt):
     return float(s[j] + t[j] * (s[j + 1] - s[j]))
 
 
+def _elev_enu(frame, elev, la, lo):
+    """Evaluate elev(la, lo) in frame ENU height so long-span chords match profile()/graded Earth curvature."""
+    la_a = np.asarray(la, np.float64)
+    lo_a = np.asarray(lo, np.float64)
+    z = np.asarray(elev(la_a, lo_a), np.float64).ravel()
+    if getattr(elev, "_is_enu", False) or not np.all(np.isfinite(z)):
+        return z
+    _e, _n, u = frame.geodetic_to_enu(la_a, lo_a, z)
+    return np.asarray(u, np.float64).ravel()
+
+
 def flat_rail_crossing(frame, bridge_xy, road_xy, at, elev=None, min_clear=None, arc_b=None):
     """Does the natural ground show no separation where road_xy (k, 2) crosses under the rail bridge bridge_xy at arc
     at (m along the road)?"""
@@ -1263,7 +1278,7 @@ def flat_rail_crossing(frame, bridge_xy, road_xy, at, elev=None, min_clear=None,
     pts = np.r_[np.c_[dnp.interp(a, s, road_xy[:, 0]), dnp.interp(a, s, road_xy[:, 1])], b[[0, -1]]]
     la, lo, _ = frame.enu_to_geodetic(pts[:, 0], pts[:, 1], 0.0)
     try:
-        z = np.asarray(elev(np.asarray(la, np.float64), np.asarray(lo, np.float64)), np.float64).ravel()
+        z = _elev_enu(frame, elev, la, lo)
     except Exception:
         return False
     if not np.all(np.isfinite(z)):
@@ -1522,6 +1537,7 @@ def _coarse_underpasses_single(frame, cells, box, rails, reach=REACH_M, elev=Non
         def elev(la, lo):
             e, n, _ = frame.geodetic_to_enu(np.asarray(la, np.float64), np.asarray(lo, np.float64), 0.0)
             return ground(np.column_stack((np.asarray(e, np.float64), np.asarray(n, np.float64))))
+        elev._is_enu = True
     if not coarse and not (FLAT_SEP_ON and elev is not None):
         return []
     cr = [(ln, hw) for ln, hw in crossings(frame, cells, box, reach) if len(ln) >= 2]
@@ -1691,10 +1707,11 @@ def _coarse_underpasses_single(frame, cells, box, rails, reach=REACH_M, elev=Non
                                     dnp.interp(a_mat.ravel(), sl, line[:, 1]), 0.0)
                                 b_la, b_lo, _ = frame.enu_to_geodetic(b_cur[[0, -1], 0], b_cur[[0, -1], 1], 0.0)
                                 try:
-                                    z_all = np.asarray(elev(
+                                    z_all = _elev_enu(
+                                        frame, elev,
                                         np.concatenate([np.asarray(st_la, np.float64), np.asarray(b_la, np.float64)]),
-                                        np.concatenate([np.asarray(st_lo, np.float64), np.asarray(b_lo, np.float64)])),
-                                        np.float64).ravel()
+                                        np.concatenate([np.asarray(st_lo, np.float64), np.asarray(b_lo, np.float64)]),
+                                    )
                                 except Exception:
                                     z_all = None
                                 if z_all is not None and len(z_all) == ns_st * ns_pts + 2 and np.all(np.isfinite(z_all)):
@@ -2010,6 +2027,20 @@ def _drawn_cols(feats):
     return cols
 
 
+def wear(feats, i):
+    """Feature i's wear by its flags over most of its length: 0 in use, 1 disused, 2 abandoned; None not built yet."""
+    t = feats.rules.get("flags")
+    if t is None or len(t.feature) == 0:
+        return 0
+    rows = [(float(t.end[j]) - float(t.start[j]), str(t.value[j] or "")) for j in t.rows(i)]
+    if sum(L for L, v in rows if "is_under_construction" in v) > 0.5:
+        return None
+    for flag, w in (("is_abandoned", 2), ("is_disused", 1)):
+        if sum(L for L, v in rows if flag in v) > 0.5:
+            return w
+    return 0
+
+
 def drawn(feats, i, bridges=False):
     """(class, wear) of a built railway track, or None (wear: 0 in use, 1 disused, 2 abandoned, by OSM's railway value
     or the line's flags over most of its length; a line under construction is not drawn). bridges also admits trams:
@@ -2119,7 +2150,7 @@ def _all_road_crossings(frame, cells, box, reach=REACH_M, parts_fn=roads.ground_
                         with_class=False):
     """Multi-cell per-part road polylines near box (either (xy, half_width) or (xy, half_width, road_class))."""
     near = (box[0] - reach, box[1] - reach, box[2] + reach, box[3] + reach)
-    seen, out = set(), []
+    seen, out = {}, []
     for feats in cells:
         if feats is None or len(feats) == 0:
             continue
@@ -2131,17 +2162,22 @@ def _all_road_crossings(frame, cells, box, reach=REACH_M, parts_fn=roads.ground_
                 continue
             fid = str(feats.ids[i])
             cls = str(getattr(sp, "cls", None) or (cls_arr[i] if cls_arr is not None else "")) if with_class else None
+            hw = float(sp.width) / 2.0
             for ring in parts_fn(feats, i):
                 e, n = mapgeom.enu_xy(feats, frame, ring)
                 if len(e) < 2:
                     continue
                 key = (fid, round(float(e[0]), 1), round(float(n[0]), 1),
                        round(float(e[-1]), 1), round(float(n[-1]), 1))
-                if key in seen:
+                prev_idx = seen.get(key)
+                if prev_idx is not None:
+                    if hw > out[prev_idx][1]:
+                        prev = out[prev_idx]
+                        out[prev_idx] = (prev[0], hw, prev[2]) if with_class else (prev[0], hw)
                     continue
-                seen.add(key)
+                seen[key] = len(out)
                 xy = np.column_stack((e, n))
-                out.append((xy, sp.width / 2, cls) if with_class else (xy, sp.width / 2))
+                out.append((xy, hw, cls) if with_class else (xy, hw))
     return out
 
 
@@ -2627,7 +2663,7 @@ def _motorway_ground(frame, cells, box, reach=REACH_M):
     """[(xy (k, 2), half width)] of ground motorway carriageways near box (not links, not bridges or tunnels)."""
     near = (box[0] - reach, box[1] - reach, box[2] + reach, box[3] + reach)
     default_half = roads.STYLE["motorway"][0] / 2.0
-    seen, out = set(), []
+    seen, out = {}, []
     for feats in cells:
         if feats is None or len(feats) == 0 or "class" not in feats.attrs:
             continue
@@ -2650,9 +2686,12 @@ def _motorway_ground(frame, cells, box, reach=REACH_M):
                     continue
                 key = (str(feats.ids[i]), int(round(float(e[0]))), int(round(float(n[0]))),
                        int(round(float(e[-1]))), int(round(float(n[-1]))))
-                if key in seen:
+                prev_idx = seen.get(key)
+                if prev_idx is not None:
+                    if half > out[prev_idx][1]:
+                        out[prev_idx] = (out[prev_idx][0], half)
                     continue
-                seen.add(key)
+                seen[key] = len(out)
                 out.append((np.column_stack((e, n)), half))
     return out
 

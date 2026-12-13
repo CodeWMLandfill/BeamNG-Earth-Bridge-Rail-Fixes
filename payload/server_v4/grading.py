@@ -10042,7 +10042,8 @@ class _Planner:
         lines, halves, seen = [], [], set()
         for c in cs:
             for line, half, _cls in c["ground"]:
-                key = (round(float(line[0, 0]), 1), round(float(line[0, 1]), 1), len(line))
+                key = (round(float(line[0, 0]), 1), round(float(line[0, 1]), 1),
+                       round(float(line[-1, 0]), 1), round(float(line[-1, 1]), 1), len(line))
                 if key in seen:
                     continue
                 seen.add(key)
@@ -11488,6 +11489,8 @@ class _Planner:
             # (and a motorway's or trunk's own deck beside it, of its chain or not, unless this is one: nothing lifts
             # the ground under a fast deck. A link leaving the A7's deck at the B 286 (Schweinfurt) had its abutment
             # raised 4.3 m beside the motorway's deck it forks from, and the motorway's last 6 m stood on that fill)
+            L_br0 = float(dnp.hypot(*np.diff(np.asarray(bridge, np.float64)[:, :2], axis=0).T).sum()) if len(bridge) >= 2 else 0.0
+            other_end0 = bridge[-1, :2] if float(dnp.hypot(*(bridge[0, :2] - xy[:2]))) <= float(dnp.hypot(*(bridge[-1, :2] - xy[:2]))) else bridge[0, :2]
             seen_b = set()
             for c in cs:
                 for b, bc, bh in zip(c["bridges"], c.get("bridge_cls") or [None] * len(c["bridges"]),
@@ -11499,6 +11502,16 @@ class _Planner:
                         # Exclude same-end twin abutments (<= 12 m from deck ends) unless FAST_DECK_GROUND is enabled.
                         if min(float(dnp.hypot(*(b[0, :2] - xy))), float(dnp.hypot(*(b[-1, :2] - xy)))) <= 12.0:
                             continue
+                    # A short link bridge stub (<= 20 m) forking off an elevated mid-viaduct joint (far from the
+                    # mainline's own open ground abutments) must not be capped to 0 m by the very viaduct spans
+                    # meeting its other end, or the pinned stub drags the entire elevated viaduct down.
+                    if L_br0 <= 20.0 and len(chain) >= 2:
+                        d_j0 = float(dnp.hypot(*(b[0, :2] - other_end0)))
+                        d_j1 = float(dnp.hypot(*(b[-1, :2] - other_end0)))
+                        if min(d_j0, d_j1) <= APPROACH_TOUCH_M:
+                            far_b = b[-1, :2] if d_j0 <= d_j1 else b[0, :2]
+                            if float(dnp.hypot(*(far_b - xy[:2]))) >= 40.0:
+                                continue
                     if (b[:, :2].max(0) < lo_b).any() or (b[:, :2].min(0) > hi_b).any():
                         continue
                     seen_b.add(kb)
@@ -11516,13 +11529,16 @@ class _Planner:
         others_all = others
         under_cls = set()           # (the classes of the roads the chain spans: JUNCTION_UNDER_CLASSES)
         cls_of = {}
+        under_rail = False
         if JUNCTION_RAISE_ON and approaches and others:
             cls_of = {id(line): (cls + "_link" if lk else cls) for c in cs
                       for (line, _h, cls), lk in zip(c["ground"], c.get("ground_link") or [False] * len(c["ground"]))}
             under_cls = {cls_of.get(id(lines[near[n]]), "") for n in np.flatnonzero(crossing)}   # (a link: "<cls>_link")
-        # (only over a freeway: the junction raise is for a short overpass mapped up to its junctions; over city streets
-        # Baltimore's inferred lifts, which the junction's roads had capped, stood measured decks 2-6 m high)
-        jr_here = bool(under_cls & JUNCTION_UNDER_CLASSES)
+            if rails:
+                under_rail = bool(roadsmod._crossings(spans, rails))
+        # (only over a freeway or railway: the junction raise is for a short overpass mapped up to its junctions; over
+        # city streets Baltimore's inferred lifts, which the junction's roads had capped, stood measured decks 2-6 m high)
+        jr_here = bool(under_cls & JUNCTION_UNDER_CLASSES) or under_rail
         if jr_here:
             # (nor a bridge a source measured: its height is known, the clearance rules' guess at an end its measurement
             # does not reach was 10 m too high for a JFX ramp's deck at Penn Station in Baltimore; a "measurement" lying
@@ -11531,10 +11547,10 @@ class _Planner:
             over_end = (self._measured_over(bridge, z_at, near_end=(xy, 50.0))
                         if (over is not None and over >= OBS_NO_DECK_M) else over)
             if over is not None and (over < OBS_NO_DECK_M or (over_end is not None and over_end < OBS_NO_DECK_M)):
-                # (measured on the ground: from before the bridge only where its own line crosses a freeway, as no real
-                # deck lies on one; a JFX ramp's short deck at Penn Station, measured 0.06 m over the bare earth on its
-                # fill, spans none itself, its chain does, and is a real measurement)
-                jr_here = self._crosses_freeway(bridge, cs)
+                # (measured on the ground: from before the bridge only where its own line crosses a freeway or rail, as
+                # no real deck lies on one; a JFX ramp's short deck at Penn Station, measured 0.06 m over the bare earth
+                # on its fill, spans none itself, its chain does, and is a real measurement)
+                jr_here = self._crosses_freeway(bridge, cs) or bool(rails and roadsmod._crossings([bridge], rails))
             else:
                 jr_here = over is None
         if jr_here and JR_OWN_CLASS:
@@ -11584,9 +11600,18 @@ class _Planner:
             # (and clear of the other decks round it, a twin's aside: a ramp let rise over its junction's arms lifted the
             # ground at the end of the JFX's deck beside it 4.7 m, Charles Street at Penn Station in Baltimore)
             chain_ids = {id(b) for b in spans}
+            chain_keys = {
+                (len(s_), round(float(s_[0, 0]), 1), round(float(s_[0, 1]), 1),
+                 round(float(s_[-1, 0]), 1), round(float(s_[-1, 1]), 1))
+                for s_ in spans if len(s_) >= 2
+            }
             bcls_of = {id(b): bc for c in cs for b, bc in zip(c["bridges"], c.get("bridge_cls") or [None] * len(c["bridges"]))}
             for b in bridges:
-                if id(b) in chain_ids or len(b) < 2:
+                if len(b) < 2 or id(b) in chain_ids:
+                    continue
+                bk_c = (len(b), round(float(b[0, 0]), 1), round(float(b[0, 1]), 1),
+                        round(float(b[-1, 0]), 1), round(float(b[-1, 1]), 1))
+                if bk_c in chain_keys or (bk_c[0], bk_c[3], bk_c[4], bk_c[1], bk_c[2]) in chain_keys:
                     continue
                 freeway = bcls_of.get(id(b)) in APPROACH_SKIP        # (a freeway's own deck, not its link's: never rises)
                 if not freeway and min(dnp.hypot(*(b[0, :2] - xy)), dnp.hypot(*(b[-1, :2] - xy))) <= TWIN_M:
@@ -14448,7 +14473,14 @@ class _Planner:
             if sof_m.any():
                 da_s = d_abut[sof_m]
                 hi_s = hi_all[sof_m]
-                sag_extra = (0.28 * np.clip((da_s - (SOFFIT_ABUT_M - 2.0)) / 2.0, 0.0, 1.0)) if (not CW_ON and L_br >= 30.0) else 0.0
+                sag_base = 0.28
+                if cw_prof is None and not CW_ON and L_br >= 30.0:
+                    dz_br = float(z1) - float(z0)
+                    slope_extra = max(0.0, min(1.25, 0.12 * abs(dz_br)) - 0.28)
+                    if slope_extra > 0.0:
+                        t_low = (sq_in[sof_m] / max(L_br, 1e-6)) if dz_br < 0.0 else (1.0 - sq_in[sof_m] / max(L_br, 1e-6))
+                        sag_base = 0.28 + slope_extra * np.clip((t_low - 0.30) / 0.25, 0.0, 1.0)
+                sag_extra = (sag_base * np.clip((da_s - (SOFFIT_ABUT_M - 2.0)) / 2.0, 0.0, 1.0)) if (not CW_ON and L_br >= 30.0) else 0.0
                 if abut_cap is not None and not np.isscalar(sag_extra):
                     sag_extra = np.where(abut_cap[hi_s] & (da_s < SOFFIT_ABUT_M), 0.0, sag_extra)
                 z_sof = z_deck[sof_m] - (dk_depth + SOFFIT_GROUND_CLEAR_M + 0.30 + sag_extra)
@@ -16817,7 +16849,9 @@ def bridge_chain(line, all_bridges):
     import fast
     fast.require(194, "plan_bridge_chain")      # (planends.rs: the frontier search over the parts' ends)
     line = np.asarray(line, np.float64)[:, :2]
-    return [np.asarray(all_bridges[k], np.float64)[:, :2]
+    return [all_bridges[k] if (isinstance(all_bridges[k], np.ndarray) and all_bridges[k].dtype == np.float64
+                               and all_bridges[k].ndim == 2 and all_bridges[k].shape[1] == 2)
+            else np.asarray(all_bridges[k], np.float64)[:, :2]
             for k in fast._ef.plan_bridge_chain(_f64_lines(all_bridges), line, 0.75)]
 
 

@@ -239,6 +239,14 @@ def tile_chunks(frame, tx, ty, cells, country=None, urban_fn=None, records=None)
                         round(float(xy[0, 0]), 1), round(float(xy[0, 1]), 1),
                         round(float(xy[-1, 0]), 1), round(float(xy[-1, 1]), 1))
                 if pkey in seen:
+                    if kind is None:
+                        hw = float(specs[i].width) / 2.0
+                        if pkey in motorways and hw > motorways[pkey][1]:
+                            motorways[pkey] = (motorways[pkey][0], hw)
+                        elif pkey in carriageways and hw > carriageways[pkey][1]:
+                            carriageways[pkey] = (carriageways[pkey][0], hw)
+                            if pkey in town_ways:
+                                town_ways[pkey] = carriageways[pkey]
                     continue
                 seen.add(pkey)
                 if kind is None:
