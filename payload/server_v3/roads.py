@@ -19082,6 +19082,26 @@ def spare_carriageways(mask, parts, cells, frame, cx, cy, square, u=None, height
                         or not _foreign_ground_hit(px, py, zu, bore_parts, bore_heights, others,
                                                    mouths=bore_mouths, square=square, open_parts=eff_open)):
                     continue
+                if (square > 0.0 and iy + 1 < n and ix + 1 < n
+                        and oth.clear((px, py), None, 0.0)
+                        and oth.clear((px + 0.5 * square, py + 0.5 * square), None, 0.0)):
+                    u_sq = u[iy:iy + 2, ix:ix + 2]
+                    u_max = float(np.max(u_sq))
+                    if u_max - float(np.min(u_sq)) > 0.65:
+                        keep_cliff_mouth = False
+                        for di_y in (0, 1):
+                            for di_x in (0, 1):
+                                uc = float(u[iy + di_y, ix + di_x])
+                                if uc < u_max - 0.65 and _point_in_open_tunnel_mouth(
+                                    px + di_x * square, py + di_y * square, uc, bore_parts, bore_heights,
+                                    mouths=bore_mouths, square=square, margin=0.0,
+                                ):
+                                    keep_cliff_mouth = True
+                                    break
+                            if keep_cliff_mouth:
+                                break
+                        if keep_cliff_mouth:
+                            continue
             out[iy, ix] = False
     return out
 
@@ -21151,7 +21171,24 @@ def _end_outward_dir(pts, end_i):
     return (d / ln) if ln > 1e-6 else None
 
 
-def _align_staggered_bridge_abutments(decks, ground_roads, ground_fn=None, max_ext_m=16.0,
+def _trim_deck_walk_cut_for_approach(sub_wk, cut_r, trim_start=False, trim_end=False):
+    """Trim a deck walk-cut polyline inward from joined abutment end(s) by cut_r so the circular
+    blocker cap ends flush at the abutment plane instead of carving a gap in the approach sidewalk. Pure."""
+    pts = np.asarray(sub_wk, np.float64)[:, :2]
+    if len(pts) < 2 or cut_r <= 0.0 or (not trim_start and not trim_end):
+        return pts if len(pts) >= 2 else None
+    s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(pts, axis=0).T))]
+    tot = float(s[-1])
+    s0 = float(cut_r) if trim_start else 0.0
+    s1 = (tot - float(cut_r)) if trim_end else tot
+    if s1 - s0 < 0.25:
+        return None
+    mid = s[(s > s0 + 1e-6) & (s < s1 - 1e-6)]
+    qs = np.r_[s0, mid, s1]
+    return np.column_stack([dnp.interp(qs, s, pts[:, 0]), dnp.interp(qs, s, pts[:, 1])])
+
+
+def _align_staggered_bridge_abutments(decks, ground_roads, ground_fn=None, max_ext_m=28.0,
                                       min_stagger_m=1.0, edge_gap_m=4.0):
     """Extend shorter staggered co-running bridge decks along clean paved ground continuations
     to meet adjacent parallel sibling abutments flush, and trim the consumed ground prefix. Pure."""
@@ -21223,7 +21260,11 @@ def _align_staggered_bridge_abutments(decks, ground_roads, ground_fn=None, max_e
                 if max(0.0, lat - hwa - hwb) > edge_gap_m:
                     continue
                 ext_m = s_diff / cos_u
-                if ext_m <= max_ext_m and ext_m > best_ext:
+                sp_a = out_decks[dia][1]
+                sp_b = out_decks[rb[0]][1]
+                lim_ext = max_ext_m if (sp_a.cls in ("motorway", "trunk", "primary")
+                                        and sp_b.cls in ("motorway", "trunk", "primary")) else min(max_ext_m, 16.0)
+                if ext_m <= lim_ext and ext_m > best_ext:
                     best_ext = ext_m
             if best_ext >= min_stagger_m:
                 targets[(dia, eia)] = best_ext
@@ -21281,6 +21322,11 @@ def _align_staggered_bridge_abutments(decks, ground_roads, ground_fn=None, max_e
                 continue
 
             p_new = np.array([float(dnp.interp(ext_m, sg, gfwd[:, c])) for c in range(3)], np.float64)
+            if ext_m > 16.0:
+                ch_xy = p_new[:2] - pa
+                ch_len = float(dnp.hypot(ch_xy[0], ch_xy[1]))
+                if ch_len < 1e-6 or float((ch_xy[0] * ua[0] + ch_xy[1] * ua[1]) / ch_len) < 0.94:
+                    continue
             if ground_fn is not None:
                 try:
                     gz_new = float(ground_fn(p_new[:2][None, :])[0])
@@ -21299,6 +21345,40 @@ def _align_staggered_bridge_abutments(decks, ground_roads, ground_fn=None, max_e
             t_ext = np.clip(s_ext / float(s_ext[-1]), 0.0, 1.0)
             z_blend = pza + t_ext * (float(p_new[2]) - pza)
             ext_pts[:, 2] = np.maximum(ext_pts[:, 2], z_blend)
+            if ground_fn is not None and len(ext_pts) >= 2:
+                try:
+                    eseg = np.diff(ext_pts[:, :2], axis=0)
+                    elen = np.maximum(dnp.hypot(eseg[:, 0], eseg[:, 1]), 1e-9)
+                    eu = np.vstack([eseg / elen[:, None], (eseg[-1:] / elen[-1:, None])])
+                    en_l = np.column_stack([-eu[:, 1], eu[:, 0]])
+                    hw_clr = 0.5 * float(sp_d.width) + 0.45
+                    q_all = np.vstack([ext_pts[:, :2], ext_pts[:, :2] + hw_clr * en_l, ext_pts[:, :2] - hw_clr * en_l])
+                    gz_all = np.asarray(ground_fn(q_all), np.float64).reshape(3, len(ext_pts))
+                    gz_max = np.nanmax(gz_all, axis=0)
+                    lift_e = np.where(np.isfinite(gz_max), gz_max + 0.03 - ext_pts[:, 2], 0.0)
+                    lift_e[0] = 0.0
+                    # Keep the new abutment end close to centerline ground so approach aprons stay flush.
+                    lift_e[-1] = min(float(lift_e[-1]), 0.03)
+                    lift_e = np.clip(lift_e, 0.0, 0.25)
+                    if float(lift_e.max()) > 1e-4:
+                        ext_pts[:, 2] += lift_e
+                        p_new[2] = float(ext_pts[-1, 2])
+                except Exception:
+                    pass
+
+            if ground_fn is not None and float(s_ext[-1]) > 8.5:
+                int_end = float(s_ext[-1]) - 8.0
+                s_start = min(2.0, int_end)
+                s_int = np.linspace(s_start, int_end, max(2, int(math.ceil((int_end - s_start) / 2.0)) + 1))
+                int_xy = np.column_stack([dnp.interp(s_int, s_ext, ext_pts[:, c]) for c in range(2)])
+                int_z = dnp.interp(s_int, s_ext, ext_pts[:, 2])
+                d_ext = deck_depth(geom_span([dpts[:, :2]]) + float(s_ext[-1]))
+                try:
+                    g_int = np.asarray(ground_fn(int_xy), np.float64)
+                    if len(g_int) == len(int_z) and np.any(np.isfinite(g_int) & ((int_z - d_ext) < (g_int - 0.35))):
+                        continue
+                except Exception:
+                    pass
 
             ex_x0, ex_y0 = float(ext_pts[:, 0].min()) - 2.0, float(ext_pts[:, 1].min()) - 2.0
             ex_x1, ex_y1 = float(ext_pts[:, 0].max()) + 2.0, float(ext_pts[:, 1].max()) + 2.0
@@ -22579,6 +22659,109 @@ def _end_travel_dir(feats, i, end_idx, spec):
     return (s * dx / n, s * dy / n)
 
 
+def _has_parallel_opposing_sibling(feats, i, spec, ground_specs, bridge_sp, left_hand=False):
+    """True when one-way feature i runs parallel beside an opposing one-way sibling on its median side."""
+    if not spec.oneway or len(feats) < 2:
+        return False
+    a0 = int(feats.coord_off[feats.ring_off[feats.part_off[i]]])
+    b0 = int(feats.coord_off[feats.ring_off[feats.part_off[i + 1]]])
+    if b0 - a0 < 2:
+        return False
+    ll = feats.lonlat
+    p0 = np.asarray(ll[a0:b0], np.float64)
+    lat_ref = float(p0[:, 1].mean())
+    kx = dmath.cos(math.radians(lat_ref)) * 111320.0
+    ky = 111320.0
+    xy0 = np.column_stack([p0[:, 0] * kx, p0[:, 1] * ky])
+    seg0 = np.diff(xy0, axis=0)
+    sl0 = dnp.hypot(seg0[:, 0], seg0[:, 1])
+    s0 = np.r_[0.0, np.cumsum(sl0)]
+    tot0 = float(s0[-1])
+    if tot0 < 2.0:
+        return False
+    t_dir0 = float(_travel(spec) or 1)
+    med_side = -1.0 if left_hand else 1.0  # RHT: median on left (+1); LHT: median on right (-1)
+    lo0, hi0 = xy0.min(0), xy0.max(0)
+    samps = [0.25 * tot0, 0.50 * tot0, 0.75 * tot0]
+    q_pts = []
+    q_u = []
+    for sq in samps:
+        idx = min(int(np.searchsorted(s0, sq, "right")) - 1, len(seg0) - 1)
+        idx = max(0, idx)
+        if sl0[idx] <= 1e-6:
+            continue
+        f = (sq - s0[idx]) / sl0[idx]
+        q_pts.append(xy0[idx] + f * seg0[idx])
+        q_u.append((seg0[idx] / sl0[idx]) * t_dir0)
+    if not q_pts:
+        return False
+    q_pts = np.asarray(q_pts, np.float64)
+    q_u = np.asarray(q_u, np.float64)
+    q_med = np.column_stack([-q_u[:, 1], q_u[:, 0]]) * med_side
+    compat = {"motorway", "trunk", "primary", "secondary"}
+    boxes = feats.__dict__.get("_ll_boxes")
+    if boxes is None:
+        n_f = len(feats)
+        boxes = np.empty((n_f, 4), np.float64)
+        for j in range(n_f):
+            aj = int(feats.coord_off[feats.ring_off[feats.part_off[j]]])
+            bj = int(feats.coord_off[feats.ring_off[feats.part_off[j + 1]]])
+            if bj > aj:
+                pts_j = ll[aj:bj]
+                boxes[j] = (float(pts_j[:, 0].min()), float(pts_j[:, 1].min()),
+                            float(pts_j[:, 0].max()), float(pts_j[:, 1].max()))
+            else:
+                boxes[j] = (1e9, 1e9, -1e9, -1e9)
+        feats.__dict__["_ll_boxes"] = boxes
+    pad_lon = 24.0 / max(kx, 1.0)
+    pad_lat = 24.0 / ky
+    blo_x, blo_y = float(p0[:, 0].min()) - pad_lon, float(p0[:, 1].min()) - pad_lat
+    bhi_x, bhi_y = float(p0[:, 0].max()) + pad_lon, float(p0[:, 1].max()) + pad_lat
+    cand = np.flatnonzero((boxes[:, 2] >= blo_x) & (boxes[:, 0] <= bhi_x)
+                          & (boxes[:, 3] >= blo_y) & (boxes[:, 1] <= bhi_y))
+    for j in cand.tolist():
+        if j == i:
+            continue
+        spj = ground_specs[j] if ground_specs[j] is not None else (bridge_sp[j] if bridge_sp is not None else None)
+        if spj is None or not spj.oneway:
+            continue
+        if spj.cls != spec.cls and not (spec.cls in compat and spj.cls in compat):
+            continue
+        aj = int(feats.coord_off[feats.ring_off[feats.part_off[j]]])
+        bj = int(feats.coord_off[feats.ring_off[feats.part_off[j + 1]]])
+        if bj - aj < 2:
+            continue
+        pj = np.asarray(ll[aj:bj], np.float64)
+        xyj = np.column_stack([pj[:, 0] * kx, pj[:, 1] * ky])
+        max_lat = 0.5 * (float(spec.width) + float(spj.width)) + 8.0
+        if (xyj[:, 0].max() + max_lat < lo0[0] or xyj[:, 0].min() - max_lat > hi0[0]
+                or xyj[:, 1].max() + max_lat < lo0[1] or xyj[:, 1].min() - max_lat > hi0[1]):
+            continue
+        segj = np.diff(xyj, axis=0)
+        slj = dnp.hypot(segj[:, 0], segj[:, 1])
+        ok_s = slj > 1e-6
+        if not ok_s.any():
+            continue
+        aj_p, bj_p, segj, slj = xyj[:-1][ok_s], xyj[1:][ok_s], segj[ok_s], slj[ok_s]
+        uj_arr = (segj / slj[:, None]) * float(_travel(spj) or 1)
+        l2j = slj * slj
+        t_raw = ((q_pts[:, None, :] - aj_p[None, :, :]) * segj[None, :, :]).sum(2) / l2j[None, :]
+        tc = np.clip(t_raw, 0.0, 1.0)
+        proj = aj_p[None, :, :] + tc[..., None] * segj[None, :, :]
+        dd = dnp.hypot(*(q_pts[:, None, :] - proj).transpose(2, 0, 1))
+        for k_q in range(len(q_pts)):
+            best_s = int(np.argmin(dd[k_q]))
+            if not (-0.05 <= float(t_raw[k_q, best_s]) <= 1.05):
+                continue
+            if float(q_u[k_q, 0] * uj_arr[best_s, 0] + q_u[k_q, 1] * uj_arr[best_s, 1]) >= -0.5:
+                continue
+            rel = proj[k_q, best_s] - q_pts[k_q]
+            lat_med = float(rel[0] * q_med[k_q, 0] + rel[1] * q_med[k_q, 1])
+            if 0.5 <= lat_med <= max_lat:
+                return True
+    return False
+
+
 def deck_walks(feats, i, ground_specs, left_hand=False):
     """(sidewalk width m, sides) a deck of feature i carries, or None: its own ground part's (ground_specs[i]: the
     tile's road_specs, land cover and all) where that has sidewalks, else those of the nearest road of its class with
@@ -22612,6 +22795,13 @@ def deck_walks(feats, i, ground_specs, left_hand=False):
                     if e == ej:
                         msides = tuple(-x for x in msides)
                     return (float(gs.walk), msides)
+            if len(sides) == 2:
+                br_sp = bridge_specs(feats) if hasattr(feats, "prop_str") else None
+                if _has_parallel_opposing_sibling(feats, i, gs, ground_specs, br_sp, left_hand=left_hand):
+                    outer_s = 1 if left_hand else -1
+                    if _travel(gs) < 0:
+                        outer_s = -outer_s
+                    return (float(gs.walk), (outer_s,))
         return (float(gs.walk), sides)
     bridge = bridge_specs(feats)
     if bridge[i] is None:
@@ -22643,6 +22833,12 @@ def deck_walks(feats, i, ground_specs, left_hand=False):
                         seen.add(j)
                         nxt.append((j, jflip))
         if best is not None:
+            if (bridge[i].sides is None and bridge[i].oneway and len(best[1]) == 2
+                    and _has_parallel_opposing_sibling(feats, i, bridge[i], ground_specs, bridge, left_hand=left_hand)):
+                outer_s = 1 if left_hand else -1
+                if _travel(bridge[i]) < 0:
+                    outer_s = -outer_s
+                return (best[0], (outer_s,))
             return best
         frontier = nxt
         if not frontier:
@@ -25026,13 +25222,26 @@ def build_tile(frame, tx, ty, cells, elev, urban_fn=None, walks=None, bridges=No
                     dz = float(dn[k_d, 2]) - z_r
                     if -2.2 <= dz <= 2.2:
                         walk_k.append(k_d)
+                same_or_joined = (dfid is not None and dfid == fid) or any(
+                    float(dnp.hypot(*(pts[ei, :2] - dn[di, :2]))) <= DECK_JOIN_M + 0.5
+                    for ei in (0, -1) for di in (0, -1)
+                )
                 if walk_k:
-                    sub_wk = dn[max(0, walk_k[0] - 1):min(len(dn), walk_k[-1] + 2), :2]
-                    deck_walk_cuts.append((sub_wk, dhw + PARAPET_W + 0.65))
-                if dfid is not None and dfid == fid:
-                    continue
-                if any(float(dnp.hypot(*(pts[ei, :2] - dn[di, :2]))) <= DECK_JOIN_M + 0.5
-                       for ei in (0, -1) for di in (0, -1)):
+                    i0_w = max(0, walk_k[0] - 1)
+                    i1_w = min(len(dn), walk_k[-1] + 2)
+                    sub_wk = dn[i0_w:i1_w, :2]
+                    cut_r = dhw + PARAPET_W + 0.65
+                    if same_or_joined:
+                        tr_s = (i0_w == 0) and any(
+                            float(dnp.hypot(*(pts[ei, :2] - dn[0, :2]))) <= DECK_JOIN_M + 0.5 for ei in (0, -1)
+                        )
+                        tr_e = (i1_w == len(dn)) and any(
+                            float(dnp.hypot(*(pts[ei, :2] - dn[-1, :2]))) <= DECK_JOIN_M + 0.5 for ei in (0, -1)
+                        )
+                        sub_wk = _trim_deck_walk_cut_for_approach(sub_wk, cut_r, trim_start=tr_s, trim_end=tr_e)
+                    if sub_wk is not None:
+                        deck_walk_cuts.append((sub_wk, cut_r))
+                if same_or_joined:
                     continue
                 match_k = []
                 for k_d in hit_k.tolist():

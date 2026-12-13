@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.14
+
+### `server_v5` Upstream Compatibility, Divided Overpass Alignment, Underpass & Seam Fixes
+- Adds `server_v5` 31-module `full_solver` overlay for `BeamNG.Earth` `v1.11.3-beta` / `dev.728` (`earthfast` `700`), narrowing `server_v4` to `earthfast` `698..699` while keeping automatic client and reporter fallback for newer builds.
+- Aligns opposing one-way divided-highway twin abutments up to `28 m` with hillside edge clearance (`roads._align_staggered_bridge_abutments`) paired with an unconditional valley/underpass soffit-burial guard past `8.5 m`, seals deck gores (`roadmesh._apply_stepped_median_reach`, `_median_gaps`), prevents abutment-tip parapet flare (`roadmesh.deck`), fixes tapered abutment lift (`roadmesh._ramp_to_open_abuts`), drops bogus median-side sidewalks on opposing twin decks (`roads.deck_walks`), and trims joined-approach walk cuts (`roads._trim_deck_walk_cut_for_approach`).
+- Adds post-dip signed underpass re-solve (`grading`), elevated index-dash guard, monotonic upper-deck trim, pointwise abutment seating (`grading._joined_abuts_cache_get`, `_seat_joined_abut_approaches`), open tunnel mouth cliff hole preservation (`roads.spare_carriageways`), co-level parallel embanked ramp underpass guard (`grading._lower_solved_underpasses`), and `roadmesh.build(..., ground=...)` skin trim parity with edge-stripe clearance (`PLANS_FORMAT = 9099` on `v3`, `9117` on `v4`, `9217` on `v5`).
+
 ## v0.6.13
 
 ### Critical Rail Profiling Hotfix, Upstream `roads.lua` Compatibility & Safety Hardening

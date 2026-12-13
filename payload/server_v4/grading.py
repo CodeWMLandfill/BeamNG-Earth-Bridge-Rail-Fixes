@@ -7108,6 +7108,7 @@ class _Planner:
                             return True
             return False
 
+        ov_par_cands = {}
         for i, cr in enumerate(crs):
             xy = lines[i]
             s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy, axis=0).T))]
@@ -7199,8 +7200,14 @@ class _Planner:
                     if len(gends) and min(float(s_b_pts[oi]), L_b - float(s_b_pts[oi])) <= JOINT_TOL_M \
                             and float(dnp.hypot(*(gends - pt_o).T).min()) <= JOINT_TOL_M:
                         continue
+                    c_idx_new = len(cands)
                     cands.append((i, float(s_ln_sub[oi]), 0.0))
                     cand_meta.append((comp_of[bi], bi, float(s_b_pts[oi]), pt_o))
+                    if not prev_ss and float(d_b[oi]) > float(b_hw):
+                        tb_o = _polyline_dir_at(np.asarray(blines[bi], f64)[:, :2], np.asarray(sb_arr, f64), float(s_b_pts[oi]))
+                        tl_o = _polyline_dir_at(xy, s, float(s_ln_sub[oi]))
+                        if tb_o is not None and tl_o is not None and abs(float(tb_o[0] * tl_o[0] + tb_o[1] * tl_o[1])) >= 0.85:
+                            ov_par_cands[c_idx_new] = (i, bi, float(s_b_pts[oi]), float(L_b), pt_o)
         if not cands and not dead_end_cands:
             return bool(dipped_portals)
         plan_ends = []
@@ -7239,6 +7246,45 @@ class _Planner:
             return self._dip_dead_end_plans(plans, lines, gids, ground, hits_d,
                                              free_abuts=free_abuts, skip_fids=skip_fids)
 
+        if ov_par_cands and cands:
+            plan_by_fid = {}
+            for _fid_p, p_p in plans:
+                if len(p_p.xy) >= 2:
+                    plan_by_fid.setdefault(_fid_p, []).append(p_p)
+            drop_ov = set()
+            for c_idx, (i_ov, bi_ov, arc_ov, L_ov, pt_ov) in ov_par_cands.items():
+                fid_ov = gids[i_ov][0]
+                p_list = plan_by_fid.get(fid_ov)
+                if not p_list:
+                    continue
+                b_ov = blines[bi_ov]
+                b_fix_ov = uniq[bi_ov][1] in APPROACH_SKIP
+                ze0_ov = _end_z(b_ov[0], b_fix_ov)
+                ze1_ov = _end_z(b_ov[-1], b_fix_ov)
+                z_br_ov = float(ze0_ov + (arc_ov / max(L_ov, 1e-6)) * (ze1_ov - ze0_ov))
+                best_d2 = 1e18
+                best_zp = None
+                best_zends = None
+                for p_ov in p_list:
+                    pxy_ov = np.asarray(p_ov.xy, f64)[:, :2]
+                    pz_ov = np.asarray(p_ov.z, f64)
+                    ab_ov = np.diff(pxy_ov, axis=0)
+                    l2_ov = np.maximum((ab_ov * ab_ov).sum(1), 1e-12)
+                    t_ov = np.clip(((pt_ov - pxy_ov[:-1]) * ab_ov).sum(1) / l2_ov, 0.0, 1.0)
+                    pr_ov = pxy_ov[:-1] + t_ov[:, None] * ab_ov
+                    d2_ov = dnp.sq(pt_ov[0] - pr_ov[:, 0]) + dnp.sq(pt_ov[1] - pr_ov[:, 1])
+                    k_ov = int(np.argmin(d2_ov))
+                    if float(d2_ov[k_ov]) < best_d2:
+                        best_d2 = float(d2_ov[k_ov])
+                        best_zp = float(pz_ov[k_ov] + t_ov[k_ov] * (pz_ov[k_ov + 1] - pz_ov[k_ov]))
+                        best_zends = (float(pz_ov[0]), float(pz_ov[-1]))
+                if (best_zp is not None and best_d2 <= 9.0
+                        and (z_br_ov - best_zp) < 2.5
+                        and (z_br_ov - min(best_zends)) < 3.0):
+                    drop_ov.add(c_idx)
+            if drop_ov:
+                cands = [c for ci_k, c in enumerate(cands) if ci_k not in drop_ov]
+                cand_meta = [m for ci_k, m in enumerate(cand_meta) if ci_k not in drop_ov]
         if not cands:
             return bool(_resolve_dead_ends() or dipped_portals)
         span_in = self._span_interior_flags(cands, cand_meta, lines, gids, ground, blines, uniq, edges, deg,
@@ -7613,7 +7659,14 @@ class _Planner:
                 try:
                     dip_q = [(int(cands[it[0]][0]), np.asarray(it[3], f64).reshape(1, 2)) for it in items]
                     dip_offs = underpass_offsets(lines, comp_base_reqs, dip_q)
-                    by_item_zc = {it[0]: float(zc[it[0]]) + (0.0 if roadsmod.road_sign_at(limits, it[3]) is not None else (min(0.0, float(off_q[0])) if len(off_q) else 0.0)) for it, off_q in zip(items, dip_offs)}
+                    by_item_zc = {
+                        it[0]: float(zc[it[0]]) + (
+                            0.0 if (roadsmod.road_sign_at(limits, it[3]) is not None
+                                    and comp_base_drops.get(it[0], 0.0) <= 0.0)
+                            else (min(0.0, float(off_q[0])) if len(off_q) else 0.0)
+                        )
+                        for it, off_q in zip(items, dip_offs)
+                    }
                     adj_crs = []
                     for (lk_r, arc_r, zc_r, clr_r) in comp_crs:
                         best_zc = zc_r
@@ -15004,7 +15057,9 @@ class _Planner:
                         if not crossed_here:
                             z_use = max_zm
                     if any(abs(zm - z_use) <= 2.0 for zm in matched_z):
-                        res.append((p0, u, hw_eff, z_use))
+                        dz_ab0 = max(0.0, float(z_use) - float(z_ab))
+                        s_max_ab = min(14.0, max(5.0, dz_ab0 / 0.09)) if dz_ab0 > 0.10 else 2.5
+                        res.append((p0, u, hw_eff, z_use, s_max_ab))
         with self.lock:
             self._lru_cache_put("_joined_abuts_cache", ac_sig, res, maxsize=256)
         return res
@@ -15053,20 +15108,25 @@ class _Planner:
             pab = np.diff(pxy, axis=0)
             pl2 = np.maximum((pab * pab).sum(1), 1e-12)
             built_near.append((pxy, pz, pxy[:-1], pab, pl2, rh, x0_b, y0_b, x1_b, y1_b, is_act))
-        for p0, u, hw_eff, z_ab in near_abuts:
-            s_max = 2.5
-            reach0 = max(3.5, hw_eff + 1.0)
-            cand0 = np.flatnonzero(eligible & (np.abs(e - p0[0]) <= reach0) & (np.abs(n - p0[1]) <= reach0))
-            if len(cand0):
-                dx0 = e[cand0] - p0[0]
-                dy0 = n[cand0] - p0[1]
-                s0 = dx0 * u[0] + dy0 * u[1]
-                l0 = np.abs(-dx0 * u[1] + dy0 * u[0])
-                m0 = (np.abs(s0) <= 1.6) & (l0 <= hw_eff + 0.5) & (np.abs(out[cand0] - z_ab) <= 2.2)
-                if m0.any():
-                    dz_ab = max(0.0, float(z_ab - float(np.min(out[cand0[m0]]))))
-                    if dz_ab > 0.10:
-                        s_max = min(14.0, max(5.0, dz_ab / 0.09))
+        for ab_it in near_abuts:
+            if len(ab_it) >= 5:
+                p0, u, hw_eff, z_ab, s_max = ab_it[:5]
+                s_max = float(s_max)
+            else:
+                p0, u, hw_eff, z_ab = ab_it[:4]
+                s_max = 2.5
+                reach0 = max(3.5, hw_eff + 1.0)
+                cand0 = np.flatnonzero(eligible & (np.abs(e - p0[0]) <= reach0) & (np.abs(n - p0[1]) <= reach0))
+                if len(cand0):
+                    dx0 = e[cand0] - p0[0]
+                    dy0 = n[cand0] - p0[1]
+                    s0 = dx0 * u[0] + dy0 * u[1]
+                    l0 = np.abs(-dx0 * u[1] + dy0 * u[0])
+                    m0 = (np.abs(s0) <= 1.6) & (l0 <= hw_eff + 0.5) & (np.abs(out[cand0] - z_ab) <= 2.2)
+                    if m0.any():
+                        dz_ab = max(0.0, float(z_ab - float(np.min(out[cand0[m0]]))))
+                        if dz_ab > 0.10:
+                            s_max = min(14.0, max(5.0, dz_ab / 0.09))
             reach = max(s_max, hw_eff + 1.5) + 0.5
             if p0[0] + reach < emin or p0[0] - reach > emax or p0[1] + reach < nmin or p0[1] - reach > nmax:
                 continue
