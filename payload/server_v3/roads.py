@@ -645,6 +645,15 @@ def _overlap_tol(other, j, feats, i):
     return base_tol + off
 
 
+def _has_opposite_kind_overlap(a, b, tol=1e-4):
+    """True when any range in b overlaps an opposite-kind (bridge vs tunnel) range in a beyond tol."""
+    for sa, ea, ka in a:
+        for sb, eb, kb in b:
+            if ka != kb and min(ea, eb) - max(sa, sb) > tol:
+                return True
+    return False
+
+
 def _overlap_ranges(other, j, feats, i, rngs):
     """Map rngs from (other, j) onto (feats, i) only when their geometries genuinely overlap."""
     if not rngs:
@@ -670,7 +679,12 @@ def _overlap_ranges(other, j, feats, i, rngs):
         return []
     if (h1 if on1 else 1.0) <= (h0 if on0 else 0.0) + 1e-9:
         return []
-    return map_ranges(home, mine, rngs, tol=tol)
+    if (not on0 or not on1 or h0 > 1e-4 or h1 < 1.0 - 1e-4) and str(other.ids[j]) == str(feats.ids[i]):
+        tag_o = tag_level_ranges(other, j)
+        if tag_o and tag_o == tag_level_ranges(feats, i):
+            return []
+    mapped = map_ranges(home, mine, rngs, tol=tol)
+    return [] if mapped is rngs else mapped
 
 
 def _cross_level_ranges(feats, idx):
@@ -816,12 +830,10 @@ def _cross_level_ranges(feats, idx):
         p = pairs.get(i)
         if p is not None:
             item_home, item_cross = p
-            if item_home is not None:
-                other, jh = item_home
-                res = _merge_level_ranges(res, home_ranges(feats, i, other, jh, got_by[id(other)][jh]))
-            for other, j in item_cross:
+            cands = ([item_home] if item_home is not None else []) + list(item_cross)
+            for other, j in cands:
                 mapped = _overlap_ranges(other, j, feats, i, got_by[id(other)][j])
-                if mapped:
+                if mapped and not _has_opposite_kind_overlap(res, mapped):
                     res = _merge_level_ranges(res, mapped)
         out[i] = res
         if self_clean:
@@ -6837,7 +6849,7 @@ def _level_twins(lines, zs, ground_fn, widths, levels=None, specs=None, pins=Non
             elif gp <= 0.165:
                 lim_arr[p_s] = min(gp + 0.010, 0.165)
             else:
-                lim_arr[p_s] = gp + 0.006
+                lim_arr[p_s] = gp
         max_g_orig.append(lim_arr)
 
     # Exact feasible corridor per edge given deg==1 pinned abutments, floors, and grade limits
@@ -6937,6 +6949,7 @@ def _level_twins(lines, zs, ground_fn, widths, levels=None, specs=None, pins=Non
             acc = np.zeros(len(cur[i]), np.float64)
             wsum = np.zeros(len(cur[i]), np.float64)
             req = lo_cap[i].copy()
+            twin_hi = np.full(len(cur[i]), np.inf, np.float64)
             for j, idx_i, seg_j, t_j, ov_edge, sgn_ij in couples[i]:
                 zj = cur[j][seg_j] + t_j * (cur[j][seg_j + 1] - cur[j][seg_j])
                 fl_j = _interp_cap(lo_cap[j], seg_j, t_j)
@@ -6953,12 +6966,20 @@ def _level_twins(lines, zs, ground_fn, widths, levels=None, specs=None, pins=Non
                 acc[idx_i] += wj_eff * zj_eff
                 wsum[idx_i] += wj_eff
                 req[idx_i] = np.maximum(req[idx_i], fl_j)
+                if np.isfinite(hi_j).any():
+                    twin_hi[idx_i] = np.minimum(twin_hi[idx_i], np.where(np.isfinite(hi_j), hi_j, np.inf))
+            if np.isfinite(twin_hi).any():
+                # Never let a distant partner's floor push a deck >0.65 m above a pinned/capped twin beside it.
+                step_cap = np.maximum(lo_cap[i], twin_hi + 0.65)
+                req = np.minimum(req, step_cap)
             m = wsum > 0
             tgt = np.where(m, np.maximum((0.15 * cur[i] + acc) / np.maximum(0.15 + wsum, 1.0), req), cur[i])
             budget = BUDGET_SLOPE * d_pins[i]
             up_budget = 0.22 * d_pins[i]
             lo_b = np.maximum(lo_cap[i], z_orig[i] - budget)
             hi_b = np.minimum(hi_cap[i], z_orig[i] + up_budget)
+            if np.isfinite(twin_hi).any():
+                hi_b = np.minimum(hi_b, np.maximum(lo_cap[i], twin_hi + 0.65))
             nxt[i][m] = np.clip(tgt[m], lo_b[m], hi_b[m])
             req_floors[i] = np.clip(req, floors[i], hi_b)
         # Sync shared deg >= 2 joints within every incident edge's feasible corridor
@@ -7471,15 +7492,41 @@ def _relax_multi_span_joints(lines, zs, min_floors=None, ground_fn=None, pins=No
             fixed[v] = True
         if g_nodes is not None and np.isfinite(g_nodes[v]):
             node_min[v] = max(node_min[v], float(g_nodes[v]))
+    cliff_nodes = set()
+    for idx, (na, nb, _sk) in enumerate(edges):
+        tot_l = lengths[idx]
+        if tot_l <= 0.2:
+            continue
+        if abs(orig_z[na] - orig_z[nb]) / tot_l > 0.175:
+            if not fixed[na] and fixed[nb]:
+                cliff_nodes.add(na)
+                if orig_z[na] > orig_z[nb]:
+                    node_max[na] = min(node_max[na], orig_z[nb] + 0.150 * tot_l)
+            if not fixed[nb] and fixed[na]:
+                cliff_nodes.add(nb)
+                if orig_z[nb] > orig_z[na]:
+                    node_max[nb] = min(node_max[nb], orig_z[na] + 0.150 * tot_l)
     for idx, (na, nb, sk) in enumerate(edges):
         tot_l = lengths[idx]
         if min_floors is not None and min_floors[idx] is not None:
             fl_i = np.asarray(min_floors[idx], dtype=np.float64)
             ok = np.isfinite(fl_i)
             if ok.any() and len(sk) == len(fl_i):
-                # Never lower endpoints of spans carrying crossing clearance floors (protects edge headroom).
-                node_min[na] = max(node_min[na], orig_z[na])
-                node_min[nb] = max(node_min[nb], orig_z[nb])
+                # Never lower endpoints of spans carrying crossing clearance floors (protects edge headroom),
+                # except at joints already forcing an adjacent fixed-abutment span above 17.5% grade where
+                # interior crossing vertices can still be reached within 14% from the relaxed joint.
+                if na in cliff_nodes:
+                    ok_a = ok & (sk > 2.0)
+                    if ok_a.any():
+                        node_min[na] = max(node_min[na], float(np.max(fl_i[ok_a] - 0.14 * sk[ok_a])))
+                else:
+                    node_min[na] = max(node_min[na], orig_z[na])
+                if nb in cliff_nodes:
+                    ok_b = ok & ((tot_l - sk) > 2.0)
+                    if ok_b.any():
+                        node_min[nb] = max(node_min[nb], float(np.max(fl_i[ok_b] - 0.14 * (tot_l - sk[ok_b]))))
+                else:
+                    node_min[nb] = max(node_min[nb], orig_z[nb])
         if ground_fn is not None and tot_l > 0.2:
             ln_xy = np.asarray(lines[idx], dtype=np.float64)[:, :2]
             sq = np.linspace(0.0, tot_l, max(int(math.ceil(tot_l)) + 1, 2))
@@ -7502,7 +7549,7 @@ def _relax_multi_span_joints(lines, zs, min_floors=None, ground_fn=None, pins=No
     for v in range(n_nodes):
         if not fixed[v]:
             lo_v = min(node_min[v], orig_z[v])
-            hi_v = max(node_max[v], orig_z[v])
+            hi_v = max(lo_v, node_max[v]) if v in cliff_nodes else max(node_max[v], orig_z[v])
             cur_z[v] = float(np.clip(cur_z[v], lo_v, hi_v))
     for _ in range(24):
         for v in range(n_nodes):
@@ -7518,7 +7565,7 @@ def _relax_multi_span_joints(lines, zs, min_floors=None, ground_fn=None, pins=No
                 wz_sum += w_e * cur_z[u]
             if w_sum > 0.0:
                 lo_v = min(node_min[v], orig_z[v])
-                hi_v = max(node_max[v], orig_z[v])
+                hi_v = max(lo_v, node_max[v]) if v in cliff_nodes else max(node_max[v], orig_z[v])
                 cur_z[v] = float(np.clip(wz_sum / w_sum, lo_v, hi_v))
     for idx, (na, nb, sk) in enumerate(edges):
         dz0 = float(cur_z[na] - orig_z[na])
@@ -7533,7 +7580,18 @@ def _relax_multi_span_joints(lines, zs, min_floors=None, ground_fn=None, pins=No
             z_new = np.where(np.isfinite(gg_i), np.maximum(z_new, gg_i), z_new)
         if min_floors is not None and min_floors[idx] is not None:
             fl_i = np.asarray(min_floors[idx], dtype=np.float64)
-            z_new = np.where(np.isfinite(fl_i), np.maximum(z_new, fl_i), z_new)
+            keep_fl = np.isfinite(fl_i)
+            if na in cliff_nodes and dz0 < -1e-4:
+                keep_fl = keep_fl & (sk > 2.0)
+                fl_i = fl_i.copy()
+                fl_i[sk <= 2.0] = np.minimum(fl_i[sk <= 2.0], z_new[sk <= 2.0])
+                min_floors[idx] = fl_i
+            if nb in cliff_nodes and dz1 < -1e-4:
+                keep_fl = keep_fl & ((tot_l - sk) > 2.0)
+                fl_i = fl_i.copy()
+                fl_i[(tot_l - sk) <= 2.0] = np.minimum(fl_i[(tot_l - sk) <= 2.0], z_new[(tot_l - sk) <= 2.0])
+                min_floors[idx] = fl_i
+            z_new = np.where(keep_fl, np.maximum(z_new, fl_i), z_new)
         out[idx] = z_new
     return out
 
@@ -18973,6 +19031,36 @@ def _block_ground_cut(tunnels, cell_fn, frame, la, lo, z, box, elev=None):
     return z
 
 
+def _arch_part_hits_lower_other_road(mp, px, py, zu, hmap):
+    """True when tunnel part mp should not arch-raise (px, py, zu) for an adjacent ground/open road:
+    either mp sits well above zu (stacked tunnel), (px, py) lies in mp's exterior ARCH_SIDE_M skirt
+    outside its vault lining below mp's roof, or (px, py) lies in mp's shoulder at floor level."""
+    import roadmesh
+    fid_m, sp_m = mp[0], mp[1]
+    mxy = np.asarray(mp[2], np.float64)[:, :2]
+    mzf = np.asarray(mp[3], np.float64)
+    if len(mxy) < 2 or sp_m is None or not np.isfinite(mzf).all():
+        return False
+    ab_m = mxy[1:] - mxy[:-1]
+    l2_m = np.maximum((ab_m * ab_m).sum(1), 1e-12)
+    t_m = np.clip(((px - mxy[:-1, 0]) * ab_m[:, 0] + (py - mxy[:-1, 1]) * ab_m[:, 1]) / l2_m, 0.0, 1.0)
+    pr_m = mxy[:-1] + t_m[:, None] * ab_m
+    d2_m = (px - pr_m[:, 0]) ** 2 + (py - pr_m[:, 1]) ** 2
+    km = int(np.argmin(d2_m))
+    zf_m = float(mzf[km] + t_m[km] * (mzf[km + 1] - mzf[km]))
+    if zf_m > zu + 1.5:
+        return True
+    d_m = float(np.sqrt(max(float(d2_m[km]), 0.0)))
+    half_m = float(sp_m.width) * 0.5
+    hw_lining = half_m + float(roadmesh.TUNNEL_SHOULDER)
+    th_m = float(hmap.get(fid_m, roadmesh.TUNNEL_H))
+    if d_m > hw_lining - 0.05 and zu < zf_m + th_m - 1.0:
+        return True
+    if d_m > half_m and zu <= zf_m + 1.5:
+        return True
+    return False
+
+
 def _block_arch_raise(tunnels, cell_fn, frame, la, lo, z, box):
     try:
         keys = mapcells.cells_for_frame_box(frame, box)
@@ -19020,9 +19108,13 @@ def _block_arch_raise(tunnels, cell_fn, frame, la, lo, z, box):
             mouths_m = getattr(tunnels, "mouths", None)
             handover_p = _subsea_of(tunnels) if MOUTH_HANDOVER else None
             if oth is not None or len(low_segs) >= 2:
+                import heightmap
+                quad_margin = max(float(getattr(heightmap, "FAR_SQUARE", 2.0)),
+                                  float(getattr(heightmap, "SQUARE", 1.0)))
                 for idx in changed:
                     px, py, zu = float(e_arr[idx]), float(n_arr[idx]), float(z_arr[idx])
                     hit_oth = (oth is not None) and (not oth.clear((px, py), None, HOLE_ROAD_MARGIN))
+                    hit_oth_quad = (oth is not None) and (not hit_oth) and (not oth.clear((px, py), None, quad_margin))
                     hit_stacked_lo = False
                     if len(low_segs) >= 2:
                         has_higher_part = False
@@ -19051,22 +19143,19 @@ def _block_arch_raise(tunnels, cell_fn, frame, la, lo, z, box):
                                                bore_shoulder=roadmesh.TUNNEL_SHOULDER + 0.35, ceil_pad=0.85):
                             out_arr[idx] = zu
                         elif m_parts:
-                            # Drop upper-level parts whose floor sits well above zu (stacked tunnels).
-                            kept_mp = []
-                            for mp in m_parts:
-                                mxy = np.asarray(mp[2], np.float64)[:, :2]
-                                mzf = np.asarray(mp[3], np.float64)
-                                if len(mxy) >= 2 and np.isfinite(mzf).all():
-                                    ab_m = mxy[1:] - mxy[:-1]
-                                    l2_m = np.maximum((ab_m * ab_m).sum(1), 1e-12)
-                                    t_m = np.clip(((px - mxy[:-1, 0]) * ab_m[:, 0] + (py - mxy[:-1, 1]) * ab_m[:, 1]) / l2_m, 0.0, 1.0)
-                                    pr_m = mxy[:-1] + t_m[:, None] * ab_m
-                                    d2_m = (px - pr_m[:, 0]) ** 2 + (py - pr_m[:, 1]) ** 2
-                                    km = int(np.argmin(d2_m))
-                                    zf_m = float(mzf[km] + t_m[km] * (mzf[km + 1] - mzf[km]))
-                                    if zf_m > zu + 1.5:
-                                        continue
-                                kept_mp.append(mp)
+                            kept_mp = [mp for mp in m_parts
+                                       if not _arch_part_hits_lower_other_road(mp, px, py, zu, hmap)]
+                            if not kept_mp:
+                                out_arr[idx] = zu
+                            else:
+                                own_z = arch_raise(kept_mp, hmap, np.array([px], np.float64), np.array([py], np.float64),
+                                                   np.array([zu], np.float64), mouths_m, allow_full=True,
+                                                   handover_parts=handover_p)
+                                out_arr[idx] = float(own_z[0])
+                    elif hit_oth_quad:
+                        kept_mp = [mp for mp in parts
+                                   if not _arch_part_hits_lower_other_road(mp, px, py, zu, hmap)]
+                        if len(kept_mp) < len(parts):
                             if not kept_mp:
                                 out_arr[idx] = zu
                             else:

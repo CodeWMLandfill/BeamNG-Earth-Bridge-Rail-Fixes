@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.17
+
+### Wave 3 Archetype Fixes: Underpass Prisms, Skewed Decks, Cross-Cell Railways & Low-Arch Skirts
+- **Underpass centerline membership & ramp_envelope guard:** Separates true centerline crossings from 4 m shoulder overlap in `grading._lower_solved_underpasses`, adds a lazy `5%` peak joined-ramp retry and drop slack when ground sits above non-raised decks, and prevents mid-road T-junction clustering in `grading.ramp_envelope` from yanking dipped underpasses back to elevated abutments (`PLANS_FORMAT = 9102` on `v3`, `9120` on `v4`, `9220` on `v5`).
+- **Cliffed multi-span joints, skewed deck relaxation & girder-trapped fill marks:** Relaxes `> 17.5%` multi-span chord joints and bounds twin-deck leveling (`roads._relax_multi_span_joints`, `_level_twins`), weights curved sloped deck relaxation by perpendicular triangle altitude (`roadmesh._relax_pinched_edge_z`), and rejects plunging synthetic abutment fill dashes while widening girder-depth road exclusions (`roadmesh._pts_conflict_with_decks`, `_fill_post_clean_abutment_mark_voids`).
+- **Cross-cell linear-reference & railway demotion guards:** Prevents un-rebased clipped multi-cell range copies, multi-part fallback unions, and opposite-kind bridge/tunnel overlaps in `roads._overlap_ranges` / `_cross_level_ranges`.
+- **Low-arch tunnel skirt clearance:** Excludes exterior `ARCH_SIDE_M` skirts and floor-level vault shoulders from burying parallel cut/frontage roads in `roads._block_arch_raise` while preserving crossing-road vault cover (`roads._arch_part_hits_lower_other_road`).
+
 ## v0.6.16
 
 ### Wave 2 Archetype Fixes: Underpasses, Approach Widths, Deck Seams & Parallel Tunnels

@@ -2417,7 +2417,7 @@ def _pts_conflict_with_decks(pts, A, Bv, C, grid, cell=2.0, strict_v=True):
         vin = vok & (vl1 >= -0.01) & (vl2 >= -0.01) & (vl3 >= -0.01)
         if vin.any():
             vdz = vz - (vl1 * qa[:, 2] + vl2 * qb[:, 2] + vl3 * qcc[:, 2])[vin]
-            hit_v = ((vdz >= -0.35) & (vdz <= 0.55)) if strict_v else ((vdz >= -0.35) & (vdz <= 0.55) & ((vdz < -0.015) | (vdz > 0.045)))
+            hit_v = ((vdz >= -2.20) & (vdz <= 0.55)) if strict_v else ((vdz >= -2.20) & (vdz <= 0.55) & ((vdz < -0.015) | (vdz > 0.045)))
             if hit_v.any():
                 return True
         e0 = np.stack([qa, qb, qcc], axis=1)
@@ -2816,9 +2816,9 @@ def _marks_on_decks(P, T, M, mats, fixed, cell=2.0, ctx=(), junctions=None, ot_a
                     if inside.any():
                         z_in = (l1 * a[:, 2] + l2 * b[:, 2] + l3 * cc[:, 2])[inside]
                         dz_in = mc[2] - z_in
-                        # Drop draped marks conflicting near the deck top, trapped inside slab depth (-0.75 m),
+                        # Drop draped marks conflicting near the deck top, trapped inside slab/girder depth (-2.20 m),
                         # or climbing steep abutment slopes (nz < 0.88) inside the < 2.84 m under-slab clearance band.
-                        if (((dz_in >= -0.75) & (dz_in <= 0.55) & ((dz_in < dz_lo) | (dz_in > 0.045))).any()
+                        if (((dz_in >= -2.20) & (dz_in <= 0.55) & ((dz_in < dz_lo) | (dz_in > 0.045))).any()
                                 or ((nz_m < 0.88) & (dz_in >= -2.84) & (dz_in < dz_lo)).any()):
                             conflict = True
                             break
@@ -4530,7 +4530,7 @@ def _post_clean_mark_tris(P, T, M, RI, mats):
     return T, M, RI
 
 
-def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=0.0, clip=None, clip_poly=None, ctx=()):
+def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=0.0, clip=None, clip_poly=None, ctx=(), ot_abc=None):
     """Bridge residual >15.4 m unmarked lane-line voids across bridge abutments on the final post-clean road mesh."""
     if not len(T) or DECK_TOP not in mats:
         return P, UV, T, M, RI
@@ -4603,12 +4603,14 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
         return float(zv[int(np.argmin(np.abs(zv - z_ref)))])
 
     ctx_abc = _ctx_deck_tris(ctx) if ctx else None
+    chk_a, chk_b, chk_c = [A_bt], [B_bt], [C_bt]
     if ctx_abc is not None:
-        A_chk = np.concatenate([A_bt, ctx_abc[0]])
-        B_chk = np.concatenate([B_bt, ctx_abc[1]])
-        C_chk = np.concatenate([C_bt, ctx_abc[2]])
-    else:
-        A_chk, B_chk, C_chk = A_bt, B_bt, C_bt
+        chk_a.append(ctx_abc[0]); chk_b.append(ctx_abc[1]); chk_c.append(ctx_abc[2])
+    if ot_abc is not None and len(ot_abc[0]):
+        chk_a.append(ot_abc[0]); chk_b.append(ot_abc[1]); chk_c.append(ot_abc[2])
+    A_chk = np.concatenate(chk_a) if len(chk_a) > 1 else A_bt
+    B_chk = np.concatenate(chk_b) if len(chk_b) > 1 else B_bt
+    C_chk = np.concatenate(chk_c) if len(chk_c) > 1 else C_bt
     chk_grid = _build_deck_grid(A_chk, B_chk, C_chk, cell=2.0, pad=1.45)
 
     m_tv = tv[mark_t]
@@ -4886,6 +4888,12 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
                         zf_q = _grid_surface_floor(q4, g_arr, gi0, gj0, np.full(4, ez))
                         zq = zf_q + LIFT["mark"] + float(lift) + (0.002 if not lift else 0.0)
                         if float(np.max(np.abs(zq - dz_med))) > 2.48:
+                            return False
+                        # Never drape a synthetic abutment fill dash down a steep embankment slope or cut wall.
+                        if float(np.max(zq) - np.min(zq)) > 0.35:
+                            return False
+                        d_ab_m = float(dnp.hypot(*(0.5 * (c0 + c1) - ep_xy)))
+                        if d_ab_m <= 5.0 and (ez - float(np.min(zq))) > 0.55:
                             return False
                         z_dk = _deck_z_at(float(q4[:, 0].mean()), float(q4[:, 1].mean()), float(zq.mean()))
                         if z_dk is not None and z_dk - float(zq.mean()) > 0.25:
@@ -6225,7 +6233,7 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
     if not len(T):
         return None
     P, UV, T, M, RI = _fill_post_clean_abutment_mark_voids(
-        P, UV, T, M, RI, mats, grid_pack, lift=lift, clip=clip, clip_poly=clip_poly, ctx=ctx
+        P, UV, T, M, RI, mats, grid_pack, lift=lift, clip=clip, clip_poly=clip_poly, ctx=ctx, ot_abc=ot_slab_tris
     )
     asphalt_polys = [c["poly"] for c in polys if c.get("frontage")]
     asphalt = bool(asphalt_polys) and FRONTAGE_ASPHALT in mats and np.any((M == mats.index(FRONTAGE_ASPHALT)) & (RI < 0))
@@ -7074,20 +7082,32 @@ def _taper_unparapeted_abut_reach(rl, rr, sl, sr, cl, cr_, left, right, u, abuts
     return rl_out, rr_out
 
 
-def _relax_pinched_edge_z(edge_xy, z_edge, max_grade=0.14):
-    """Relax interior edge z where tight curvature pinches horizontal spacing into a steep local tilt."""
+def _relax_pinched_edge_z(edge_xy, z_edge, other_xy=None, max_grade=0.14):
+    """Relax interior edge z where tight curvature or transverse skew pinches triangle altitude into a steep tilt."""
     z_in = np.asarray(z_edge, np.float64)
     k = len(z_in)
     if k < 3:
         return z_in, False
     xy = np.asarray(edge_xy, np.float64)[:, :2]
-    ds = dnp.hypot(np.diff(xy[:, 0]), np.diff(xy[:, 1]))
+    seg = np.diff(xy, axis=0)
+    ds = dnp.hypot(seg[:, 0], seg[:, 1])
+    ds_eff = ds
+    if other_xy is not None:
+        oxy = np.asarray(other_xy, np.float64)[:, :2]
+        if len(oxy) == k:
+            la = oxy[:-1] - xy[:-1]
+            lb = oxy[1:] - xy[1:]
+            na = np.maximum(dnp.hypot(la[:, 0], la[:, 1]), 1e-6)
+            nb = np.maximum(dnp.hypot(lb[:, 0], lb[:, 1]), 1e-6)
+            ha = np.abs(seg[:, 0] * la[:, 1] - seg[:, 1] * la[:, 0]) / na
+            hb = np.abs(seg[:, 0] * lb[:, 1] - seg[:, 1] * lb[:, 0]) / nb
+            ds_eff = np.minimum(ds, np.maximum(np.minimum(ha, hb), 0.15 * ds))
     dz = np.abs(np.diff(z_in))
-    if not (dz > max_grade * np.maximum(ds, 1e-4) + 1e-6).any():
+    if not (dz > max_grade * np.maximum(ds_eff, 1e-4) + 1e-6).any():
         return z_in, False
-    tot_ds = float(np.sum(ds))
+    tot_ds = float(np.sum(ds_eff))
     eff_g = max(float(max_grade), abs(float(z_in[-1] - z_in[0])) / max(tot_ds, 1e-4) + 1e-4)
-    lim = eff_g * np.maximum(ds, 1e-4)
+    lim = eff_g * np.maximum(ds_eff, 1e-4)
     zf = z_in.copy()
     for i in range(1, k - 1):
         lo, hi = zf[i - 1] - lim[i - 1], zf[i - 1] + lim[i - 1]
@@ -7333,8 +7353,8 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
             zl, zr = tilted(left, right, z, bk, el), tilted(left, right, z, bk, er)
         zl_rel = zr_rel = False
         if active_field is None and not c.get("tunnel"):
-            zl, zl_rel = _relax_pinched_edge_z(el, zl)
-            zr, zr_rel = _relax_pinched_edge_z(er, zr)
+            zl, zl_rel = _relax_pinched_edge_z(el, zl, other_xy=er)
+            zr, zr_rel = _relax_pinched_edge_z(er, zr, other_xy=el)
         L = np.c_[el, zl] - origin
         R = np.c_[er, zr] - origin
         # (a chunk's "dd": its bridge's slab and girders, roads.deck_depth of its span, split 1.2 : 1.0 as the full deck)

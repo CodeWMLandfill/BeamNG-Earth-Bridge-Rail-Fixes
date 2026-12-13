@@ -6406,7 +6406,7 @@ class _Planner:
 
     def _apply_underpass_reqs(self, key, box, plans, xys, lines, gids, ground, requirements, coarse, xs_floor=(),
                               preserve_rank=False, allow_street_runs=True, bridge_abuts=(), unpin_ends=(),
-                              at_grade_pins=(), base_requirements=None):
+                              at_grade_pins=(), base_requirements=None, steep_requirements=()):
         """Apply smoothed underpass_offsets dips onto plans inside key's clip box. Returns True if any plan dipped."""
         f64 = np.float64
         floor = seatiles.SEA_E + UNDER_SEA_M
@@ -6441,9 +6441,9 @@ class _Planner:
                    for i, sc, d in net]
         uo_lines = lines
         uo_net = net
+        shift_s = {}
         if unpin_ends:
             uo_lines = list(lines)
-            shift_s = {}
             tail_m = 150.0
             for ln_idx, u0, u1 in unpin_ends:
                 pts_u = np.asarray(uo_lines[ln_idx], f64)[:, :2]
@@ -6468,7 +6468,18 @@ class _Planner:
                     shift_s[ln_idx] = add0
             if shift_s:
                 uo_net = [tuple([r[0], r[1] + shift_s.get(int(r[0]), 0.0)] + list(r[2:])) for r in uo_net]
-        offsets = underpass_offsets(uo_lines, uo_net, queries)
+        req_max_d = max(
+            UNDER_MAX_DROP_M,
+            max((float(r[2]) for r in requirements), default=0.0),
+            max((float(r[2]) for r in steep_requirements), default=0.0),
+        )
+        max_drop_arg = req_max_d if req_max_d > UNDER_MAX_DROP_M + 1e-6 else None
+        offsets = underpass_offsets(uo_lines, uo_net, queries, max_drop=max_drop_arg)
+        if steep_requirements:
+            s_net = [(i_s, sc_s + shift_s.get(int(i_s), 0.0), d_s) for i_s, sc_s, d_s in steep_requirements]
+            s_offs = underpass_offsets(uo_lines, s_net, queries, grade=UNDER_MAX_GRADE, max_drop=max_drop_arg)
+            for k_s in range(len(offsets)):
+                offsets[k_s] = np.minimum(offsets[k_s], s_offs[k_s])
         base_offsets = None
         if base_requirements is not None and len(at_grade_pins):
             if base_requirements:
@@ -7073,7 +7084,7 @@ class _Planner:
         for f_p, p_p in plans:
             if f_p not in plan_rh:
                 plan_rh[f_p] = float(getattr(p_p, "road_half", None) or p_p.half)
-        cands, cand_meta, dead_end_cands = [], [], []
+        cands, cand_meta, cand_is_cross, dead_end_cands = [], [], [], []
         seen_bi_i = {}
         under_sq = float(UNDER_NODE_M) * float(UNDER_NODE_M)
         gcell = max(float(UNDER_NODE_M), 1.0)
@@ -7153,6 +7164,7 @@ class _Planner:
                     continue
                 cands.append((i, s_on_line, 0.0))
                 cand_meta.append((comp_of[bi], bi, float(arc_b), pt))
+                cand_is_cross.append(True)
                 seen_bi_i.setdefault((bi, i), []).append(s_on_line)
             if L_ln < 2.0 or not b_segs:
                 continue
@@ -7204,6 +7216,7 @@ class _Planner:
                     c_idx_new = len(cands)
                     cands.append((i, float(s_ln_sub[oi]), 0.0))
                     cand_meta.append((comp_of[bi], bi, float(s_b_pts[oi]), pt_o))
+                    cand_is_cross.append(False)
                     if not prev_ss and float(d_b[oi]) > float(b_hw):
                         tb_o = _polyline_dir_at(np.asarray(blines[bi], f64)[:, :2], np.asarray(sb_arr, f64), float(s_b_pts[oi]))
                         tl_o = _polyline_dir_at(xy, s, float(s_ln_sub[oi]))
@@ -7286,6 +7299,7 @@ class _Planner:
             if drop_ov:
                 cands = [c for ci_k, c in enumerate(cands) if ci_k not in drop_ov]
                 cand_meta = [m for ci_k, m in enumerate(cand_meta) if ci_k not in drop_ov]
+                cand_is_cross = [ic for ci_k, ic in enumerate(cand_is_cross) if ci_k not in drop_ov]
         if not cands:
             return bool(_resolve_dead_ends() or dipped_portals)
         span_in = self._span_interior_flags(cands, cand_meta, lines, gids, ground, blines, uniq, edges, deg,
@@ -7381,7 +7395,17 @@ class _Planner:
             # over it (its ends' heights and DECK_MAX_GRADE: a road climbing past a low deck on a slope is a junction
             # beside it), and for every sample of that road's crossing alike: a crossing half dug is a pit.
             grp_ok = {}
+            grp_has_cross = {}
+            for idx_c, _bi, _arc_b, _pt in items:
+                if cand_is_cross[idx_c]:
+                    grp_has_cross[int(cands[idx_c][0])] = True
             for idx_c, bi, arc_b, _pt in items:
+                g_k = int(cands[idx_c][0])
+                # Let true centerline crossings decide span-interior membership (both abutment clearance and
+                # reachable-deck height) so skewed 4 m footprint-overlap shoulder samples near the abutment
+                # never poison a mid-span crossing or emit false at-grade pins.
+                if grp_has_cross.get(g_k) and not cand_is_cross[idx_c]:
+                    continue
                 a_e, b_e, sb_e = edges[bi]
                 L_b = float(sb_e[-1])
                 cap_x = min(
@@ -7389,7 +7413,6 @@ class _Planner:
                     (cap_node[b_e] + roadsmod.DECK_MAX_GRADE * (L_b - arc_b)) if deg[b_e] <= 2 else np.inf,
                 )
                 ok_x = bool(span_in[idx_c]) and (not math.isfinite(cap_x) or float(zc[idx_c]) <= cap_x + UNDER_SPAN_ABOVE_M)
-                g_k = int(cands[idx_c][0])
                 grp_ok[g_k] = grp_ok.get(g_k, True) and ok_x
             for idx_c, _bi, _arc_b, _pt in items:
                 span_in[idx_c] = grp_ok[int(cands[idx_c][0])]
@@ -7734,7 +7757,10 @@ class _Planner:
                                 float(roadsmod.signed_road_clear(sign_req, depth_c)))
                             if sign_req is not None else (depth_c + roadsmod.MIN_BRIDGE_HEADROOM_M + 0.80))
                 req_top = z_deck - (need_clr + bank_r + ROAD_LIFT)
-                target = max(req_top, z_road - UNDER_MAX_DROP_M)
+                # Allow up to +1.5 m beyond UNDER_MAX_DROP_M when the un-dipped ground sits slightly above a
+                # non-raised deck so full MIN_BRIDGE_HEADROOM_M (6.0 m) is still achievable instead of stopping at ~5.7 m.
+                solved_max_drop = UNDER_MAX_DROP_M + 1.5
+                target = max(req_top, z_road - solved_max_drop)
                 if UNDER_SEA_ON and z_road >= floor:
                     target = max(target, floor)
                 if (z_road - target) > drop_base + 0.05:
@@ -7806,9 +7832,11 @@ class _Planner:
                 unpin_ends.append((i_ln, u0, u1))
         kept_new = []
         kept_tag = []
+        steep_new = []
+        steep_tag = []
         span_fail = set()
         if new_reqs:
-            # Only admit newly unlocked B5 dips when their intersection-pinned ramp actually achieves >= 5.5 m headroom.
+            # Only admit newly unlocked dips when their intersection-pinned ramp actually achieves >= 5.5 m headroom.
             probe_lines = list(lines)
             probe_shift = {}
             for ln_idx, u0, u1 in unpin_ends:
@@ -7833,7 +7861,10 @@ class _Planner:
                 for i_r, sc_r, d_r in cand_all
             ]
             probe_q = [(int(r[0]), np.asarray(r[3], f64).reshape(1, 2)) for r in new_reqs]
-            probe_off = underpass_offsets(probe_lines, probe_net, probe_q)
+            probe_max_d = max(UNDER_MAX_DROP_M, max((float(r[2]) for r in cand_all), default=0.0))
+            probe_md_arg = probe_max_d if probe_max_d > UNDER_MAX_DROP_M + 1e-6 else None
+            probe_off = underpass_offsets(probe_lines, probe_net, probe_q, max_drop=probe_md_arg)
+            probe_off_steep = None
             built_nbrs = []
             for f_o, p_o in plans:
                 if len(p_o.xy) >= 2 and int(getattr(p_o, "rank", GRADE_RANK_NONE)) >= GRADE_RANK_BUILT:
@@ -7850,7 +7881,7 @@ class _Planner:
                     ))
             for k_r, ((i_r, sc_r, d_r, pt_r, z_sof_r, z_rd_r), off_r) in enumerate(zip(new_reqs, probe_off)):
                 tag_r = new_span[k_r]
-                ach_drop = max(0.0, -float(off_r[0])) if len(off_r) else 0.0
+                pin_scale = 1.0
                 if at_grade_pins:
                     near_p = [
                         float(dnp.hypot(float(pt_r[0]) - px_g, float(pt_r[1]) - py_g))
@@ -7858,12 +7889,31 @@ class _Planner:
                         if abs(z_rd_r - pz_g) <= 2.0
                     ]
                     if near_p:
-                        ach_drop *= float(np.clip((min(near_p) - 6.0) / 14.0, 0.0, 1.0))
+                        pin_scale = float(np.clip((min(near_p) - 6.0) / 14.0, 0.0, 1.0))
+                ach_drop = (max(0.0, -float(off_r[0])) if len(off_r) else 0.0) * pin_scale
+                use_steep = False
                 if (z_sof_r - (z_rd_r + ROAD_LIFT)) + ach_drop < 5.5:
                     if not (roadsmod.ROAD_SIGNED_ON and limits and roadsmod.road_sign_at(limits, pt_r) is not None):
-                        if tag_r is not None:
-                            span_fail.add(tag_r)
-                        continue
+                        # Joined underpasses run at half-grade (3% at UNDER_GRADE=0.06, ~419 m run), so loose ends or
+                        # abutments hundreds of meters away can choke them below headroom. Retry at UNDER_MAX_GRADE
+                        # (5% peak joined ramp slope) before rejecting the underpass.
+                        if UNDER_MAX_GRADE > UNDER_GRADE + 1e-6 and pin_scale > 0.0:
+                            if probe_off_steep is None:
+                                steep_probe_net = [
+                                    (i_s, sc_s + probe_shift.get(int(i_s), 0.0), d_s)
+                                    for i_s, sc_s, d_s in cand_all
+                                ]
+                                probe_off_steep = underpass_offsets(probe_lines, steep_probe_net, probe_q,
+                                                                    grade=UNDER_MAX_GRADE, max_drop=probe_md_arg)
+                            off_s = probe_off_steep[k_r]
+                            ach_s = (max(0.0, -float(off_s[0])) if len(off_s) else 0.0) * pin_scale
+                            if (z_sof_r - (z_rd_r + ROAD_LIFT)) + ach_s >= 5.5:
+                                ach_drop = ach_s
+                                use_steep = True
+                        if not use_steep:
+                            if tag_r is not None:
+                                span_fail.add(tag_r)
+                            continue
                 fid_r = gids[int(i_r)][0]
                 z_dipped = z_rd_r - ach_drop
                 buried_by_nbr = False
@@ -7886,8 +7936,12 @@ class _Planner:
                     if tag_r is not None:
                         span_fail.add(tag_r)
                     continue
-                kept_new.append((i_r, sc_r, d_r))
-                kept_tag.append(tag_r)
+                if use_steep:
+                    steep_new.append((i_r, sc_r, d_r))
+                    steep_tag.append(tag_r)
+                else:
+                    kept_new.append((i_r, sc_r, d_r))
+                    kept_tag.append(tag_r)
                 if roadsmod.ROAD_SIGNED_ON and limits and roadsmod.road_sign_at(limits, pt_r) is not None:
                     bank_r_sig = _bank_rise_at(fid_r, pt_r)
                     t_signed = float(z_sof_r) - (roadsmod.MIN_BRIDGE_HEADROOM_M + 0.08 + bank_r_sig + ROAD_LIFT)
@@ -7898,13 +7952,15 @@ class _Planner:
             if span_fail:
                 # (a span-interior crossing is dug whole or not at all: one sample short of its headroom drops them all)
                 kept_new = [kr for kr, tg in zip(kept_new, kept_tag) if tg is None or tg not in span_fail]
+                steep_new = [kr for kr, tg in zip(steep_new, steep_tag) if tg is None or tg not in span_fail]
         requirements = list(base_reqs) + kept_new
+        all_surviving = requirements + steep_new
         res_up = False
-        if requirements:
+        if all_surviving:
             # Recompute unpin_ends strictly for the surviving requirements so rejected new_reqs never unpin dead ends.
             unpin_ends = []
             req_lines = {}
-            for i_ln, sc_r, drop_r in requirements:
+            for i_ln, sc_r, drop_r in all_surviving:
                 req_lines.setdefault(int(i_ln), []).append((float(sc_r), float(drop_r)))
             for i_ln, r_items in req_lines.items():
                 cls_l = str(ground[gids[int(i_ln)]][3])
@@ -7928,7 +7984,8 @@ class _Planner:
             res_up = bool(self._apply_underpass_reqs(key, box, plans, xys, lines, gids, ground, requirements, coarse,
                                                      preserve_rank=False, allow_street_runs=False, unpin_ends=unpin_ends,
                                                      at_grade_pins=at_grade_pins, base_requirements=base_reqs,
-                                                     xs_floor=signed_floors if signed_floors else None))
+                                                     xs_floor=signed_floors if signed_floors else None,
+                                                     steep_requirements=steep_new))
             if res_up and signed_floors:
                 # Propagate signed-underpass end drops smoothly into adjacent junction roads so snap_junctions does not lift them back.
                 signed_fids = {fid_s for item in signed_floors for fid_s in item[2]}
@@ -17616,7 +17673,7 @@ def span_interior_crossing(d_free_ab, sin_x, road_half, cls=None, edge_m=None, d
     return d - float(road_half) / s >= edge
 
 
-def underpass_offsets(lines, requirements, queries=None):
+def underpass_offsets(lines, requirements, queries=None, grade=None, max_drop=None):
     """Smooth underpass dips along joined ground roads, never across space (earthfast.underpass_offsets; after
     wyo-backroads' PR #374): m (<= 0) to add to the roads' heights.
 
@@ -17646,7 +17703,9 @@ def underpass_offsets(lines, requirements, queries=None):
                                           f64).reshape(-1, ncol))
     qxy = np.ascontiguousarray(np.vstack(qs)) if sum(len(q) for q in qs) else np.zeros((0, 2))
     qline = np.repeat(np.array([int(l) for l, _q in queries], np.int64), [len(q) for q in qs])
-    prm = np.array([UNDER_FLAT_M, UNDER_GRADE, UNDER_MAX_GRADE, UNDER_MAX_DROP_M, UNDER_JOINT_FLAT_M,
+    g_eff = UNDER_GRADE if grade is None else float(grade)
+    md_eff = UNDER_MAX_DROP_M if max_drop is None else float(max_drop)
+    prm = np.array([UNDER_FLAT_M, g_eff, UNDER_MAX_GRADE, md_eff, UNDER_JOINT_FLAT_M,
                     UNDER_JOINT_FADE_M, UNDER_NODE_M], f64)
     out = fast._ef.underpass_offsets(xy, starts, req, qxy, qline, prm)
     return np.split(out, np.cumsum([len(q) for q in qs])[:-1])
@@ -17853,6 +17912,12 @@ def ramp_envelope(plans, specs, seeds, held=(), floor=None):
     mid_lo, mid_hi = lo[mid], hi[mid]
     for c, ms in zip(centres, members):
         own = {i for i, _a, _v in ms}
+        z_ms = max(float(np.asarray(plans[j][1].z, np.float64)[vj]) for j, _aj, vj in ms)
+        has_abut = any(
+            bool(plans[j][1].abut[0 if vj == 0 else 1])
+            for j, _aj, vj in ms
+            if vj == 0 or vj == len(xys[j]) - 1
+        )
         inside = ((mid_lo <= (c + RAMP_NODE_M)[None, :] + mid_half).all(axis=1)
                   & (mid_hi >= (c - RAMP_NODE_M)[None, :] - mid_half).all(axis=1))
         for i in mid[inside].tolist():
@@ -17861,6 +17926,13 @@ def ramp_envelope(plans, specs, seeds, held=(), floor=None):
             d = dnp.hypot(*(xys[i] - c).T)
             v = int(np.argmin(d))
             if 0 < v < len(xys[i]) - 1 and d[v] <= RAMP_NODE_M + float(plans[i][1].half):
+                z_iv = float(np.asarray(plans[i][1].z, np.float64)[v])
+                # Never treat a grade-separated underpass (dipped to GRADE_RANK_NONE, or passing beside a
+                # bridge abutment end at a different level) as an at-grade mid-road T-junction.
+                if getattr(plans[i][1], "rank", GRADE_RANK_NONE) == GRADE_RANK_NONE and (z_ms - z_iv) > 1.5:
+                    continue
+                if has_abut and float(d[v]) > RAMP_NODE_M and abs(z_ms - z_iv) > 1.5:
+                    continue
                 ms.append((i, float(arcs[i][v]), v))
     plan_nodes = [[] for _ in range(n)]
     for k, ms in enumerate(members):
