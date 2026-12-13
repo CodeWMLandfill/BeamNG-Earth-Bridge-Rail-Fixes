@@ -6,19 +6,18 @@ Fixes broken bridges, ramps, piers, divided highways, railway crossings, tunnel 
 
 ## Global Feature & Archetype Completion Metrics
 
-Global census snapshot and structural archetype verification across worldwide Overture Maps shards (`128 / 128` shards categorized, `100.0%`, snapshot at `2026-12-13T20:20:00Z`, census DB + Waves 1-12):
+Global census snapshot and structural archetype verification across worldwide Overture Maps shards (`128 / 128` shards categorized, `100.0%`, snapshot at `2026-12-13T20:20:00Z`):
 
 - **Global Shard Coverage:** `128 / 128` shards (`100.0%`) - **8,949,780** structures categorized worldwide
-- **Archetype Elimination Progress:** `905 / 2,615` structural archetypes cleared (`34.61%`: `580` census-eliminated + `325` verified clean across Stratified Waves 1-12; `5,040,500` queued structures covered by cleared archetypes + `1,541,620` directly cell-verified clean)
-- **Representative Benchmarks:** Top-50 Global Bridges `49 / 50` (`98.0%`) clean | Top-30 Scoreboard `28 / 30` (`93.3%`) clean
+- **Archetype Elimination Progress:** `905 / 2,615` structural archetypes cleared (`5,040,500` structures eliminated by archetype, `1,541,620` directly verified clean)
 - **Overall Feature Completion:** `6,582,120 / 8,949,780` (`73.55%`)
 
-| Category | Categorized | Direct Verified Clean | Archetype-Cleared | Archetypes Cleared | Completion % |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Bridges | 5,838,328 | 516,232 | 3,311,653 | 261 / 1,244 | 65.56% |
-| Railways | 1,934,028 | 708,351 | 1,196,357 | 345 / 392 | 98.48% |
-| Tunnels | 1,177,424 | 317,037 | 532,490 | 299 / 979 | 72.15% |
-| **Combined Total** | **8,949,780** | **1,541,620** | **5,040,500** | **905 / 2,615** | **73.55%** |
+| Category | Categorized | Verified Clean | Archetypes Cleared | Completion % |
+| --- | ---: | ---: | ---: | ---: |
+| Bridges | 5,838,328 | 516,232 | 261 / 1,244 | 65.56% |
+| Railways | 1,934,028 | 708,351 | 345 / 392 | 98.48% |
+| Tunnels | 1,177,424 | 317,037 | 299 / 979 | 72.15% |
+| **Combined Total** | **8,949,780** | **1,541,620** | **905 / 2,615** | **73.55%** |
 
 ## Before & After
 
@@ -70,4 +69,4 @@ Press **`Ctrl+Shift+B`** anytime while driving to silently send a quick screensh
 ## Requirements
 
 - **Windows 10 or 11** (`64-bit`) or **Linux** (`x86_64`, native **BeamNG.Earth** `AppImage` / source + native Linux **BeamNG.drive**).
-- **BeamNG.Earth v1.9.1-beta.dev.424** through **v1.10.1-beta** (`direct` full solver mode), **v1.10.1-beta.dev.574** through **v1.10.1-beta.dev.617** (`server_v2` full solver mode across 17 deterministic solver modules), **v1.10.1-beta.dev.661** (`earthfast` `670..685`, `server_v3` full solver mode across 87 deterministic overlay modules), **v1.11.0-beta** through **v1.11.3-beta** (`earthfast` `698..700`, capability-routed `server_v4` full solver mode across 86 deterministic overlay modules), and **dev.728+** (`earthfast` `700` with `admit` + `revisit.scope(local=...)`, `server_v5` full solver mode across 96 deterministic overlay modules), with automatic forward-compatible client & reporter fallback for intermediate (`dev.567`, `dev.650`) and newer `dev.*` builds (older pre-`dev.424` builds are skipped safely with a clear notice).
+- **BeamNG.Earth v1.9.1-beta.dev.424** through **v1.11.3-beta** and **dev.728+**, with automatic compatibility fallback for newer preview builds (older pre-`dev.424` builds are skipped safely with a clear notice).
