@@ -416,29 +416,32 @@ def _make_node(frame, load, ground, ix, iy):
     cx, cy = ix * NODE_M, iy * NODE_M
     box = (cx - NODE_M, cy - NODE_M, cx + NODE_M, cy + NODE_M)
     reach = MARGIN_M
-    cells = [load(k) for k in railways.cells_near(frame, box, reach)]
-    tunnels = railways.road_underpasses(frame, cells, box, reach)     # (parts' own: asked once)
-    part_levels = {}
-    rails = [r for r in railways.parts(frame, cells, box, reach=reach, clip=True,
-                                       underpasses=tunnels, levels=part_levels) if r[1] != "tram"]
-    out = {}
-    if rails:
-        tunnels = tunnels + railways.coarse_underpasses(frame, cells, box, rails, reach)
-        xy, off = _flat(rails)
-        ctx = railways._bridge_context(frame, cells, box, reach, rails, ground, levels=part_levels)
-        z = np.concatenate([np.asarray(zb, np.float64).ravel()
-                            for zb, _zg in railways.profile(rails, ground, tunnels,
-                                                            levels=part_levels, context=ctx)])
-        if SMOOTH_ON:
-            z = _smooth_flat(xy, off, z, np.array([kind == "ground" for _f, _c, kind, _xy in rails], bool))
-        inner = (box[0] - reach + 3 * railways.STEP_M, box[1] - reach + 3 * railways.STEP_M,
-                 box[2] + reach - 3 * railways.STEP_M, box[3] + reach - 3 * railways.STEP_M)
-        if JOIN_ON:
-            z = _join_flat(rails, xy, off, z, inner)
-        fast.require(492, "rail_node_pack")
-        groups = {}
-        group = np.array([groups.setdefault((fid, kind), len(groups)) for fid, _c, kind, _pxy in rails], np.int64)
-        return groups, fast._ef.rail_node_pack(_cm(xy), np.ascontiguousarray(z, np.float64), off, group, len(groups))
+    with railways._suspend_tile_scope():
+        cells = [load(k) for k in railways.cells_near(frame, box, reach)]
+        tunnels = railways.road_underpasses(frame, cells, box, reach)     # (parts' own: asked once)
+        part_levels = {}
+        rails = [r for r in railways.parts(frame, cells, box, reach=reach, clip=True,
+                                           underpasses=tunnels, levels=part_levels) if r[1] != "tram"]
+        if rails:
+            tunnels = tunnels + railways.coarse_underpasses(
+                frame, cells, box, rails, reach,
+                ground=None if railways.RAW_ELEV is not None else ground,
+            )
+            xy, off = _flat(rails)
+            ctx = railways._bridge_context(frame, cells, box, reach, rails, ground, levels=part_levels)
+            z = np.concatenate([np.asarray(zb, np.float64).ravel()
+                                for zb, _zg in railways.profile(rails, ground, tunnels,
+                                                                levels=part_levels, context=ctx)])
+            if SMOOTH_ON:
+                z = _smooth_flat(xy, off, z, np.array([kind == "ground" for _f, _c, kind, _xy in rails], bool))
+            inner = (box[0] - reach + 3 * railways.STEP_M, box[1] - reach + 3 * railways.STEP_M,
+                     box[2] + reach - 3 * railways.STEP_M, box[3] + reach - 3 * railways.STEP_M)
+            if JOIN_ON:
+                z = _join_flat(rails, xy, off, z, inner)
+            fast.require(492, "rail_node_pack")
+            groups = {}
+            group = np.array([groups.setdefault((fid, kind), len(groups)) for fid, _c, kind, _pxy in rails], np.int64)
+            return groups, fast._ef.rail_node_pack(_cm(xy), np.ascontiguousarray(z, np.float64), off, group, len(groups))
     return _EMPTY
 
 
@@ -512,8 +515,9 @@ def _parts_at(frame, load, xy):
     """The non-tram rail parts (whole: clip off) within TUNNEL_PROBE_M of point xy, from the map round it."""
     p = TUNNEL_PROBE_M
     box = (float(xy[0]) - p, float(xy[1]) - p, float(xy[0]) + p, float(xy[1]) + p)
-    cells = [load(k) for k in railways.cells_near(frame, box, p)]
-    return [r for r in railways.parts(frame, cells, box, reach=p, clip=False) if r[1] != "tram"]
+    with railways._suspend_tile_scope():
+        cells = [load(k) for k in railways.cells_near(frame, box, p)]
+        return [r for r in railways.parts(frame, cells, box, reach=p, clip=False) if r[1] != "tram"]
 
 
 def _near(a, b):

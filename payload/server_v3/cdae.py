@@ -930,7 +930,7 @@ def inspect_portal_terrain_clearance(tunnel_bores, graded_z, hole_mask=None, gri
                         lat_m = float(dp[0] * left[0] + dp[1] * left[1])
                         if abs(lat_m) > half:
                             lat_offs.append(0.5 * lat_m)
-            worst = None
+            probes = []
             for sv in s_vals:
                 px_c = float(np.interp(sv, s_cum, xy[:, 0]))
                 py_c = float(np.interp(sv, s_cum, xy[:, 1]))
@@ -940,15 +940,21 @@ def inspect_portal_terrain_clearance(tunnel_bores, graded_z, hole_mask=None, gri
                     qy = py_c + float(left[1]) * float(loff)
                     if _hole_covers_point(qx, qy, hole_mask, grid_meta):
                         continue
-                    gz_arr = np.asarray(graded_z(np.array([[qx, qy]], dtype=np.float64)), dtype=np.float64).reshape(-1)
-                    if not len(gz_arr) or not np.isfinite(gz_arr[0]):
-                        continue
-                    dz = float(gz_arr[0]) - fz_c
-                    if float(sill_tol_m) < dz <= th + 0.75:
-                        if dz >= th - 0.05 and _quad_clears_roof(qx, qy, px_c, py_c, fz_c, dz_ds_in, t_in, th, graded_z, grid_meta):
+                    probes.append((qx, qy, px_c, py_c, fz_c))
+            worst = None
+            if probes:
+                q_arr = np.array([[p[0], p[1]] for p in probes], dtype=np.float64)
+                gz_all = np.asarray(graded_z(q_arr), dtype=np.float64).reshape(-1)
+                if len(gz_all) == len(probes):
+                    for (qx, qy, px_c, py_c, fz_c), gz_v in zip(probes, gz_all.tolist()):
+                        if not np.isfinite(gz_v):
                             continue
-                        if worst is None or dz > worst[0]:
-                            worst = (dz, qx, qy, fz_c)
+                        dz = float(gz_v) - fz_c
+                        if float(sill_tol_m) < dz <= th + 0.75:
+                            if dz >= th - 0.05 and _quad_clears_roof(qx, qy, px_c, py_c, fz_c, dz_ds_in, t_in, th, graded_z, grid_meta):
+                                continue
+                            if worst is None or dz > worst[0]:
+                                worst = (dz, qx, qy, fz_c)
             if worst is not None:
                 dz_w, wx, wy, _wfz = worst
                 findings.append({

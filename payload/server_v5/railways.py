@@ -189,14 +189,15 @@ def cells_near(frame, box, reach=REACH_M):
     return mapcells.cells_for_bbox(float(np.min(lat)), float(np.min(lon)), float(np.max(lat)), float(np.max(lon)))
 
 
-def _flushed(frame, cells, box, rails, prof, ground, tunnels):
+def _flushed(frame, cells, box, rails, prof, ground, tunnels, all_ground_lines=None):
     """prof (profile's [(bed, ground)] per part) with the ground parts' beds brought flush with the roads they cross at
     grade (_flush, as tile_mesh does when it builds the track), for the grader's plans: the terrain is then graded to the
     bed the mesh really has, not to the smoothed ground under a bed that tile_mesh lowers to a road's level (the ballast
     and sleepers sank under the terrain by the road, Kalynivka 2026-11-05)."""
     all_cr = crossings(frame, cells, box, reach=GRADE_REACH_M)
-    cr = (true_crossers([xy for _f, c, kind, xy in rails if kind == "ground" and c != "tram"], all_cr)
-          if TRUE_CROSSERS_ON else all_cr) + list(tunnels)
+    g_lines = (all_ground_lines if all_ground_lines is not None
+               else [xy for _f, c, kind, xy in rails if kind == "ground" and c != "tram"])
+    cr = (true_crossers(g_lines, all_cr) if TRUE_CROSSERS_ON else all_cr) + list(tunnels)
     if not cr:
         return prof
     zc = np.asarray(ground(np.concatenate([ln for ln, _ in cr])), np.float64)
@@ -231,15 +232,28 @@ def _lift_decks_over_graded(frame, rails, zbs, zgs, underpasses, ground, levels=
     pin_h = {nd: float(np.mean(vals)) for nd, vals in pin_z.items()}
     rail_boxes = _rail_boxes(rails)
     crossings_up = []
-    for item in (underpasses or ()):
+    up_list = list(underpasses or ())
+    tun_items = [(it[0], it[1]) for it in up_list if not isinstance(it, _SurfaceUnderpass)]
+    tun_hits = _underpass_hits(rails, tun_items, DECK_HALF_M + STEP_M) if tun_items else []
+    tun_pos = 0
+    for item in up_list:
         line, half = item[0], item[1]
         is_surface = isinstance(item, _SurfaceUnderpass)
         is_tunnel = not is_surface
-        masks = _underpass_masks(rails, line, half, DECK_HALF_M + STEP_M, rail_boxes,
-                                 min_sin=0.0 if is_surface else UNDERPASS_MIN_SIN,
-                                 overlap=is_surface)
-        if any(masks[n].any() for n in decks):
-            crossings_up.append((line, half, masks, is_tunnel))
+        if is_tunnel:
+            hit_map = tun_hits[tun_pos]
+            tun_pos += 1
+            if not any(n in hit_map for n in decks):
+                continue
+            masks = [np.zeros(len(xy), bool) for *_, xy in rails]
+            for n, (idx, _t) in hit_map.items():
+                masks[n][idx] = True
+        else:
+            masks = _underpass_masks(rails, line, half, DECK_HALF_M + STEP_M, rail_boxes,
+                                     min_sin=0.0, overlap=True)
+            if not any(masks[n].any() for n in decks):
+                continue
+        crossings_up.append((line, half, masks, is_tunnel))
     up_samples = []
     for ln, _hw, _masks, is_tunnel in crossings_up:
         if is_tunnel:
@@ -473,52 +487,62 @@ def grade_plans(frame, cells, box, elev, load=None):
     ground._memo_owner = getattr(elev, "__self__", elev)
     pad = GRADE_HALF_M + 15.0
     pbox = (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad)
-    if not any(
-        kind == "ground"
-        and fid not in ungraded
-        and _box_hit((xy[:, 0].min(), xy[:, 1].min(), xy[:, 0].max(), xy[:, 1].max()), pbox)
-        for fid, _c, kind, xy in rails
-    ):
+    g_want = [
+        r for r in rails
+        if r[2] == "ground"
+        and r[0] not in ungraded
+        and _box_hit((r[3][:, 0].min(), r[3][:, 1].min(), r[3][:, 0].max(), r[3][:, 1].max()), pbox)
+    ]
+    if not g_want:
         return []
     out = []
-    tunnels = tunnels + coarse_underpasses(frame, cells, box, rails, GRADE_REACH_M)
-    g_only = [r for r in rails if r[2] == "ground"]
-    if load is not None and g_only:
+    all_ground_lines = [xy for _f, c, kind, xy in rails if kind == "ground" and c != "tram"]
+    if load is not None:
         import railprofile
         if railprofile.ENABLED:
-            if not any(r[1] == "tram" for r in g_only):
-                lat0, lon0 = round(float(getattr(frame, "lat0", 0.0)), 7), round(float(getattr(frame, "lon0", 0.0)), 7)
-                g_beds = railprofile.beds(frame, ("beds-dem", lat0, lon0), load, ground, g_only)
-                if not any(np.isnan(zb).any() for zb in g_beds):
-                    g_prof = [(zb, np.asarray(ground(xy), np.float64)) for (_f, _c, _k, xy), zb in zip(g_only, g_beds)]
-                    if railxing.ENABLED:
-                        g_prof = _flushed(frame, cells, box, g_only, g_prof, ground, tunnels)
-                    for (fid, _c, _k, xy), (zb, _zg) in zip(g_only, g_prof):
-                        if fid not in ungraded and _box_hit(
-                            (xy[:, 0].min(), xy[:, 1].min(), xy[:, 0].max(), xy[:, 1].max()), pbox
-                        ):
-                            out.append((fid, xy, zb))
-                    return out
-            elif any(r[2] != "ground" for r in rails):
-                # Keep ground rails plus only non-ground rails connected to tram components
-                c_edges, e_adj = _rail_edge_graph(rails)
-                tram_idx = [i for i, r in enumerate(rails) if r[1] == "tram"]
-                q_nd = list({c_edges[i][0] for i in tram_idx} | {c_edges[i][1] for i in tram_idx})
-                seen_nd = set(q_nd)
-                keep_idx = {i for i, r in enumerate(rails) if r[2] == "ground"}
-                while q_nd:
-                    u_nd = q_nd.pop()
-                    for nb_nd, e_idx in e_adj[u_nd]:
-                        keep_idx.add(e_idx)
-                        if nb_nd not in seen_nd:
-                            seen_nd.add(nb_nd)
-                            q_nd.append(nb_nd)
-                if len(keep_idx) < len(rails):
-                    rails = [rails[i] for i in sorted(keep_idx)]
+            lat0, lon0 = round(float(getattr(frame, "lat0", 0.0)), 7), round(float(getattr(frame, "lon0", 0.0)), 7)
+            g_non_tram = [r for r in g_want if r[1] != "tram"]
+            g_trams = [r for r in g_want if r[1] == "tram"]
+            g_beds = railprofile.beds(frame, ("beds-dem", lat0, lon0), load, ground, g_non_tram) if g_non_tram else []
+            if not any(np.isnan(zb).any() for zb in g_beds):
+                bed_by_id = {id(r[3]): zb for r, zb in zip(g_non_tram, g_beds)}
+                if g_trams:
+                    tunnels_tr = tunnels + coarse_underpasses(frame, cells, box, rails, GRADE_REACH_M)
+                    want_tram_ids = {id(r[3]) for r in g_trams}
+                    c_edges, e_adj = _rail_edge_graph(rails)
+                    tram_idx = [i for i, r in enumerate(rails) if id(r[3]) in want_tram_ids]
+                    q_nd = list({c_edges[i][0] for i in tram_idx} | {c_edges[i][1] for i in tram_idx})
+                    seen_nd = set(q_nd)
+                    keep_idx = set(tram_idx)
+                    while q_nd:
+                        u_nd = q_nd.pop()
+                        for nb_nd, e_idx in e_adj[u_nd]:
+                            keep_idx.add(e_idx)
+                            if nb_nd not in seen_nd:
+                                seen_nd.add(nb_nd)
+                                q_nd.append(nb_nd)
+                    tr_rails = [rails[i] for i in sorted(keep_idx)]
+                    ctx = _bridge_context(frame, cells, box, GRADE_REACH_M, tr_rails, ground, levels=part_levels)
+                    tr_prof = profile(tr_rails, ground, tunnels_tr, levels=part_levels, context=ctx)
+                    for r, (zb, _zg) in zip(tr_rails, tr_prof):
+                        if id(r[3]) in want_tram_ids:
+                            bed_by_id[id(r[3])] = zb
+                else:
+                    tunnels_tr = (tunnels + coarse_underpasses(frame, cells, box, rails, GRADE_REACH_M)
+                                  if railxing.ENABLED else tunnels)
+                g_prof = [(bed_by_id[id(xy)], np.asarray(ground(xy), np.float64)) for _f, _c, _k, xy in g_want]
+                if railxing.ENABLED:
+                    g_prof = _flushed(frame, cells, box, g_want, g_prof, ground, tunnels_tr,
+                                      all_ground_lines=all_ground_lines)
+                for (fid, _c, _k, xy), (zb, _zg) in zip(g_want, g_prof):
+                    out.append((fid, xy, zb))
+                return out
+    tunnels = tunnels + coarse_underpasses(frame, cells, box, rails, GRADE_REACH_M)
     prof = _beds(frame, rails, ground, tunnels, load, elev, raw=ground,
                  levels=part_levels, cells=cells, box=box, reach=GRADE_REACH_M)
     if railxing.ENABLED:        # (the bed flush with the road at a level crossing: the ground is graded to it, else the
-        prof = _flushed(frame, cells, box, rails, prof, ground, tunnels)     # ballast and sleepers lay under the ground)
+        prof = _flushed(frame, cells, box, rails, prof, ground, tunnels,
+                        all_ground_lines=all_ground_lines)     # ballast and sleepers lay under the ground)
     for (fid, _c, kind, xy), (zb, _zg) in zip(rails, prof):
         if kind != "ground" or fid in ungraded:
             continue
@@ -1527,11 +1551,12 @@ def _point_to_poly_dist(pts, poly):
     return np.sqrt(best2)
 
 
-def _coarse_underpasses_single(frame, cells, box, rails, reach=REACH_M, elev=None, ground=None):
-    bridges = [xy for (_fid, _c, kind, xy) in rails if kind == "bridge" and len(xy) >= 2]
+def _coarse_underpasses_single(frame, cells, box, rails, reach=REACH_M, elev=None, ground=None, _shared=None):
+    bridges = _shared["bridges"] if (_shared is not None and "bridges" in _shared) else [
+        xy for (_fid, _c, kind, xy) in rails if kind == "bridge" and len(xy) >= 2]
     if not bridges:
         return []
-    coarse = _coarse_here(frame, box)
+    coarse = _shared["coarse"] if (_shared is not None and "coarse" in _shared) else _coarse_here(frame, box)
     elev = elev if elev is not None else RAW_ELEV
     if elev is None and ground is not None:
         def elev(la, lo):
@@ -1540,10 +1565,22 @@ def _coarse_underpasses_single(frame, cells, box, rails, reach=REACH_M, elev=Non
         elev._is_enu = True
     if not coarse and not (FLAT_SEP_ON and elev is not None):
         return []
-    cr = [(ln, hw) for ln, hw in crossings(frame, cells, box, reach) if len(ln) >= 2]
+    if _shared is not None and "cr" in _shared:
+        cr = _shared["cr"]
+    else:
+        cr = [(ln, hw) for ln, hw in crossings(frame, cells, box, reach) if len(ln) >= 2]
+        if _shared is not None:
+            _shared["bridges"] = bridges
+            _shared["coarse"] = coarse
+            _shared["cr"] = cr
     if not cr:
         return []
-    b_boxes = np.array([[b[:, 0].min(), b[:, 1].min(), b[:, 0].max(), b[:, 1].max()] for b in bridges])
+    if _shared is not None and "b_boxes" in _shared:
+        b_boxes = _shared["b_boxes"]
+    else:
+        b_boxes = np.array([[b[:, 0].min(), b[:, 1].min(), b[:, 0].max(), b[:, 1].max()] for b in bridges])
+        if _shared is not None:
+            _shared["b_boxes"] = b_boxes
     if coarse:
         out_c = []
         b_segs_c = {}
@@ -1634,110 +1671,199 @@ def _coarse_underpasses_single(frame, cells, box, rails, reach=REACH_M, elev=Non
         return out_c
     ways = [ln for ln, _hw in cr]
     min_clear = max(FLAT_SEP_M, UNDERPASS_CLEAR_M) + (DECK_D - BALLAST_H)
-    hits_by_road = roads._crossings_by(bridges, ways)
-    b_segs = {}
-    out = []
-    for (line, half), hits in zip(cr, hits_by_road):
-        sl = _arc(line)
-        L = float(sl[-1])
-        if L < 1.0:
-            continue
-        spans = []
-        for b_idx, arc_b, pt in hits:
-            sc = float(np.clip(_seg_arc(line, pt), 0.0, L))
-            if not coarse and not flat_rail_crossing(frame, bridges[b_idx], line, sc, elev=elev,
-                                                     min_clear=min_clear, arc_b=float(arc_b)):
+    if _shared is not None and "hits_by_road" in _shared:
+        hits_by_road = _shared["hits_by_road"]
+        b_segs = _shared["b_segs"]
+    else:
+        hits_by_road = roads._crossings_by(bridges, ways)
+        b_segs = {}
+        if _shared is not None:
+            _shared["hits_by_road"] = hits_by_road
+            _shared["b_segs"] = b_segs
+    if _shared is not None and "geom_cands" in _shared:
+        geom_cands = _shared["geom_cands"]
+    else:
+        geom_cands = []
+        for r_idx, ((line, half), hits) in enumerate(zip(cr, hits_by_road)):
+            sl = _arc(line)
+            L = float(sl[-1])
+            if L < 1.0:
                 continue
-            spans.append((max(0.0, sc - COARSE_PIECE_M), min(L, sc + COARSE_PIECE_M)))
-        pad = DECK_HALF_M + half + UNDERPASS_SIDE_M + STEP_M
-        rbox = (float(line[:, 0].min()) - pad, float(line[:, 1].min()) - pad,
-                float(line[:, 0].max()) + pad, float(line[:, 1].max()) + pad)
-        cand_b = np.flatnonzero((b_boxes[:, 2] >= rbox[0]) & (b_boxes[:, 0] <= rbox[2])
-                                & (b_boxes[:, 3] >= rbox[1]) & (b_boxes[:, 1] <= rbox[3]))
-        if len(cand_b):
-            overlap_lim = DECK_HALF_M + half + 0.5
-            lx0 = np.minimum(line[:-1, 0], line[1:, 0])
-            lx1 = np.maximum(line[:-1, 0], line[1:, 0])
-            ly0 = np.minimum(line[:-1, 1], line[1:, 1])
-            ly1 = np.maximum(line[:-1, 1], line[1:, 1])
-            cb = b_boxes[cand_b]
-            seg_hits = (
-                (lx1[:, None] >= cb[None, :, 0] - overlap_lim)
-                & (lx0[:, None] <= cb[None, :, 2] + overlap_lim)
-                & (ly1[:, None] >= cb[None, :, 1] - overlap_lim)
-                & (ly0[:, None] <= cb[None, :, 3] + overlap_lim)
-            ).any(axis=0)
-            hit_bs = cand_b[seg_hits].tolist()
-            if hit_bs:
-                ss_all = np.linspace(0.0, L, max(2, int(np.ceil(L / STEP_M)) + 1))
-                pts_all = np.c_[dnp.interp(ss_all, sl, line[:, 0]), dnp.interp(ss_all, sl, line[:, 1])]
-                pts_x, pts_y = pts_all[:, 0], pts_all[:, 1]
-                for bi_i in hit_bs:
-                    bb = b_boxes[bi_i]
-                    in_b = ((pts_x >= bb[0] - overlap_lim) & (pts_x <= bb[2] + overlap_lim)
-                            & (pts_y >= bb[1] - overlap_lim) & (pts_y <= bb[3] + overlap_lim))
-                    if not in_b.any():
-                        continue
-                    seg_bi = b_segs.get(bi_i)
-                    if seg_bi is None:
-                        seg_bi = b_segs[bi_i] = roads._prep_poly_segs(bridges[bi_i])
-                    dist = roads._nearest_poly_segs(pts_all[in_b], seg_bi, overlap_lim, bb[:2], bb[2:])[0]
-                    sub_over = dist <= overlap_lim
-                    if not sub_over.any():
-                        continue
-                    over = np.zeros(len(pts_all), dtype=bool)
-                    over[in_b] = sub_over
-                    cuts = np.flatnonzero(np.diff(np.concatenate(([False], over, [False]))))
-                    for i0, i1 in zip(cuts[::2], cuts[1::2]):
-                        s0, s1 = float(ss_all[i0]), float(ss_all[i1 - 1])
-                        cand0, cand1 = max(0.0, s0 - COARSE_PIECE_M), min(L, s1 + COARSE_PIECE_M)
-                        if any(a0 <= cand0 and cand1 <= a1 for a0, a1 in spans):
+            hit_items = [
+                (b_idx, float(arc_b), float(np.clip(_seg_arc(line, pt), 0.0, L)))
+                for b_idx, arc_b, pt in hits
+            ]
+            ov_items = []
+            pad = DECK_HALF_M + half + UNDERPASS_SIDE_M + STEP_M
+            rbox = (float(line[:, 0].min()) - pad, float(line[:, 1].min()) - pad,
+                    float(line[:, 0].max()) + pad, float(line[:, 1].max()) + pad)
+            cand_b = np.flatnonzero((b_boxes[:, 2] >= rbox[0]) & (b_boxes[:, 0] <= rbox[2])
+                                    & (b_boxes[:, 3] >= rbox[1]) & (b_boxes[:, 1] <= rbox[3]))
+            if len(cand_b):
+                overlap_lim = DECK_HALF_M + half + 0.5
+                lx0 = np.minimum(line[:-1, 0], line[1:, 0])
+                lx1 = np.maximum(line[:-1, 0], line[1:, 0])
+                ly0 = np.minimum(line[:-1, 1], line[1:, 1])
+                ly1 = np.maximum(line[:-1, 1], line[1:, 1])
+                cb = b_boxes[cand_b]
+                seg_hits = (
+                    (lx1[:, None] >= cb[None, :, 0] - overlap_lim)
+                    & (lx0[:, None] <= cb[None, :, 2] + overlap_lim)
+                    & (ly1[:, None] >= cb[None, :, 1] - overlap_lim)
+                    & (ly0[:, None] <= cb[None, :, 3] + overlap_lim)
+                ).any(axis=0)
+                hit_bs = cand_b[seg_hits].tolist()
+                if hit_bs:
+                    ss_all = np.linspace(0.0, L, max(2, int(np.ceil(L / STEP_M)) + 1))
+                    pts_all = np.c_[dnp.interp(ss_all, sl, line[:, 0]), dnp.interp(ss_all, sl, line[:, 1])]
+                    pts_x, pts_y = pts_all[:, 0], pts_all[:, 1]
+                    for bi_i in hit_bs:
+                        bb = b_boxes[bi_i]
+                        in_b = ((pts_x >= bb[0] - overlap_lim) & (pts_x <= bb[2] + overlap_lim)
+                                & (pts_y >= bb[1] - overlap_lim) & (pts_y <= bb[3] + overlap_lim))
+                        if not in_b.any():
                             continue
-                        if not coarse:
+                        seg_bi = b_segs.get(bi_i)
+                        if seg_bi is None:
+                            seg_bi = b_segs[bi_i] = roads._prep_poly_segs(bridges[bi_i])
+                        dist = roads._nearest_poly_segs(pts_all[in_b], seg_bi, overlap_lim, bb[:2], bb[2:])[0]
+                        sub_over = dist <= overlap_lim
+                        if not sub_over.any():
+                            continue
+                        over = np.zeros(len(pts_all), dtype=bool)
+                        over[in_b] = sub_over
+                        cuts = np.flatnonzero(np.diff(np.concatenate(([False], over, [False]))))
+                        for i0, i1 in zip(cuts[::2], cuts[1::2]):
+                            s0, s1 = float(ss_all[i0]), float(ss_all[i1 - 1])
+                            cand0, cand1 = max(0.0, s0 - COARSE_PIECE_M), min(L, s1 + COARSE_PIECE_M)
                             stations = np.linspace(s0, s1, max(1, int(np.ceil((s1 - s0) / 24.0)) + 1))
                             st_x = dnp.interp(stations, sl, line[:, 0])
                             st_y = dnp.interp(stations, sl, line[:, 1])
-                            ok = False
                             b_cur = bridges[bi_i]
-                            if FLAT_SEP_ON and elev is not None and len(stations) > 1:
-                                a_mat = np.clip(stations[:, None] + np.asarray(FLAT_SAMPLE_M, np.float64)[None, :], 0.0, L)
-                                ns_st, ns_pts = a_mat.shape
-                                st_la, st_lo, _ = frame.enu_to_geodetic(
-                                    dnp.interp(a_mat.ravel(), sl, line[:, 0]),
-                                    dnp.interp(a_mat.ravel(), sl, line[:, 1]), 0.0)
-                                b_la, b_lo, _ = frame.enu_to_geodetic(b_cur[[0, -1], 0], b_cur[[0, -1], 1], 0.0)
-                                try:
-                                    z_all = _elev_enu(
-                                        frame, elev,
-                                        np.concatenate([np.asarray(st_la, np.float64), np.asarray(b_la, np.float64)]),
-                                        np.concatenate([np.asarray(st_lo, np.float64), np.asarray(b_lo, np.float64)]),
-                                    )
-                                except Exception:
-                                    z_all = None
-                                if z_all is not None and len(z_all) == ns_st * ns_pts + 2 and np.all(np.isfinite(z_all)):
-                                    z_st = z_all[:-2].reshape(ns_st, ns_pts)
-                                    zb0, zb1 = float(z_all[-2]), float(z_all[-1])
-                                    db = np.diff(b_cur[:, :2], axis=0)
-                                    Lb = max(float(np.hypot(db[:, 0], db[:, 1]).sum()), 1e-9)
-                                    arc_bs = np.array([float(_seg_arc(b_cur, np.array([float(st_x[k_sc]), float(st_y[k_sc])])))
-                                                       for k_sc in range(ns_st)], np.float64)
-                                    corridors = np.clip(arc_bs[:, None] + np.array([-roads.DECK_CLEAR_REACH_M, roads.DECK_CLEAR_REACH_M]), 0.0, Lb)
-                                    decks_z = np.min(zb0 + (zb1 - zb0) * corridors / Lb, axis=1)
-                                    meds = np.median(z_st, axis=1)
-                                    ok = bool(np.any(decks_z < meds + min_clear))
-                                    if ok:
-                                        spans.append((cand0, cand1))
-                                    continue
-                            for k_sc, sc in enumerate(stations):
-                                pt = np.array([float(st_x[k_sc]), float(st_y[k_sc])])
-                                arc_b = _seg_arc(b_cur, pt)
-                                if flat_rail_crossing(frame, b_cur, line, float(sc), elev=elev,
-                                                      min_clear=min_clear, arc_b=float(arc_b)):
-                                    ok = True
-                                    break
-                            if not ok:
-                                continue
-                        spans.append((cand0, cand1))
+                            arc_bs = np.array(
+                                [float(_seg_arc(b_cur, np.array([float(st_x[k_sc]), float(st_y[k_sc])])))
+                                 for k_sc in range(len(stations))],
+                                np.float64,
+                            )
+                            ov_items.append((bi_i, cand0, cand1, stations, arc_bs))
+            if hit_items or ov_items:
+                geom_cands.append((line, half, sl, L, hit_items, ov_items))
+        if _shared is not None:
+            _shared["geom_cands"] = geom_cands
+    if not geom_cands:
+        return []
+    # Batch all flat_rail_crossing and overlap elevation samples + unique bridge endpoints
+    # into a single _elev_enu() call so dense rail corridors avoid O(N_crossings) DEM calls.
+    sample_offs = np.asarray(FLAT_SAMPLE_M, np.float64)
+    ns_pts = len(sample_offs)
+    b_lens = []
+    for b_cur in bridges:
+        db = np.diff(b_cur[:, :2], axis=0)
+        b_lens.append(max(float(np.hypot(db[:, 0], db[:, 1]).sum()), 1e-9))
+    batch_ok = False
+    z_batch = None
+    b_end_slot = {}
+    hit_slices = {}
+    ov_slices = {}
+    if not coarse and FLAT_SEP_ON and elev is not None:
+        q_chunks = []
+        q_off = 0
+        for g_idx, (line, _half, sl, L, hit_items, ov_items) in enumerate(geom_cands):
+            if hit_items:
+                sc_arr = np.array([sc for _bi, _ab, sc in hit_items], np.float64)
+                a_mat = np.clip(sc_arr[:, None] + sample_offs[None, :], 0.0, L)
+                pts_h = np.c_[dnp.interp(a_mat.ravel(), sl, line[:, 0]),
+                              dnp.interp(a_mat.ravel(), sl, line[:, 1])]
+                q_chunks.append(pts_h)
+                hit_slices[g_idx] = (q_off, len(hit_items))
+                q_off += len(pts_h)
+                for b_idx, _ab, _sc in hit_items:
+                    if b_idx not in b_end_slot:
+                        b_end_slot[b_idx] = q_off
+                        q_chunks.append(bridges[b_idx][[0, -1], :2])
+                        q_off += 2
+            for o_idx, (bi_i, _c0, _c1, stations, _arc_bs) in enumerate(ov_items):
+                a_mat = np.clip(stations[:, None] + sample_offs[None, :], 0.0, L)
+                pts_o = np.c_[dnp.interp(a_mat.ravel(), sl, line[:, 0]),
+                              dnp.interp(a_mat.ravel(), sl, line[:, 1])]
+                q_chunks.append(pts_o)
+                ov_slices[(g_idx, o_idx)] = (q_off, len(stations))
+                q_off += len(pts_o)
+                if bi_i not in b_end_slot:
+                    b_end_slot[bi_i] = q_off
+                    q_chunks.append(bridges[bi_i][[0, -1], :2])
+                    q_off += 2
+        if q_chunks:
+            all_q = np.vstack(q_chunks)
+            all_la, all_lo, _ = frame.enu_to_geodetic(all_q[:, 0], all_q[:, 1], 0.0)
+            try:
+                z_batch = _elev_enu(frame, elev, all_la, all_lo)
+                if len(z_batch) == len(all_q):
+                    batch_ok = True
+            except Exception:
+                z_batch = None
+                batch_ok = False
+    mid_lo = (ns_pts >> 1) - 1
+    mid_hi = ns_pts >> 1
+    even_med = (ns_pts & 1) == 0
+    out = []
+    for g_idx, (line, half, sl, L, hit_items, ov_items) in enumerate(geom_cands):
+        spans = []
+        if hit_items:
+            if batch_ok:
+                h_off, h_cnt = hit_slices[g_idx]
+                z_hm = z_batch[h_off:h_off + h_cnt * ns_pts].reshape(h_cnt, ns_pts)
+                for k_h, (b_idx, arc_b, sc) in enumerate(hit_items):
+                    be = b_end_slot[b_idx]
+                    zb0, zb1 = float(z_batch[be]), float(z_batch[be + 1])
+                    z_row = z_hm[k_h]
+                    if not (np.isfinite(zb0) and np.isfinite(zb1) and np.all(np.isfinite(z_row))):
+                        continue
+                    Lb = b_lens[b_idx]
+                    c0 = min(max(arc_b - roads.DECK_CLEAR_REACH_M, 0.0), Lb)
+                    c1 = min(max(arc_b + roads.DECK_CLEAR_REACH_M, 0.0), Lb)
+                    deck = min(zb0 + (zb1 - zb0) * c0 / Lb, zb0 + (zb1 - zb0) * c1 / Lb)
+                    vals = np.sort(z_row)
+                    med = 0.5 * float(vals[mid_lo] + vals[mid_hi]) if even_med else float(vals[mid_hi])
+                    if deck < med + min_clear:
+                        spans.append((max(0.0, sc - COARSE_PIECE_M), min(L, sc + COARSE_PIECE_M)))
+            else:
+                for b_idx, arc_b, sc in hit_items:
+                    if not coarse and not flat_rail_crossing(frame, bridges[b_idx], line, sc, elev=elev,
+                                                             min_clear=min_clear, arc_b=arc_b):
+                        continue
+                    spans.append((max(0.0, sc - COARSE_PIECE_M), min(L, sc + COARSE_PIECE_M)))
+        for o_idx, (bi_i, cand0, cand1, stations, arc_bs) in enumerate(ov_items):
+            if any(a0 <= cand0 and cand1 <= a1 for a0, a1 in spans):
+                continue
+            if not coarse:
+                ok = False
+                if batch_ok:
+                    o_off, ns_st = ov_slices[(g_idx, o_idx)]
+                    be = b_end_slot[bi_i]
+                    zb0, zb1 = float(z_batch[be]), float(z_batch[be + 1])
+                    z_st = z_batch[o_off:o_off + ns_st * ns_pts].reshape(ns_st, ns_pts)
+                    if np.isfinite(zb0) and np.isfinite(zb1):
+                        Lb = b_lens[bi_i]
+                        fin_row = np.all(np.isfinite(z_st), axis=1)
+                        if fin_row.any():
+                            z_f = np.sort(z_st[fin_row], axis=1)
+                            meds = (0.5 * (z_f[:, mid_lo] + z_f[:, mid_hi]) if even_med else z_f[:, mid_hi])
+                            ab_f = arc_bs[fin_row]
+                            c0 = np.clip(ab_f - roads.DECK_CLEAR_REACH_M, 0.0, Lb)
+                            c1 = np.clip(ab_f + roads.DECK_CLEAR_REACH_M, 0.0, Lb)
+                            decks_z = np.minimum(zb0 + (zb1 - zb0) * c0 / Lb, zb0 + (zb1 - zb0) * c1 / Lb)
+                            ok = bool(np.any(decks_z < meds + min_clear))
+                else:
+                    b_cur = bridges[bi_i]
+                    for k_sc, sc in enumerate(stations):
+                        if flat_rail_crossing(frame, b_cur, line, float(sc), elev=elev,
+                                              min_clear=min_clear, arc_b=float(arc_bs[k_sc])):
+                            ok = True
+                            break
+                if not ok:
+                    continue
+            spans.append((cand0, cand1))
         if not spans:
             continue
         spans.sort()
@@ -1764,11 +1890,12 @@ def coarse_underpasses(frame, cells, box, rails, reach=REACH_M, elev=None, groun
         b_elev = getattr(_TILE_TLS, "bed_elev", None)
         f_gnd = getattr(_TILE_TLS, "far_ground", None) or getattr(_TILE_TLS, "graded_ground", None)
         g_gnd = getattr(_TILE_TLS, "graded_ground", None)
-        cu = _coarse_underpasses_single(frame, cells, box, rails, reach=reach, elev=b_elev, ground=f_gnd)
+        shared = {}
+        cu = _coarse_underpasses_single(frame, cells, box, rails, reach=reach, elev=b_elev, ground=f_gnd, _shared=shared)
         if b_elev is not None and g_gnd is not None:
             seen_cu = {(round(float(it[0][0, 0]), 1), round(float(it[0][0, 1]), 1),
                         round(float(it[0][-1, 0]), 1), round(float(it[0][-1, 1]), 1)) for it in cu if len(it[0])}
-            for it in _coarse_underpasses_single(frame, cells, box, rails, reach=reach, elev=None, ground=g_gnd):
+            for it in _coarse_underpasses_single(frame, cells, box, rails, reach=reach, elev=None, ground=g_gnd, _shared=shared):
                 if len(it[0]):
                     ck = (round(float(it[0][0, 0]), 1), round(float(it[0][0, 1]), 1),
                           round(float(it[0][-1, 0]), 1), round(float(it[0][-1, 1]), 1))
@@ -3520,15 +3647,27 @@ def profile(rails, ground, underpasses=(), levels=None, context=None):
         zb.append(bed_heights(lifted))
     boxes = _rail_boxes(rails) if underpasses else None
     crossings_up = []
+    tun_items = [(it[0], it[1]) for it in underpasses if not isinstance(it, _SurfaceUnderpass)]
+    tun_hits = _underpass_hits(rails, tun_items, DECK_HALF_M + STEP_M) if tun_items else []
+    tun_pos = 0
     for item in underpasses:
         line, half = item[0], item[1]
         is_surface = isinstance(item, _SurfaceUnderpass)
         is_tunnel = not is_surface
-        masks = _underpass_masks(rails, line, half, DECK_HALF_M + STEP_M, boxes,
-                                 min_sin=0.0 if is_surface else UNDERPASS_MIN_SIN,
-                                 overlap=is_surface)
-        if any(m.any() for m in masks):
-            crossings_up.append((line, half, masks, is_tunnel))
+        if is_tunnel:
+            hit_map = tun_hits[tun_pos]
+            tun_pos += 1
+            if not hit_map:
+                continue
+            masks = [np.zeros(len(xy), bool) for *_, xy in rails]
+            for n, (idx, _t) in hit_map.items():
+                masks[n][idx] = True
+        else:
+            masks = _underpass_masks(rails, line, half, DECK_HALF_M + STEP_M, boxes,
+                                     min_sin=0.0, overlap=True)
+            if not any(m.any() for m in masks):
+                continue
+        crossings_up.append((line, half, masks, is_tunnel))
     up_samples = []
     for ln, _hw, _masks, is_tunnel in crossings_up:
         if is_tunnel:
@@ -4753,6 +4892,27 @@ class _TileScopeCtx:
 
 def _tile_scope(frame, cells, box, exs, graded, far_ground, mixed_ground, load, bed_elev, sign_style):
     return _TileScopeCtx(frame, cells, box, exs, graded, far_ground, mixed_ground, load, bed_elev, sign_style)
+
+
+class _SuspendTileScopeCtx:
+    """Temporarily clears tile-local _TILE_TLS state inside anchor-pure railprofile node/tunnel builds."""
+
+    def __init__(self):
+        self.prev = None
+
+    def __enter__(self):
+        self.prev = dict(_TILE_TLS.__dict__)
+        _TILE_TLS.__dict__.clear()
+        return self
+
+    def __exit__(self, *_exc):
+        _TILE_TLS.__dict__.clear()
+        if self.prev:
+            _TILE_TLS.__dict__.update(self.prev)
+
+
+def _suspend_tile_scope():
+    return _SuspendTileScopeCtx()
 
 
 def _post_trim_motorway_mesh(mesh_tuple, box, mw_crossers, ground):

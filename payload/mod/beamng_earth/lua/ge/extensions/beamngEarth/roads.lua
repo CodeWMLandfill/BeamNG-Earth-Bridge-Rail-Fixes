@@ -2430,9 +2430,14 @@ function M.update(gov, currentAnchor, player, view, a, dtSim, dtReal)
     if staged and not t then                                -- (its tile is gone: the swap cannot be whole)
       swapState.failed = 'the tile of a staged ' .. tostring(q.what) .. ' is gone'
     end
+    local deferDeckCol = false
     if t and q.what ~= 'road' and not q.renderOnly and not staged and playerIn(t.colliders[q.what], q.what, t) then
-      held[#held + 1] = q           -- the car is on it: made once the car is clear (playerIn)
-      t = nil
+      if t.geo and q.what == 'deck' and not q.colDeferred then
+        deferDeckCol = true
+      else
+        held[#held + 1] = q           -- the car is on it: made once the car is clear (playerIn)
+        t = nil
+      end
     end
     -- (BEHIND: a collider whose tile fell behind the moving car while it waited: parked again, not made only to go)
     if t and q.what ~= 'road' and q.what ~= 'wire' and q.what ~= 'deck' and not q.renderOnly and not staged and M.behindDir()

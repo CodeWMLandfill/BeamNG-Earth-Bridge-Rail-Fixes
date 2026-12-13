@@ -837,6 +837,12 @@ COLLISION_BOXES = {
     G_BIN: (1.1, ((-0.264, -0.264, -0.003, 0.264, 0.264, 1.111),)),
     # the pedestrian lamp (si_lampost's Colmesh, 3.48 m; worldprops.PED_LAMP)
     "streetlight_pedestrian": (3.48, ((-0.42, -0.42, -0.05, 0.42, 0.42, 3.48),)),
+    # Tall mapped street lamps (worldprops / MAPPED_LAMP_HEADS): full mast + luminaire/arm colliders
+    "streetlight_high_mast": (18.03, ((-0.35, -0.35, -0.10, 0.35, 0.35, 18.03),)),
+    "streetlight_straight_mast": (12.25, ((-0.25, -0.25, -0.10, 0.25, 0.25, 11.40),
+                                          (-0.35, -0.75, 11.40, 0.35, 0.25, 12.25))),
+    "streetlight_double_arm": (13.76, ((-0.28, -0.28, -0.10, 0.28, 0.28, 12.10),
+                                       (-5.10, -0.28, 12.10, 5.10, 0.28, 13.76))),
     "pylon": (35.8, ((-3.893, -4.152, -5.873, 3.893, 4.152, 29.818),)),
     # West Coast USA's tower crane (areaprops.G_TC, s_crane_tower, 38.98 m: read from its LODs 2026-11-16): the 3.6 m
     # lattice mast, then the jib and counter-jib turned with it (a crane on a construction site under the A7's
@@ -1320,7 +1326,7 @@ def _wire_sample_xyz(arr, step=0.5):
             np.ascontiguousarray(all_pts[:, 2]))
 
 
-_DECK_POLE_GROUPS = _POLE_GROUPS | {"pylon"}
+_DECK_POLE_GROUPS = _POLE_GROUPS | {"pylon", "catmast", "catpost", "catmast_eu", "catpost_eu", "turbine"}
 
 
 def _deck_probe_arrays(rows, expand_boxes=True):
@@ -1339,6 +1345,11 @@ def _deck_probe_arrays(rows, expand_boxes=True):
         owners.append(idx)
         is_pole.append(pole)
         shape = COLLISION_BOXES.get(q[0]) if expand_boxes else None
+        if shape is None and expand_boxes and group == G_STREET_TREE:
+            # Street trees have no road-clearance box, but their trunk/canopy perimeter
+            # beside a bridge edge can penetrate the deck slab.
+            th = h if h > 0.1 else 1.0
+            shape = (th, ((-0.85, -0.85, 0.0, 0.85, 0.85, th),))
         if shape is None:
             continue
         scale = max(0.3, min(2.5, h / shape[0]))
@@ -1438,14 +1449,27 @@ def under_decks(rows, decks, wires=None):
         if (gone or cut.any()) and pts:
             ends = [[p[k, 0], p[k, 1]] if len(p) else [np.inf, np.inf] for p in pts for k in (0, -1)]
             at = wire_cull(ends, cut, gone)
+        wire_groups = {}
+        for pts_d, half_d, depth_d, explicit_d in norm:
+            below_d = max(float(DECK_WIRE_M), float(depth_d) + 0.15) if explicit_d else float(DECK_WIRE_M)
+            wire_groups.setdefault(round(below_d, 3), []).append((pts_d, half_d, below_d))
+        if len(wire_groups) == 1 and next(iter(wire_groups)) == round(float(DECK_WIRE_M), 3):
+            wire_levels = [(levels, float(DECK_WIRE_M))]
+        else:
+            wire_levels = []
+            for items_w in wire_groups.values():
+                sub_w = _deck_levels([(pts_d, half_d) for pts_d, half_d, _b in items_w])
+                if sub_w is not None:
+                    wire_levels.append((sub_w, float(items_w[0][2])))
         keep = []
         for n_, (entry, w) in enumerate(zip(wires, pts)):
             if w.ndim != 2 or w.shape[1] < 3 or not len(w):
                 keep.append(entry)
                 continue
             xs, ys, zs = _wire_sample_xyz(w)
-            if not levels.wire_hit(xs, ys, zs, float(DECK_WIRE_M), float(DECK_HEADROOM_M)) \
-                    and not (len(w) and (at[2 * n_] or at[2 * n_ + 1])):
+            hit_w = any(sub_w.wire_hit(xs, ys, zs, below_d, float(DECK_HEADROOM_M))
+                        for sub_w, below_d in wire_levels)
+            if not hit_w and not (len(w) and (at[2 * n_] or at[2 * n_ + 1])):
                 keep.append(entry)
         wires[:] = keep
     return out

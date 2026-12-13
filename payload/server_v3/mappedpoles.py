@@ -162,7 +162,7 @@ def _french_kit(pole_profile):
     return franceroads.ON and poleprofiles.kit_enabled(pole_profile)
 
 
-def place(frame, box, layers, elev, props, wires, pole_profile, urban_fn=None, everywhere=False, clearance=None):
+def place(frame, box, layers, elev, props, wires, pole_profile, urban_fn=None, everywhere=False, clearance=None, decks=()):
     """Append mapped rural FR props and wires in the existing furniture formats.
 
     Points retain their mapped side and coordinates. Missing mapping is unknown,
@@ -281,6 +281,25 @@ def place(frame, box, layers, elev, props, wires, pole_profile, urban_fn=None, e
     poles, rows_of = {}, {}
     bands = getattr(elev, "content_bands", None)
     local_rows, local_wires, context = [], [], []
+    import powerlines
+    deck_bank = powerlines._clearance_decks(clearance)
+
+    def _filter_deck_wires(wire_list):
+        if deck_bank is None or not wire_list:
+            return wire_list
+        da, db, dhalf, dbot = deck_bank
+        arrs = [np.asarray(w[0] if isinstance(w, tuple) else w, np.float64) for w in wire_list]
+        valid = [i for i, a in enumerate(arrs) if a.ndim == 2 and a.shape[1] >= 3 and len(a) >= 2]
+        if not valid:
+            return wire_list
+        wp = np.ascontiguousarray(np.vstack([arrs[i][:, :3] for i in valid]), np.float64)
+        wo = np.cumsum([0] + [len(arrs[i]) for i in valid], dtype=np.int64)
+        hit_spans, _ = powerlines._span_deck_hits(wp, wo, da, db, dhalf, dbot)
+        if not hit_spans.any():
+            return wire_list
+        drop = {valid[j] for j in np.flatnonzero(hit_spans).tolist()}
+        return [w for i, w in enumerate(wire_list) if i not in drop]
+
     def _elev_xy(ex, ny):
         la_s, lo_s, _ = frame.enu_to_geodetic(np.array([float(ex)]), np.array([float(ny)]), 0.0)
         zs = np.asarray(elev(la_s, lo_s), float)
@@ -330,8 +349,15 @@ def place(frame, box, layers, elev, props, wires, pole_profile, urban_fn=None, e
             context.extend(span)
         if owned:
             local_wires.extend(span)
+    if deck_bank is not None:
+        if local_wires:
+            local_wires = _filter_deck_wires(local_wires)
+        if context:
+            context = _filter_deck_wires(context)
     if bands is not None:
         bands.clear_wires(local_rows, local_wires, context)
+    if decks and (local_rows or local_wires):
+        local_rows = furniture.under_decks(local_rows, decks, wires=local_wires)
     props.extend(local_rows)
     wires.extend(local_wires)
 
@@ -342,17 +368,17 @@ def _layers(md, frame, tx, ty, margin=MARGIN_M):
             for k in roads.cells_of_tile(frame, tx, ty, margin=margin)]
 
 
-def tile_poles(frame, tx, ty, md, elev, props, wires, pole_profile, urban_fn=None, clearance=None):
+def tile_poles(frame, tx, ty, md, elev, props, wires, pole_profile, urban_fn=None, clearance=None, decks=()):
     if md is None or not (EVERYWHERE or _french_kit(pole_profile)):
         return
     import roads
     layers = _layers(md, frame, tx, ty, EVERYWHERE_MAX_SPAN_M + 5. if EVERYWHERE else MARGIN_M)
     if _french_kit(pole_profile):
         place(frame, roads.tile_bbox(tx, ty), layers, elev, props, wires, pole_profile, urban_fn,
-              clearance=clearance)
+              clearance=clearance, decks=decks)
     if EVERYWHERE:
         place(frame, roads.tile_bbox(tx, ty), layers, elev, props, wires, pole_profile, everywhere=True,
-              clearance=clearance)
+              clearance=clearance, decks=decks)
 
 
 def road_points(md, frame, tx, ty, pole_profile=None):

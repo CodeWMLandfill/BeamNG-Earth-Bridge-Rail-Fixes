@@ -30,8 +30,8 @@ import uuid
 import zipfile
 import zlib
 
-VERSION = "0.6.17"
-MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_6_17"
+VERSION = "0.7.0"
+MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_7_0"
 MARKER_PREFIX = "EARTH_BRIDGE_RAIL_FIXES_"
 TAG = "earthBridgeRailFixes"
 MAX_SOLVER_FAST_VERSION = 305
@@ -40,7 +40,7 @@ MAX_V2_SOLVER_FAST_VERSION = 640
 MIN_V3_SOLVER_FAST_VERSION = 670
 MAX_V3_SOLVER_FAST_VERSION = 685
 MIN_V4_SOLVER_FAST_VERSION = 698
-MAX_V4_SOLVER_FAST_VERSION = 699
+MAX_V4_SOLVER_FAST_VERSION = 700
 MIN_V5_SOLVER_FAST_VERSION = 700
 MAX_V5_SOLVER_FAST_VERSION = 700
 TIER_FULL_SOLVER = "full_solver"
@@ -88,111 +88,102 @@ V2_FULL_OVERLAY_MODULES = (
     "tunnellids",
 )
 V3_FULL_OVERLAY_MODULES = (
-    "blockworker",
-    "bridgetypes",
-    "buildings",
-    "carriageways",
-    "cdae",
-    "dem",
-    "fences",
-    "footbridges",
-    "furniture",
-    "gradesep",
-    "grading",
-    "guardrails",
-    "islands",
-    "mapcells",
-    "mapdata",
-    "mappedpoles",
-    "medians",
-    "plancache",
-    "portals",
-    "railprofile",
-    "rails",
-    "railways",
-    "riverlines",
-    "roadmesh",
-    "roads",
-    "roadsurf3",
-    "roadsurf3_decks",
-    "seatiles",
-    "sidewalks",
-    "surface",
-    "tunnellids",
-    "tunnelrec",
+    "airportgrade", "areaprops", "blockworker", "bridgetypes",
+    "buildings", "busfurniture", "busstationmesh", "busstationpark",
+    "busstationsign", "busyard", "cablebarriers", "carriageways",
+    "catenary", "cdae", "citysigns", "delineators",
+    "dem", "designs", "directionsigns", "dirsigns",
+    "droprails", "euguardrails", "evchargers", "exitsigns",
+    "fences", "footbridges", "frgore", "frstreets",
+    "furniture", "golf", "gradesep", "grading",
+    "guardrails", "industry", "islands", "kantstolpar",
+    "mapcells", "mapdata", "mappedpoles", "medianbarriers",
+    "medians", "milemarkers", "oilwells", "parking",
+    "picnic", "plancache", "plazas", "portals",
+    "powerlines", "radars", "railbridges", "railcrossings",
+    "railprofile", "rails", "railstationmesh", "railstationprops",
+    "railstationsign", "railunderpass", "railways", "railxing",
+    "regionalmarkers", "regionaltraffic", "riverlines", "roadmesh",
+    "roadphones", "roads", "roadsigns", "roadsurf3",
+    "roadsurf3_decks", "runwaygeom", "seatiles", "sebusstops",
+    "sesigns", "shelters", "sidewalks", "signplacement",
+    "signstream", "surface", "terrainpatch", "throughsigns",
+    "townentry", "townsigns", "tunnellids", "tunnelrec",
+    "vegetation", "windturbines", "worldprops",
 )
 V4_FULL_OVERLAY_MODULES = (
-    "blockworker",
-    "bridgetypes",
-    "buildings",
-    "carriageways",
-    "cdae",
-    "dem",
-    "fences",
-    "footbridges",
-    "furniture",
-    "gradesep",
-    "grading",
-    "guardrails",
-    "islands",
-    "mapcells",
-    "mapdata",
-    "mappedpoles",
-    "medians",
-    "plancache",
-    "portals",
-    "railprofile",
-    "rails",
-    "railways",
-    "riverlines",
-    "roadmesh",
-    "roads",
-    "roadsurf3",
-    "roadsurf3_decks",
-    "seatiles",
-    "sidewalks",
-    "surface",
-    "tunnellids",
+    "airportgrade", "areaprops", "blockworker", "bridgetypes",
+    "buildings", "busfurniture", "busstationmesh", "busstationpark",
+    "busstationsign", "busyard", "cablebarriers", "carriageways",
+    "catenary", "cdae", "citysigns", "delineators",
+    "dem", "designs", "directionsigns", "dirsigns",
+    "droprails", "euguardrails", "evchargers", "exitsigns",
+    "fences", "footbridges", "frgore", "frstreets",
+    "furniture", "golf", "gradesep", "grading",
+    "guardrails", "industry", "islands", "kantstolpar",
+    "mapcells", "mapdata", "mappedpoles", "medianbarriers",
+    "medians", "milemarkers", "oilwells", "parking",
+    "picnic", "plancache", "plazas", "portals",
+    "powerlines", "radars", "railbridges", "railcrossings",
+    "railprofile", "rails", "railstationmesh", "railstationprops",
+    "railstationsign", "railunderpass", "railways", "railxing",
+    "regionalmarkers", "regionaltraffic", "riverlines", "roadmesh",
+    "roadphones", "roads", "roadsigns", "roadsurf3",
+    "roadsurf3_decks", "runwaygeom", "seatiles", "sebusstops",
+    "sesigns", "shelters", "sidewalks", "signplacement",
+    "signstream", "surface", "terrainpatch", "throughsigns",
+    "townentry", "townsigns", "tunnellids", "vegetation",
+    "windturbines", "worldprops",
 )
 V5_FULL_OVERLAY_MODULES = (
-    "blockworker",
-    "bridgetypes",
-    "buildings",
-    "carriageways",
-    "cdae",
-    "dem",
-    "fences",
-    "footbridges",
-    "furniture",
-    "gradesep",
-    "grading",
-    "guardrails",
-    "islands",
-    "mapcells",
-    "mapdata",
-    "mappedpoles",
-    "medians",
-    "plancache",
-    "portals",
-    "railprofile",
-    "rails",
-    "railways",
-    "riverlines",
-    "roadmesh",
-    "roads",
-    "roadsurf3",
-    "roadsurf3_decks",
-    "seatiles",
-    "sidewalks",
-    "surface",
-    "tunnellids",
+    "airportgrade", "amg_esdf", "areaprops", "blockworker",
+    "bridgetypes", "bsp_prism_gate", "buildings", "busfurniture",
+    "busstationmesh", "busstationpark", "busstationsign", "busyard",
+    "cablebarriers", "carriageways", "catenary", "cdae",
+    "cdae_invariants", "citysigns", "clothoid_ease", "delineators",
+    "dem", "designs", "directionsigns", "dirsigns",
+    "droprails", "euguardrails", "evchargers", "exitsigns",
+    "fences", "footbridges", "frgore", "frstreets",
+    "furniture", "golf", "gradesep", "grading",
+    "guardrails", "harmonic_seam", "hermite_twist", "industry",
+    "islands", "jointsolver", "kantstolpar", "mapcells",
+    "mapdata", "mappedpoles", "medianbarriers", "medians",
+    "milemarkers", "oilwells", "parking", "picnic",
+    "plancache", "plazas", "portals", "powerlines",
+    "radars", "railbridges", "railcrossings", "railprofile",
+    "rails", "railstationmesh", "railstationprops", "railstationsign",
+    "railunderpass", "railways", "railxing", "regionalmarkers",
+    "regionaltraffic", "riverlines", "roadmesh", "roadphones",
+    "roads", "roadsigns", "roadsmooth", "roadsurf3",
+    "roadsurf3_decks", "runwaygeom", "seatiles", "sebusstops",
+    "sesigns", "shelters", "sidewalks", "signplacement",
+    "signstream", "spectral_cert", "surface", "terrainpatch",
+    "throughsigns", "townentry", "townsigns", "tunnellids",
+    "vegetation", "winding_bore", "windturbines", "worldprops",
 )
+V5_ADDED_OVERLAY_MODULES = frozenset((
+    "amg_esdf",
+    "bsp_prism_gate",
+    "cdae_invariants",
+    "clothoid_ease",
+    "harmonic_seam",
+    "hermite_twist",
+    "jointsolver",
+    "spectral_cert",
+    "winding_bore",
+))
 OVERLAY_SOLVER_SPECS = (
     (SOLVER_MODE_V2, "server_v2", V2_FULL_OVERLAY_MODULES, MIN_V2_SOLVER_FAST_VERSION, MAX_V2_SOLVER_FAST_VERSION),
     (SOLVER_MODE_V3, "server_v3", V3_FULL_OVERLAY_MODULES, MIN_V3_SOLVER_FAST_VERSION, MAX_V3_SOLVER_FAST_VERSION),
-    (SOLVER_MODE_V4, "server_v4", V4_FULL_OVERLAY_MODULES, MIN_V4_SOLVER_FAST_VERSION, MAX_V4_SOLVER_FAST_VERSION),
     (SOLVER_MODE_V5, "server_v5", V5_FULL_OVERLAY_MODULES, MIN_V5_SOLVER_FAST_VERSION, MAX_V5_SOLVER_FAST_VERSION),
+    (SOLVER_MODE_V4, "server_v4", V4_FULL_OVERLAY_MODULES, MIN_V4_SOLVER_FAST_VERSION, MAX_V4_SOLVER_FAST_VERSION),
 )
+
+
+def _overlay_added_modules(solver_mode):
+    if solver_mode == SOLVER_MODE_V5:
+        return V5_ADDED_OVERLAY_MODULES
+    return frozenset()
 
 
 def _overlay_spec_for_mode(solver_mode):
@@ -798,6 +789,27 @@ def patch_roads_lua_bytes(raw_bytes, fallback_bytes=None):
         "        if not isRoad and q.what ~= 'deck' then t.cq = t.cq or {}; t.cq[q.what] = q end\n",
         "update_deck_cq",
     )
+    if "function M.onGeoTile(" in norm and "t.colliders[q.what]" in norm:
+        norm = _patch_lua_section(
+            norm,
+            "function M.update(",
+            "function M.nextWalk(",
+            ("local deferDeckCol = false",),
+            "    if t and q.what ~= 'road' and not q.renderOnly and not staged and playerIn(t.colliders[q.what], q.what, t) then\n"
+            "      held[#held + 1] = q           -- the car is on it: made once the car is clear (playerIn)\n"
+            "      t = nil\n"
+            "    end\n",
+            "    local deferDeckCol = false\n"
+            "    if t and q.what ~= 'road' and not q.renderOnly and not staged and playerIn(t.colliders[q.what], q.what, t) then\n"
+            "      if t.geo and q.what == 'deck' and not q.colDeferred then\n"
+            "        deferDeckCol = true\n"
+            "      else\n"
+            "        held[#held + 1] = q           -- the car is on it: made once the car is clear (playerIn)\n"
+            "        t = nil\n"
+            "      end\n"
+            "    end\n",
+            "update_defer_deck_col",
+        )
     norm = _patch_lua_section(
         norm,
         "function M.nextWalk(",
@@ -1259,6 +1271,40 @@ def _payload_v5_module_exports(payload_dir):
     return _payload_overlay_module_exports(payload_dir, "server_v5", V5_FULL_OVERLAY_MODULES)
 
 
+def _code_revisit_scope_has_local(revisit_co):
+    """True if compiled revisit.py defines class scope.__init__ accepting a 'local' argument."""
+    stack = [revisit_co]
+    while stack:
+        co = stack.pop()
+        if getattr(co, "co_name", None) == "scope":
+            for c in getattr(co, "co_consts", ()):
+                if hasattr(c, "co_code") and getattr(c, "co_name", None) == "__init__":
+                    n_args = int(getattr(c, "co_argcount", 0)) + int(getattr(c, "co_kwonlyargcount", 0))
+                    if "local" in getattr(c, "co_varnames", ())[:n_args]:
+                        return True
+        for c in getattr(co, "co_consts", ()):
+            if hasattr(c, "co_code"):
+                stack.append(c)
+    return False
+
+
+def _source_revisit_scope_has_local(src_text):
+    """True if source revisit.py defines class scope.__init__ accepting a 'local' argument."""
+    try:
+        tree = ast.parse(src_text, filename="revisit.py")
+    except SyntaxError:
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "scope":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                    args = item.args
+                    names = [a.arg for a in (args.posonlyargs + args.args + args.kwonlyargs)]
+                    if "local" in names or args.kwarg is not None:
+                        return True
+    return False
+
+
 def _extract_fast_min_version_from_code(fast_co):
     found = []
     pending_ints = []
@@ -1518,39 +1564,51 @@ def _detect_pyz_patch_tier_and_mode(data, offset, toc, payload_dir=None, extra_m
         if fast_min is not None and fast_min > MAX_SOLVER_FAST_VERSION:
             _verify_earthd_dispatch_hook(_load_mod_code("earthd"), data=data, offset=offset, toc=toc)
             for smode, subdir, overlay_mods, fmin, fmax in OVERLAY_SOLVER_SPECS:
-                if fmin <= fast_min <= fmax and all(mod in toc for mod in overlay_mods):
-                    ov_exports = _payload_overlay_module_exports(eff_payload, subdir, overlay_mods)
-                    if eff_payload is not None and ov_exports is None:
-                        return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
-                    if ov_exports is not None:
-                        replaced_ov = set(overlay_mods)
-                        missing_ov = []
-                        upstream_exports_ov = {}
-                        for mod_name, (k, p_off, p_len) in toc.items():
-                            if (
-                                mod_name in replaced_ov
-                                or mod_name == "bench_pose"
-                                or mod_name in SIBLING_REPORTER_MODULES
-                                or mod_name.startswith(SIBLING_ORIG_PREFIXES)
-                                or k != 0
-                                or "." in mod_name
-                            ):
-                                continue
-                            if p_off < 12 or p_off + p_len > offset:
-                                continue
-                            co = marshal.loads(zlib.decompress(data[p_off:p_off + p_len]))
-                            _scan_missing_exports_in_code(co, replaced_ov, ov_exports, {}, missing_ov)
-                            if missing_ov:
-                                return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
-                            if mod_name not in _STDLIB_OR_BUILTIN_MODS:
-                                fn_norm = (getattr(co, "co_filename", "") or "").replace("\\", "/")
-                                if "site-packages" not in fn_norm and "/lib/" not in fn_norm.lower():
-                                    mod_exp = _extract_code_exports(co)
-                                    if "__getattr__" not in mod_exp:
-                                        upstream_exports_ov[mod_name] = mod_exp
-                        if _overlay_reverse_exports_missing(eff_payload, subdir, overlay_mods, upstream_exports_ov):
-                            return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
-                    return TIER_FULL_SOLVER, smode
+                if not (fmin <= fast_min <= fmax):
+                    continue
+                if smode == SOLVER_MODE_V5:
+                    if "admit" not in toc or "revisit" not in toc:
+                        continue
+                    if not _code_revisit_scope_has_local(_load_mod_code("revisit")):
+                        continue
+                added_ov = _overlay_added_modules(smode)
+                req_upstream_ov = tuple(m for m in overlay_mods if m not in added_ov)
+                if not all(mod in toc for mod in req_upstream_ov):
+                    continue
+                ov_exports = _payload_overlay_module_exports(eff_payload, subdir, overlay_mods)
+                if eff_payload is not None and ov_exports is None:
+                    continue
+                if ov_exports is not None:
+                    replaced_ov = set(overlay_mods)
+                    missing_ov = []
+                    upstream_exports_ov = {}
+                    for mod_name, (k, p_off, p_len) in toc.items():
+                        if (
+                            mod_name in replaced_ov
+                            or mod_name == "bench_pose"
+                            or mod_name in SIBLING_REPORTER_MODULES
+                            or mod_name.startswith(SIBLING_ORIG_PREFIXES)
+                            or k != 0
+                            or "." in mod_name
+                        ):
+                            continue
+                        if p_off < 12 or p_off + p_len > offset:
+                            continue
+                        co = marshal.loads(zlib.decompress(data[p_off:p_off + p_len]))
+                        _scan_missing_exports_in_code(co, replaced_ov, ov_exports, {}, missing_ov)
+                        if missing_ov:
+                            break
+                        if mod_name not in _STDLIB_OR_BUILTIN_MODS:
+                            fn_norm = (getattr(co, "co_filename", "") or "").replace("\\", "/")
+                            if "site-packages" not in fn_norm and "/lib/" not in fn_norm.lower():
+                                mod_exp = _extract_code_exports(co)
+                                if "__getattr__" not in mod_exp:
+                                    upstream_exports_ov[mod_name] = mod_exp
+                    if missing_ov:
+                        continue
+                    if _overlay_reverse_exports_missing(eff_payload, subdir, overlay_mods, upstream_exports_ov):
+                        continue
+                return TIER_FULL_SOLVER, smode
             return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
 
     for mod in req_mods:
@@ -1621,35 +1679,48 @@ def _detect_source_patch_tier_and_mode(root, payload_dir=None):
         if fast_min is not None and fast_min > MAX_SOLVER_FAST_VERSION:
             _check_source_earthd_hook()
             for smode, subdir, overlay_mods, fmin, fmax in OVERLAY_SOLVER_SPECS:
-                if fmin <= fast_min <= fmax and all((server_dir / f"{m}.py").is_file() for m in overlay_mods):
-                    ov_exports = _payload_overlay_module_exports(eff_payload, subdir, overlay_mods)
-                    if eff_payload is not None and ov_exports is None:
-                        return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
-                    if ov_exports is not None:
-                        replaced_ov = set(overlay_mods)
-                        missing_ov = []
-                        upstream_exports_ov = {}
-                        for py_file in sorted(server_dir.glob("*.py")):
-                            mod_name = py_file.stem
-                            if (
-                                mod_name in replaced_ov
-                                or mod_name == "bench_pose"
-                                or mod_name in SIBLING_REPORTER_MODULES
-                                or mod_name.startswith(SIBLING_ORIG_PREFIXES)
-                            ):
-                                continue
-                            try:
-                                src_text = py_file.read_text(encoding="utf-8")
-                                co = compile(src_text, py_file.name, "exec")
-                            except (OSError, SyntaxError, UnicodeDecodeError):
-                                continue
-                            _scan_missing_exports_in_code(co, replaced_ov, ov_exports, {}, missing_ov)
-                            if missing_ov:
-                                return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
-                            upstream_exports_ov[mod_name] = _extract_module_exports(src_text, py_file.name)
-                        if _overlay_reverse_exports_missing(eff_payload, subdir, overlay_mods, upstream_exports_ov):
-                            return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
-                    return TIER_FULL_SOLVER, smode
+                if not (fmin <= fast_min <= fmax):
+                    continue
+                if smode == SOLVER_MODE_V5:
+                    if not (server_dir / "admit.py").is_file() or not (server_dir / "revisit.py").is_file():
+                        continue
+                    rev_raw = _read_pristine(root, "server/revisit.py").decode("utf-8", errors="replace")
+                    if not _source_revisit_scope_has_local(rev_raw):
+                        continue
+                added_ov = _overlay_added_modules(smode)
+                req_upstream_ov = tuple(m for m in overlay_mods if m not in added_ov)
+                if not all((server_dir / f"{m}.py").is_file() for m in req_upstream_ov):
+                    continue
+                ov_exports = _payload_overlay_module_exports(eff_payload, subdir, overlay_mods)
+                if eff_payload is not None and ov_exports is None:
+                    continue
+                if ov_exports is not None:
+                    replaced_ov = set(overlay_mods)
+                    missing_ov = []
+                    upstream_exports_ov = {}
+                    for py_file in sorted(server_dir.glob("*.py")):
+                        mod_name = py_file.stem
+                        if (
+                            mod_name in replaced_ov
+                            or mod_name == "bench_pose"
+                            or mod_name in SIBLING_REPORTER_MODULES
+                            or mod_name.startswith(SIBLING_ORIG_PREFIXES)
+                        ):
+                            continue
+                        try:
+                            src_text = py_file.read_text(encoding="utf-8")
+                            co = compile(src_text, py_file.name, "exec")
+                        except (OSError, SyntaxError, UnicodeDecodeError):
+                            continue
+                        _scan_missing_exports_in_code(co, replaced_ov, ov_exports, {}, missing_ov)
+                        if missing_ov:
+                            break
+                        upstream_exports_ov[mod_name] = _extract_module_exports(src_text, py_file.name)
+                    if missing_ov:
+                        continue
+                    if _overlay_reverse_exports_missing(eff_payload, subdir, overlay_mods, upstream_exports_ov):
+                        continue
+                return TIER_FULL_SOLVER, smode
             return TIER_CLIENT_AND_REPORTER, SOLVER_MODE_CLIENT_ONLY
 
     for mod in active_mods:
@@ -2157,6 +2228,8 @@ def patch_pyz_with_tier_and_mode(
         _verify_earthd_dispatch_hook(earthd_code, data=data, offset=offset, toc=toc)
         toc[ORIG_EARTHD_MODULE] = toc["earthd"]
         for mod in ov_mods:
+            if mod not in toc:
+                continue
             kind, pos, length = toc[mod]
             if kind != 0 or pos < 12 or pos + length > offset:
                 raise PatchError(f"Unsupported PYZ entry layout for '{mod}'")
@@ -3469,6 +3542,10 @@ def _payload_digest(payload_dir):
     return h.hexdigest()
 
 
+def _has_pristine(root, rel):
+    return (Path(root) / f".{TAG}" / "original" / rel).is_file() or (Path(root) / rel).is_file()
+
+
 def _read_pristine(root, rel):
     bpath = Path(root) / f".{TAG}" / "original" / rel
     return (bpath if bpath.is_file() else Path(root) / rel).read_bytes()
@@ -3534,13 +3611,15 @@ def _build_source_plan(root, payload_dir, apply_fixes, enable_reporter, patch_ti
         if is_overlay_solver:
             cache_rev = _server_cache_rev(payload_dir)
             for mod in ov_mods:
-                desired[f"server/_brf_orig_{mod}.py"] = _read_pristine(root, f"server/{mod}.py")
+                rel_mod = f"server/{mod}.py"
+                if _has_pristine(root, rel_mod):
+                    desired[f"server/_brf_orig_{mod}.py"] = _read_pristine(root, rel_mod)
                 ov_src = _stamp_v2_addon_rev(
                     mod,
                     (payload_root / f"{ov_subdir}/{mod}.py").read_text(encoding="utf-8"),
                     cache_rev,
                 )
-                desired[f"server/{mod}.py"] = ov_src.encode("utf-8")
+                desired[rel_mod] = ov_src.encode("utf-8")
             if not enable_reporter:
                 raw_earthd_bytes = _read_shared_or_pristine(root, "server/earthd.py", _unpatch_source_earthd_brf)
                 raw_earthd = raw_earthd_bytes.decode("utf-8")

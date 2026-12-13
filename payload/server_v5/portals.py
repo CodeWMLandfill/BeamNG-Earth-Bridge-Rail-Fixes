@@ -363,25 +363,53 @@ def _slice_tube_chunk(c, a, b, p0_flag, p1_flag, th_new=None, extra_twins=()):
     return sub
 
 
-def _retract_orphan_twin_walls(roads, tunnels, cells, fit_box, chunks, parts, others, walk_lines, shoulder):
+def _retract_orphan_twin_walls(roads, tunnels, cells, fit_box, chunks, parts, others, walk_lines, shoulder,
+                               check_open_z=False):
     """Retract expanded twin wall_lr wings only where all underground lanes have ended and a surface road crosses."""
     sub_polys = []
-    for _pfid, _psp, pxy, _pz, _plon in (parts or ()):
+    for _pfid, _psp, pxy, pz, _plon in (parts or ()):
         arr = np.asarray(pxy, np.float64)[:, :2]
+        zar = np.asarray(pz, np.float64).reshape(-1) if pz is not None else None
         if len(arr) >= 2:
-            sub_polys.append(arr)
+            prid = roads._tunnel_road(_pfid) if _pfid is not None else None
+            sub_polys.append((arr, zar if (zar is not None and len(zar) == len(arr)) else None, False, prid))
     if tunnels is not None and fit_box is not None and getattr(tunnels, "open_parts", None) is not None:
-        for _ofid, _osp, oxy, _oz, _olon in tunnels.open_parts(cells, fit_box):
+        for _ofid, _osp, oxy, oz, _olon in tunnels.open_parts(cells, fit_box):
             arr = np.asarray(oxy, np.float64)[:, :2]
+            zar = np.asarray(oz, np.float64).reshape(-1) if oz is not None else None
             if len(arr) >= 2:
-                sub_polys.append(arr)
+                orid = roads._tunnel_road(_ofid) if _ofid is not None else None
+                sub_polys.append((arr, zar if (zar is not None and len(zar) == len(arr)) else None, True, orid))
+    dedicated_th = {}
     for ch in chunks:
+        if ch.get("tunnel") and not ch.get("no_tube") and ch.get("fid") is not None:
+            crid = roads._tunnel_road(ch.get("fid"))
+            cth = float(ch.get("tunnel_h") or 6.8)
+            if crid is not None and (crid not in dedicated_th or cth < dedicated_th[crid]):
+                dedicated_th[crid] = cth
         if ch.get("tunnel") and ch.get("deck") and "n" in ch and len(ch["n"]) >= 2:
-            sub_polys.append(np.asarray(ch["n"], np.float64)[:, :2])
+            pts_c = np.asarray(ch["n"], np.float64)
+            zar_c = pts_c[:, 2] if pts_c.ndim == 2 and pts_c.shape[1] >= 3 else None
+            crid_d = roads._tunnel_road(ch.get("fid")) if ch.get("fid") is not None else None
+            sub_polys.append((pts_c[:, :2], zar_c, False, crid_d))
+    g_fn_ret = getattr(tunnels, "_ground", None) if tunnels is not None else None
     if not sub_polys:
         return
     surf_all = [ln[:3] for ln in (others or ()) if not (len(ln) >= 5 and ln[4]) and not (len(ln) >= 7 and ln[6])]
     surf_all.extend(walk_lines or ())
+    extra_idx = 2000000
+    for ch in chunks:
+        if ch.get("tunnel") or ch.get("tube_only") or ch.get("apron"):
+            continue
+        mat_l = str(ch.get("m") or "").lower()
+        if any(tok in mat_l for tok in ("line", "marking", "arrow", "soil", "grass", "dirt", "gutter", "m_road_edge")):
+            continue
+        w_s = float(ch.get("w") or 0.0)
+        n_s = ch.get("n")
+        if w_s >= 1.5 and n_s is not None and len(n_s) >= 2:
+            arr_s = np.asarray(n_s, np.float64)[:, :2]
+            surf_all.append((extra_idx, 0.5 * w_s, arr_s))
+            extra_idx += 1
     oth_surf_any = fast.Others(surf_all) if surf_all else None
     for c in chunks:
         if not (c.get("tunnel") and not c.get("no_tube") and c.get("twin_roads") and c.get("wall_lr")):
@@ -394,12 +422,15 @@ def _retract_orphan_twin_walls(roads, tunnels, cells, fit_box, chunks, parts, ot
         if not ((wlr[:, 0] > hw + 0.8).any() or (wlr[:, 1] > hw + 0.8).any()):
             continue
         xy = n[:, :2]
+        z_c = n[:, 2] if n.ndim == 2 and n.shape[1] >= 3 else None
+        th_c = float(c.get("tunnel_h") or 6.8)
         seg_d = dnp.hypot(*np.diff(xy, axis=0).T)
         s_c = np.r_[0.0, np.cumsum(seg_d)]
         d = np.gradient(xy, axis=0)
         d /= np.maximum(dnp.hypot(*d.T), 1e-9)[:, None]
         u = np.c_[-d[:, 1], d[:, 0]]
         own_xy = xy
+        own_rid_c = roads._tunnel_road(c.get("fid")) if c.get("fid") is not None else None
         changed = False
         for col, sgn in ((0, 1.0), (1, -1.0)):
             if not (wlr[:, col] > hw + 0.8).any():
@@ -411,7 +442,7 @@ def _retract_orphan_twin_walls(roads, tunnels, cells, fit_box, chunks, parts, ot
                 p_ri = xy[ri]
                 u_ri = u[ri]
                 lim_d = float(wlr[ri, col]) + 2.5
-                for sxy in sub_polys:
+                for sxy, sz, is_open, srid in sub_polys:
                     if len(sxy) == len(own_xy) and float(dnp.hypot(*(sxy[0] - own_xy[0]))) < 0.2 and float(dnp.hypot(*(sxy[-1] - own_xy[-1]))) < 0.2:
                         continue
                     a, ab = sxy[:-1], np.diff(sxy, axis=0)
@@ -435,30 +466,163 @@ def _retract_orphan_twin_walls(roads, tunnels, cells, fit_box, chunks, parts, ot
                         slen1 = max(float(np.sqrt(l2[-1])), 1e-9)
                         if (float(t_raw[-1]) - 1.0) * slen1 > 1.5:
                             continue
+                    if check_open_z and sz is not None and z_c is not None:
+                        z_sub = float(sz[kk] + float(tc[kk]) * (sz[kk + 1] - sz[kk]))
+                        if is_open:
+                            if z_sub > float(z_c[ri]) + 0.65 or (z_sub + 3.55 > float(z_c[ri]) + th_c):
+                                continue
+                        elif (
+                            g_fn_ret is not None and srid is not None and srid != own_rid_c
+                            and srid in dedicated_th and dedicated_th[srid] < th_c - 0.5
+                            and z_sub < float(z_c[ri]) - 0.8
+                        ):
+                            try:
+                                g_w = np.asarray(g_fn_ret(proj[kk:kk + 1]), np.float64)
+                                if np.isfinite(g_w).all() and float(g_w[0]) < float(z_c[ri]) + th_c - 0.15:
+                                    continue
+                            except Exception:
+                                pass
                     active[ri] = True
                     break
-            if active.any() and (~active).any():
-                # Only retract when there are no surface roads or a surface road crosses over the orphan wing
-                if oth_surf_any is not None and cells:
+            if (~active).any():
+                # Only retract when a surface road or walkway runs over the orphan wing (or no cell context in partial runs)
+                if not active.any():
+                    if not check_open_z or oth_surf_any is None:
+                        continue
                     wing_hit = False
-                    for ri in np.flatnonzero(~active):
-                        q_w = xy[ri] + u[ri] * (sgn * 0.5 * (hw + float(wlr[ri, col])))
-                        if not oth_surf_any.clear(q_w, None, 3.0):
-                            wing_hit = True
+                    for ri in np.flatnonzero(wlr[:, col] > hw + 0.8):
+                        for frac_w in (0.5, 0.85):
+                            q_w = xy[ri] + u[ri] * (sgn * (hw + frac_w * (float(wlr[ri, col]) - hw)))
+                            if not oth_surf_any.clear(q_w, None, 3.0):
+                                wing_hit = True
+                                break
+                        if wing_hit:
                             break
                     if not wing_hit:
                         continue
-                act_s = s_c[active]
-                act_w = wlr[active, col]
-                for ri in np.flatnonzero(~active):
-                    ds_min = float(np.min(np.abs(act_s - float(s_c[ri]))))
-                    j_near = int(np.argmin(np.abs(act_s - float(s_c[ri]))))
-                    w_cap = max(hw, float(act_w[j_near]) - 1.5 * max(0.0, ds_min - 0.5))
-                    if w_cap < wlr[ri, col] - 1e-3:
-                        wlr[ri, col] = w_cap
-                        changed = True
+                    for ri in range(len(xy)):
+                        if wlr[ri, col] > hw + 1e-3:
+                            wlr[ri, col] = hw
+                            changed = True
+                else:
+                    if oth_surf_any is not None and cells:
+                        wing_hit = False
+                        for ri in np.flatnonzero(~active):
+                            q_w = xy[ri] + u[ri] * (sgn * 0.5 * (hw + float(wlr[ri, col])))
+                            if not oth_surf_any.clear(q_w, None, 3.0):
+                                wing_hit = True
+                                break
+                        if not wing_hit:
+                            continue
+                    act_s = s_c[active]
+                    act_w = wlr[active, col]
+                    for ri in np.flatnonzero(~active):
+                        ds_min = float(np.min(np.abs(act_s - float(s_c[ri]))))
+                        j_near = int(np.argmin(np.abs(act_s - float(s_c[ri]))))
+                        w_cap = max(hw, float(act_w[j_near]) - 1.5 * max(0.0, ds_min - 0.5))
+                        if w_cap < wlr[ri, col] - 1e-3:
+                            wlr[ri, col] = w_cap
+                            changed = True
         if changed:
             c["wall_lr"] = [[round(float(a), 3), round(float(b), 3)] for a, b in wlr]
+
+
+def _decouple_overtall_stacked_caverns(roads, chunks, parts, default_th, shoulder):
+    """Decouple overtall (> default_th + 2.2 m) twin caverns that swallowed a distinct upper stacked bore (dz >= 3.4 m)."""
+    walk_cls = getattr(roads, "WALK_TUNNEL_CLASSES", ())
+    floors = []
+    for ch in chunks:
+        if ch.get("tunnel") and ch.get("deck") and not ch.get("surface_ref") and len(ch.get("n") or ()) >= 2:
+            if ch.get("cls") in walk_cls:
+                continue
+            pts = np.asarray(ch["n"], np.float64)
+            if pts.ndim == 2 and pts.shape[1] >= 3:
+                arr, zar = pts[:, :2], pts[:, 2]
+                hp = 0.5 * float(ch.get("w") or 0.0)
+                rid = roads._tunnel_road(ch.get("fid")) if ch.get("fid") is not None else None
+                floors.append((rid, hp, arr, zar, arr.min(axis=0), arr.max(axis=0)))
+    for pfid, psp, pxy, pz, _plon in (parts or ()):
+        if getattr(psp, "cls", None) in walk_cls:
+            continue
+        arr = np.asarray(pxy, np.float64)[:, :2]
+        zar = np.asarray(pz, np.float64).reshape(-1)
+        if len(arr) >= 2 and len(zar) == len(arr):
+            hp = 0.5 * float(getattr(psp, "width", 0.0) or 0.0)
+            floors.append((roads._tunnel_road(pfid), hp, arr, zar, arr.min(axis=0), arr.max(axis=0)))
+    if not floors:
+        return
+    for c in chunks:
+        if not (c.get("tunnel") and not c.get("no_tube") and len(c.get("n") or ()) >= 2):
+            continue
+        th = float(c.get("tunnel_h") or default_th)
+        if th <= float(default_th) + 2.2:
+            continue
+        n = np.asarray(c["n"], np.float64)
+        xy, z = n[:, :2], n[:, 2]
+        hw = 0.5 * float(c["w"]) + float(shoulder)
+        wlr = np.asarray(c["wall_lr"], np.float64).copy() if (c.get("wall_lr") and len(c["wall_lr"]) == len(xy)) else None
+        if wlr is None or not ((wlr[:, 0] > hw + 0.5).any() or (wlr[:, 1] > hw + 0.5).any()):
+            continue
+        own_rid = roads._tunnel_road(c.get("fid")) if c.get("fid") is not None else None
+        max_lat = max(float(np.max(wlr)) if wlr is not None else hw, hw) + 2.0
+        c_lo, c_hi = xy.min(axis=0) - max_lat, xy.max(axis=0) + max_lat
+        d = np.gradient(xy, axis=0)
+        d /= np.maximum(dnp.hypot(*d.T), 1e-9)[:, None]
+        u = np.c_[-d[:, 1], d[:, 0]]
+        has_upper = False
+        min_up_dz = np.inf
+        same_lvl_l = np.zeros(len(xy), dtype=bool)
+        same_lvl_r = np.zeros(len(xy), dtype=bool)
+        for rid_f, hp_f, fxy, fz, flo, fhi in floors:
+            if rid_f is not None and rid_f == own_rid:
+                continue
+            if (fhi < c_lo).any() or (flo > c_hi).any():
+                continue
+            fa, fab = fxy[:-1], np.diff(fxy, axis=0)
+            fl2 = np.maximum((fab * fab).sum(axis=1), 1e-12)
+            for ri in range(len(xy)):
+                tc = np.clip(((xy[ri] - fa) * fab).sum(axis=1) / fl2, 0.0, 1.0)
+                proj = fa + tc[:, None] * fab
+                dd = dnp.hypot(xy[ri, 0] - proj[:, 0], xy[ri, 1] - proj[:, 1])
+                kk = int(np.argmin(dd))
+                d_min = float(dd[kk])
+                lim_l = float(wlr[ri, 0]) if wlr is not None else hw
+                lim_r = float(wlr[ri, 1]) if wlr is not None else hw
+                if d_min > max(lim_l, lim_r) + hp_f + 1.0:
+                    continue
+                zf = float(fz[kk] + float(tc[kk]) * (fz[kk + 1] - fz[kk]))
+                dz = zf - float(z[ri])
+                lat = ((float(proj[kk, 0]) - float(xy[ri, 0])) * float(u[ri, 0])
+                       + (float(proj[kk, 1]) - float(xy[ri, 1])) * float(u[ri, 1]))
+                if abs(dz) <= 2.2:
+                    if lat > 1.5 and lat <= lim_l + hp_f + 1.0:
+                        same_lvl_l[ri] = True
+                    elif lat < -1.5 and -lat <= lim_r + hp_f + 1.0:
+                        same_lvl_r[ri] = True
+                elif dz >= 3.4:
+                    if -(lim_r + hp_f + 1.0) <= lat <= (lim_l + hp_f + 1.0):
+                        has_upper = True
+                        if d_min <= hw + hp_f - 0.5 and dz < min_up_dz:
+                            min_up_dz = dz
+        if not has_upper:
+            continue
+        # Never decouple if an upper bore overlaps c's own retracted footprint with < 5.0 m vertical separation.
+        if np.isfinite(min_up_dz) and min_up_dz < 5.0:
+            continue
+        if wlr is not None:
+            for ri in range(len(xy)):
+                if not same_lvl_l[ri] and wlr[ri, 0] > hw:
+                    wlr[ri, 0] = hw
+                if not same_lvl_r[ri] and wlr[ri, 1] > hw:
+                    wlr[ri, 1] = hw
+            c["wall_lr"] = [[round(float(a), 3), round(float(b), 3)] for a, b in wlr]
+        if np.isfinite(min_up_dz) and min_up_dz < float(default_th) + 0.45:
+            new_th = max(4.55, min(float(default_th), float(min_up_dz) - 0.35))
+        else:
+            new_th = float(default_th)
+        c["tunnel_h"] = round(new_th, 3)
+        if new_th < float(default_th) - 0.05:
+            c["concrete"] = True
 
 
 def _clamp_border_sibling_walls(roads, chunks, parts, shoulder, default_th=4.5):
@@ -578,14 +742,27 @@ def _clamp_border_sibling_walls(roads, chunks, parts, shoulder, default_th=4.5):
 
 def _ensure_border_twinned_tubes(roads, chunks, parts, shoulder, default_th=6.8):
     """Synthesize seam-trimmed tube_only chunks for twinned no_tube carriageway stretches whose shared twin midline
-    fell outside the tile clip box."""
+    fell outside the tile clip box or above a decoupled stacked cavern."""
     walk_cls = getattr(roads, "WALK_TUNNEL_CLASSES", ())
-    floors = [
-        c for c in chunks
-        if c.get("tunnel") and c.get("deck") and c.get("no_tube") and not c.get("surface_ref")
-        and c.get("cls") not in walk_cls and float(c.get("w") or 0.0) >= 4.0
-        and len(c.get("n") or ()) >= 2
-    ]
+    own_tube_fids = {
+        tc.get("fid") for tc in chunks
+        if tc.get("tunnel") and tc.get("tube_only") and tc.get("fid") is not None
+    }
+    floors = []
+    for c in chunks:
+        if not (c.get("tunnel") and c.get("deck") and c.get("no_tube") and not c.get("surface_ref")):
+            continue
+        if len(c.get("n") or ()) < 2:
+            continue
+        w_fc = float(c.get("w") or 0.0)
+        if w_fc >= 4.0 and c.get("cls") not in walk_cls:
+            floors.append(c)
+        elif w_fc >= 2.5 and c.get("fid") in own_tube_fids:
+            floors.append(c)
+        elif w_fc >= 1.2:
+            fxy_chk = np.asarray(c["n"], np.float64)[:, :2]
+            if float(dnp.hypot(*np.diff(fxy_chk, axis=0).T).sum()) >= 20.0:
+                floors.append(c)
     if not floors:
         return
     tubes = []
@@ -599,12 +776,14 @@ def _ensure_border_twinned_tubes(roads, chunks, parts, shoulder, default_th=6.8)
             wlr_t = np.asarray(tc["wall_lr"], np.float64)
             reach_t = max(float(np.max(wlr_t)), hw_t) + 0.75
         else:
+            wlr_t = None
             reach_t = hw_t + 0.75
         ta, tab = txy[:-1], np.diff(txy, axis=0)
         tl2 = np.maximum((tab * tab).sum(axis=1), 1e-12)
         tslen = np.sqrt(tl2)
+        ut = np.c_[-tab[:, 1], tab[:, 0]] / np.maximum(tslen, 1e-9)[:, None]
         th_t = float(tc.get("tunnel_h") or default_th)
-        tubes.append((ta, tab, tl2, tslen, tz, th_t, reach_t, txy.min(axis=0) - reach_t, txy.max(axis=0) + reach_t))
+        tubes.append((tc.get("fid"), ta, tab, tl2, tslen, tz, th_t, reach_t, wlr_t, ut, hw_t, txy.min(axis=0) - reach_t, txy.max(axis=0) + reach_t))
 
     sib_parts = []
     for pfid, psp, pxy, pz, _plon in (parts or ()):
@@ -619,10 +798,27 @@ def _ensure_border_twinned_tubes(roads, chunks, parts, shoulder, default_th=6.8)
     for fc in floors:
         fn = np.asarray(fc["n"], np.float64)
         fxy, fz = fn[:, :2], fn[:, 2]
+        th_f = float(fc.get("tunnel_h") or default_th)
+        w_fc_cur = float(fc.get("w") or 0.0)
+        fc_fid = fc.get("fid")
+        has_own_tube = fc_fid in own_tube_fids
+        strict_local_wlr = w_fc_cur < 4.0
+        if has_own_tube and w_fc_cur < 4.0:
+            s_fc = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(fxy, axis=0).T))]
+            tot_fc = float(s_fc[-1])
+            n_res = int(tot_fc / 0.5) + 2
+            if tot_fc > 1.5 and n_res > len(fxy):
+                s_new = np.linspace(0.0, tot_fc, n_res)
+                fxy = np.c_[dnp.interp(s_new, s_fc, fxy[:, 0]), dnp.interp(s_new, s_fc, fxy[:, 1])]
+                fz = dnp.interp(s_new, s_fc, fz)
+                fn = np.c_[fxy, fz]
+        end_tol = 0.05 if (has_own_tube and w_fc_cur < 4.0) else 0.5
         covered = np.zeros(len(fxy), dtype=bool)
         for ri in range(len(fxy)):
             px, py, pz_i = float(fxy[ri, 0]), float(fxy[ri, 1]), float(fz[ri])
-            for ta, tab, tl2, tslen, tz, th_t, reach_t, tlo, thi in tubes:
+            for tc_fid, ta, tab, tl2, tslen, tz, th_t, reach_t, wlr_t, ut, hw_t, tlo, thi in tubes:
+                if has_own_tube and w_fc_cur < 4.0 and tc_fid != fc_fid:
+                    continue
                 if px < tlo[0] or px > thi[0] or py < tlo[1] or py > thi[1]:
                     continue
                 t_raw = ((fxy[ri] - ta) * tab).sum(axis=1) / tl2
@@ -630,18 +826,30 @@ def _ensure_border_twinned_tubes(roads, chunks, parts, shoulder, default_th=6.8)
                 proj = ta + tc[:, None] * tab
                 dd = dnp.hypot(px - proj[:, 0], py - proj[:, 1])
                 kk = int(np.argmin(dd))
-                if kk == 0 and float(t_raw[0]) * float(tslen[0]) < -0.5:
+                if kk == 0 and float(t_raw[0]) * float(tslen[0]) < -end_tol:
                     continue
-                if kk == len(tab) - 1 and (float(t_raw[-1]) - 1.0) * float(tslen[-1]) > 0.5:
+                if kk == len(tab) - 1 and (float(t_raw[-1]) - 1.0) * float(tslen[-1]) > end_tol:
                     continue
-                if float(dd[kk]) <= reach_t:
+                if strict_local_wlr and wlr_t is not None:
+                    tcl = float(tc[kk])
+                    wl_k = float(wlr_t[kk, 0] + tcl * (wlr_t[kk + 1, 0] - wlr_t[kk, 0]))
+                    wr_k = float(wlr_t[kk, 1] + tcl * (wlr_t[kk + 1, 1] - wlr_t[kk, 1]))
+                    lat_t = (px - float(proj[kk, 0])) * float(ut[kk, 0]) + (py - float(proj[kk, 1])) * float(ut[kk, 1])
+                    in_lat = (-wr_k - 0.15) <= lat_t <= (wl_k + 0.15)
+                else:
+                    in_lat = float(dd[kk]) <= reach_t
+                if in_lat:
                     zt_k = float(tz[kk] + float(tc[kk]) * (tz[kk + 1] - tz[kk]))
-                    if zt_k - 1.5 <= pz_i <= zt_k + max(2.5, th_t - 2.0):
+                    if has_own_tube and w_fc_cur < 4.0 and tc_fid != fc_fid and abs(zt_k - pz_i) > 0.5:
+                        continue
+                    z_crown = zt_k + th_t
+                    if zt_k - 1.5 <= pz_i and (pz_i + 1.5 <= z_crown <= pz_i + th_f + 2.2):
                         covered[ri] = True
                         break
-        if covered.all() or float(np.mean(covered)) >= 0.76:
+        cov_thresh = 0.90 if (has_own_tube and w_fc_cur < 4.0) else 0.76
+        if covered.all() or float(np.mean(covered)) >= cov_thresh:
             continue
-        min_sub_len = 8.0 if covered.any() else 1.5
+        min_sub_len = 1.5 if (has_own_tube and w_fc_cur < 4.0) else (12.0 if w_fc_cur < 4.0 else (8.0 if covered.any() else 1.5))
         half_f = 0.5 * float(fc["w"])
         hw_f = half_f + float(shoulder)
         own_rid = roads._tunnel_road(fc.get("fid")) if fc.get("fid") is not None else None
@@ -709,7 +917,7 @@ def _ensure_border_twinned_tubes(roads, chunks, parts, shoulder, default_th=6.8)
                     syn["seam_trim"] = [bool(trim_l), bool(trim_r)]
                 if twins:
                     syn["twin_roads"] = sorted(twins)
-                syn.setdefault("tunnel_h", round(float(fc.get("tunnel_h") or default_th), 3))
+                syn.setdefault("tunnel_h", round(th_f, 3))
                 added.append(syn)
             i = j + 1
     if added:
@@ -775,13 +983,13 @@ def _trim_height_step_joint_overlaps(chunks, default_th):
                 if 0.02 < pen <= 2.5 and float(s_a[-1]) > pen + 1.5:
                     b_end_xy = xy_b[0] if s_hit <= 0.5 * tot_b else xy_b[-1]
                     seg_len_e = float(dnp.hypot(*(cur_n[at, :2] - cur_n[nb, :2])))
-                    if pen < seg_len_e - 0.25:
+                    if pen < seg_len_e - 0.05:
                         frac = pen / max(seg_len_e, 1e-9)
                         cur_n[at] = cur_n[at] + frac * (cur_n[nb] - cur_n[at])
                         cur_n[at, :2] = b_end_xy
                         if cur_wlr is not None:
                             cur_wlr[at] = cur_wlr[at] + frac * (cur_wlr[nb] - cur_wlr[at])
-                    elif len(cur_n) >= 3 and pen < float(s_a[-1]) - 1.5:
+                    elif len(cur_n) >= 3 and (float(s_a[-1]) - seg_len_e) >= max(2.5, 0.65 * float(s_a[-1])):
                         if ei == 0:
                             cur_n = cur_n[1:]
                             if cur_wlr is not None:
@@ -920,10 +1128,216 @@ def _line_crosses_tube(lxy, xy_s, d_s):
     return False
 
 
+def _raise_twin_tube_headroom(roads, chunks, parts, default_th, shoulder, tunnels=None, others=None):
+    """Raise low shared-tube tunnel_h when a covered higher twin floor or adjacent surface road would drop headroom < 3.2 m."""
+    walk_cls = getattr(roads, "WALK_TUNNEL_CLASSES", ())
+    twin_floors = []
+    surf_roads = []
+    g_fn = getattr(tunnels, "_ground", None) if tunnels is not None else None
+    for ch in chunks:
+        if ch.get("tunnel") and ch.get("deck") and not ch.get("surface_ref"):
+            if ch.get("cls") in walk_cls or len(ch.get("n") or ()) < 2:
+                continue
+            pts = np.asarray(ch["n"], np.float64)
+            if pts.ndim == 2 and pts.shape[1] >= 3:
+                arr, zar = pts[:, :2], pts[:, 2]
+                rid = roads._tunnel_road(ch.get("fid")) if ch.get("fid") is not None else None
+                hp_t = 0.5 * float(ch.get("w") or 6.0)
+                twin_floors.append((rid, hp_t, arr, zar, arr.min(axis=0), arr.max(axis=0)))
+        elif not ch.get("tunnel") and not ch.get("tube_only") and not ch.get("apron") and float(ch.get("w") or 0.0) >= 2.0:
+            mat_l = str(ch.get("m") or "").lower()
+            if any(tok in mat_l for tok in ("line", "marking", "arrow", "soil", "grass", "dirt", "gutter", "m_road_edge")):
+                continue
+            pts = np.asarray(ch.get("n") or (), np.float64)
+            if pts.ndim == 2 and len(pts) >= 2 and pts.shape[1] >= 3 and np.isfinite(pts[:, 2]).all():
+                arr, zar = pts[:, :2], pts[:, 2]
+                hw_s = 0.5 * float(ch.get("w") or 2.0)
+                surf_roads.append((hw_s, arr, zar, arr.min(axis=0) - hw_s, arr.max(axis=0) + hw_s))
+    for oth in (others or ()):
+        if len(oth) < 7:
+            continue
+        _oi, hw_o, oxy, _rid_o, is_tun_o, oz, is_br_o = oth[:7]
+        if is_tun_o or is_br_o or oz is None or float(hw_o) < 1.0:
+            continue
+        arr = np.asarray(oxy, np.float64)
+        if arr.ndim != 2 or len(arr) < 2:
+            continue
+        arr = arr[:, :2]
+        zar = np.asarray(oz, np.float64).reshape(-1)
+        if len(zar) != len(arr) or not np.isfinite(zar).all():
+            continue
+        hw_s = float(hw_o)
+        surf_roads.append((hw_s, arr, zar, arr.min(axis=0) - hw_s, arr.max(axis=0) + hw_s))
+    if not twin_floors and not surf_roads and g_fn is None:
+        return
+    replacements = {}
+    for idx_c, c in enumerate(chunks):
+        if not (c.get("tunnel") and not c.get("no_tube") and c.get("wall_lr") and len(c.get("n") or ()) >= 2):
+            continue
+        th = float(c.get("tunnel_h") or default_th)
+        is_tall_conc = bool(th >= 4.85 and c.get("concrete") and th < float(default_th) - 0.1)
+        is_low_twin = bool(th < 4.2 and c.get("twin_roads") and g_fn is not None)
+        if th >= 4.85 and not is_tall_conc:
+            continue
+        n = np.asarray(c["n"], np.float64)
+        wlr = np.asarray(c["wall_lr"], np.float64)
+        if len(wlr) != len(n):
+            continue
+        xy, z = n[:, :2], n[:, 2]
+        hw = 0.5 * float(c["w"]) + float(shoulder)
+        has_wide_wing = bool((wlr[:, 0] > hw + 0.6).any() or (wlr[:, 1] > hw + 0.6).any())
+        if not is_tall_conc and not is_low_twin and not has_wide_wing:
+            continue
+        own_rid = roads._tunnel_road(c.get("fid")) if c.get("fid") is not None else None
+        twins = set(c.get("twin_roads") or ())
+        d = np.gradient(xy, axis=0)
+        d /= np.maximum(dnp.hypot(*d.T), 1e-9)[:, None]
+        u = np.c_[-d[:, 1], d[:, 0]]
+        max_lat = max(float(np.max(wlr)), hw) + 1.0
+        c_lo, c_hi = xy.min(axis=0) - max_lat, xy.max(axis=0) + max_lat
+        max_dz = 0.0
+        min_upper_h = np.inf
+        upper_h_v = np.full(len(xy), np.inf, np.float64)
+        dz_hi_lim = 2.4 if is_tall_conc else 1.8
+        for rid_t, hp_t, txy, tz, tlo, thi in twin_floors:
+            if (thi < c_lo - hp_t).any() or (tlo > c_hi + hp_t).any():
+                continue
+            ta, tab = txy[:-1], np.diff(txy, axis=0)
+            tl2 = np.maximum((tab * tab).sum(axis=1), 1e-12)
+            for ri in range(len(xy)):
+                lim_l = float(wlr[ri, 0])
+                lim_r = float(wlr[ri, 1])
+                tc = np.clip(((xy[ri] - ta) * tab).sum(axis=1) / tl2, 0.0, 1.0)
+                proj = ta + tc[:, None] * tab
+                dd = dnp.hypot(xy[ri, 0] - proj[:, 0], xy[ri, 1] - proj[:, 1])
+                kk = int(np.argmin(dd))
+                d_val = float(dd[kk])
+                if d_val > max(lim_l, lim_r) + hp_t + 0.5:
+                    continue
+                lat_b = ((float(proj[kk, 0]) - float(xy[ri, 0])) * float(u[ri, 0])
+                         + (float(proj[kk, 1]) - float(xy[ri, 1])) * float(u[ri, 1]))
+                zt = float(tz[kk] + float(tc[kk]) * (tz[kk + 1] - tz[kk]))
+                dz = zt - float(z[ri])
+                if has_wide_wing or is_tall_conc:
+                    if d_val <= max(lim_l, lim_r) + 0.5 and -(lim_r + 0.5) <= lat_b <= (lim_l + 0.5):
+                        if 0.08 < dz <= dz_hi_lim and dz > max_dz:
+                            max_dz = dz
+                if is_low_twin and rid_t != own_rid and rid_t not in twins and dz >= 3.15:
+                    if -(lim_r + hp_t + 0.35) <= lat_b <= (lim_l + hp_t + 0.35):
+                        if dz < min_upper_h:
+                            min_upper_h = dz
+                        if dz < upper_h_v[ri]:
+                            upper_h_v[ri] = dz
+        g_max_dz = 0.0
+        g_min_dz = 0.0
+        g_dz_v = None
+        from_surf = False
+        if th < 4.2 and g_fn is not None and (surf_roads or is_low_twin):
+            try:
+                gv_c = np.asarray(g_fn(xy), np.float64)
+                if np.isfinite(gv_c).any():
+                    g_dz_v = gv_c - z
+                    g_max_dz = float(np.nanmax(g_dz_v))
+                    g_min_dz = float(np.nanmin(g_dz_v))
+            except Exception:
+                g_max_dz, g_min_dz, g_dz_v = 0.0, 0.0, None
+            if has_wide_wing and surf_roads and g_max_dz >= 4.25:
+                dz_cap = min(1.2, g_max_dz - 3.95)
+                for hw_s, sxy, sz, slo, shi in surf_roads:
+                    if (shi < c_lo).any() or (slo > c_hi).any():
+                        continue
+                    sa, sab = sxy[:-1], np.diff(sxy, axis=0)
+                    sl2 = np.maximum((sab * sab).sum(axis=1), 1e-12)
+                    for ri in range(len(xy)):
+                        lim_l = float(wlr[ri, 0])
+                        lim_r = float(wlr[ri, 1])
+                        tc = np.clip(((xy[ri] - sa) * sab).sum(axis=1) / sl2, 0.0, 1.0)
+                        proj = sa + tc[:, None] * sab
+                        dd = dnp.hypot(xy[ri, 0] - proj[:, 0], xy[ri, 1] - proj[:, 1])
+                        kk = int(np.argmin(dd))
+                        if float(dd[kk]) > max(lim_l, lim_r) + hw_s:
+                            continue
+                        lat_b = ((float(proj[kk, 0]) - float(xy[ri, 0])) * float(u[ri, 0])
+                                 + (float(proj[kk, 1]) - float(xy[ri, 1])) * float(u[ri, 1]))
+                        if -(lim_r + hw_s) <= lat_b <= (lim_l + hw_s):
+                            zs = float(sz[kk] + float(tc[kk]) * (sz[kk + 1] - sz[kk]))
+                            dz = zs - float(z[ri])
+                            if 0.12 < dz <= dz_cap and dz > max_dz:
+                                max_dz = dz
+                                from_surf = True
+        if max_dz > 0.08:
+            target_th = max_dz + 3.65
+            if th < 4.2 and g_max_dz >= 4.40:
+                target_th = max(target_th, 4.25)
+            cap_hi = float(default_th) if is_tall_conc else 4.85
+            if is_tall_conc and g_fn is not None:
+                try:
+                    gv_tc = np.asarray(g_fn(xy), np.float64)
+                    if np.isfinite(gv_tc).any():
+                        g_max_tc = float(np.nanmax(gv_tc - z))
+                        cap_hi = min(cap_hi, max(th, g_max_tc - 0.15))
+                except Exception:
+                    cap_hi = th
+            if th < min(cap_hi, target_th):
+                c["tunnel_h"] = round(min(cap_hi, target_th), 3)
+            if not from_surf and float(c.get("tunnel_h") or default_th) < float(default_th) - 0.05:
+                c["concrete"] = True
+        elif is_low_twin and g_min_dz >= 4.05:
+            safe_cap = min(4.45, g_min_dz - 0.15)
+            if np.isfinite(min_upper_h):
+                safe_cap = min(safe_cap, min_upper_h - 0.18)
+            if safe_cap >= max(th + 0.20, 3.88):
+                c["tunnel_h"] = round(safe_cap, 3)
+                c["concrete"] = True
+            elif np.isfinite(min_upper_h) and g_dz_v is not None and len(xy) >= 6:
+                v_cap = np.minimum(4.45, g_dz_v - 0.15)
+                v_cap = np.where(np.isfinite(upper_h_v), np.minimum(v_cap, upper_h_v - 0.12), v_cap)
+                clear_m = np.isfinite(v_cap) & (v_cap >= max(th + 0.20, 3.98))
+                if clear_m.any() and not clear_m.all():
+                    s_v = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy, axis=0).T))]
+                    runs = []
+                    ri0 = 0
+                    while ri0 < len(xy):
+                        ri1 = ri0
+                        while ri1 + 1 < len(xy) and bool(clear_m[ri1 + 1]) == bool(clear_m[ri0]):
+                            ri1 += 1
+                        runs.append((ri0, ri1, bool(clear_m[ri0])))
+                        ri0 = ri1 + 1
+                    if any(is_cl and (s_v[b] - s_v[a]) >= 3.0 for a, b, is_cl in runs):
+                        port_c = c.get("portal") or (False, False)
+                        pieces = []
+                        for k_r, (a, b, is_cl) in enumerate(runs):
+                            ia = a if k_r == 0 else max(0, a - 1)
+                            ib = b + 1
+                            if ib - ia < 2:
+                                continue
+                            p0_r = bool(port_c[0]) if k_r == 0 else False
+                            p1_r = bool(port_c[1]) if k_r == len(runs) - 1 else False
+                            if is_cl and (s_v[b] - s_v[a]) >= 3.0:
+                                th_r = round(float(np.min(v_cap[a:b + 1])), 3)
+                                pc = _slice_tube_chunk(c, ia, ib, p0_r, p1_r, th_r)
+                                pc["concrete"] = True
+                                pc["_split_lifted"] = True
+                            else:
+                                pc = _slice_tube_chunk(c, ia, ib, p0_r, p1_r)
+                            pieces.append(pc)
+                        if len(pieces) >= 2:
+                            replacements[idx_c] = pieces
+    if replacements:
+        out = []
+        for idx_c, c in enumerate(chunks):
+            if idx_c in replacements:
+                out.extend(replacements[idx_c])
+            else:
+                out.append(c)
+        chunks[:] = out
+
+
 def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_lines, default_th, shoulder):
-    """Cap tunnel_h under crossing surface roads/walkways and higher stacked tunnel bores."""
+    """Cap tunnel_h under crossing surface roads/walkways, overhead bridge decks, and higher stacked tunnel bores."""
     walk_cls = getattr(roads, "WALK_TUNNEL_CLASSES", ())
     all_bore_polys = []
+    bridge_decks = []
     seen_bore_sigs = set()
     for pfid, psp, pxy, pz, _plon in (parts or ()):
         arr = np.asarray(pxy, np.float64)[:, :2]
@@ -945,12 +1359,21 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                 hp_d = 0.5 * float(ch.get("w") or 7.0)
                 is_walk_d = ch.get("cls") in walk_cls
                 all_bore_polys.append((rid_d, hp_d, is_walk_d, arr_d, zar_d, arr_d.min(axis=0), arr_d.max(axis=0)))
+        elif (not ch.get("tunnel") and ch.get("deck") and ch.get("fixed")
+              and not ch.get("surface_ref") and ch.get("n") is not None and len(ch["n"]) >= 2):
+            pts_b = np.asarray(ch["n"], np.float64)
+            if pts_b.ndim == 2 and pts_b.shape[1] >= 3 and np.isfinite(pts_b[:, 2]).all():
+                arr_b, zar_b = pts_b[:, :2], pts_b[:, 2]
+                hp_b = 0.5 * float(ch.get("w") or 6.0)
+                bridge_decks.append((hp_b, arr_b, zar_b, arr_b.min(axis=0), arr_b.max(axis=0)))
     replacements = {}
     for idx_c, c in enumerate(chunks):
         if not (c.get("tunnel") and not c.get("no_tube") and len(c["n"]) >= 2):
             continue
+        if c.get("_split_lifted"):
+            continue
         th = float(c.get("tunnel_h") or default_th)
-        if th <= 3.45:
+        if th <= 3.45 or th > float(default_th) + 0.50:
             continue
         n = np.asarray(c["n"], np.float64)
         xy, z = n[:, :2], n[:, 2]
@@ -976,6 +1399,7 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
         grade_s = np.abs(np.gradient(z_s, s_q)) if tot_len > 1e-6 else np.zeros(nsamp, np.float64)
         surf_cross = []
         surf_para = []
+        surf_own = []
         for ln in others:
             if (len(ln) >= 5 and ln[4]) or (len(ln) >= 7 and ln[6]):
                 continue
@@ -987,6 +1411,8 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                 ln_rid = ln[3] if len(ln) >= 4 else None
                 if own_roads is not None:
                     if ln_rid in own_roads:
+                        if th <= 5.5 and c.get("concrete") and float(c["w"]) >= 10.0:
+                            surf_own.append(ln[:3])
                         continue
                 elif not is_cross:
                     continue
@@ -1014,32 +1440,55 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
             and (own_roads is None or rid_b not in own_roads)
             and float(np.max(zar)) >= float(np.min(z)) + 3.45
         ]
-        if not surf_cross and not surf_para and not upper_bores:
+        near_bridges = [
+            (hp_b, arr, zar)
+            for hp_b, arr, zar, blo, bhi in bridge_decks
+            if not ((bhi < c_lo).any() or (blo > c_hi).any())
+            and float(np.max(zar)) >= float(np.min(z)) + 3.45
+        ]
+        if not surf_cross and not surf_para and not surf_own and not upper_bores and not near_bridges:
             continue
         oth_c = fast.Others(surf_cross) if surf_cross else None
         oth_p = fast.Others(surf_para) if surf_para else None
+        oth_own = fast.Others(surf_own) if surf_own else None
         port_c = c.get("portal") or (False, False)
         q_pts = []
         q_rows = []
+        q_is_para_edge = []
+        q_is_own = []
         for si in range(nsamp):
             sv_i = float(s_q[si])
-            near_port_i = (port_c[0] and sv_i < 8.0) or (port_c[1] and (tot_len - sv_i) < 8.0)
-            hl_i = max(0.25, float(wl_s[si]) - 0.25)
-            hr_i = max(0.25, float(wr_s[si]) - 0.25)
+            near_port_i = (port_c[0] and sv_i < 10.0) or (port_c[1] and (tot_len - sv_i) < 10.0)
+            hl_i = max(0.25, float(wl_s[si]))
+            hr_i = max(0.25, float(wr_s[si]))
             if oth_c is not None:
                 for off in (-hr_i, -0.5 * hr_i, 0.0, 0.5 * hl_i, hl_i):
                     q = xy_s[si] + left[si] * off
                     if not oth_c.clear(q, None, 0.45):
                         q_pts.append(q)
                         q_rows.append(si)
+                        q_is_para_edge.append(False)
+                        q_is_own.append(False)
             if oth_p is not None:
-                p_offs = (0.0,) if near_port_i else (-hr_i, -0.5 * hr_i, 0.0, 0.5 * hl_i, hl_i)
-                for off in p_offs:
+                for off in (-hr_i, -0.5 * hr_i, 0.0, 0.5 * hl_i, hl_i):
                     q = xy_s[si] + left[si] * off
-                    if not oth_p.clear(q, None, 0.0):
+                    p_pad = 0.75 if (near_port_i and off != 0.0) else 0.0
+                    if not oth_p.clear(q, None, p_pad):
                         q_pts.append(q)
                         q_rows.append(si)
+                        q_is_para_edge.append(bool(near_port_i and off != 0.0))
+                        q_is_own.append(False)
+            if oth_own is not None and near_port_i:
+                for off in (-hr_i, -0.5 * hr_i, 0.5 * hl_i, hl_i):
+                    q = xy_s[si] + left[si] * off
+                    if not oth_own.clear(q, None, 0.75):
+                        q_pts.append(q)
+                        q_rows.append(si)
+                        q_is_para_edge.append(True)
+                        q_is_own.append(True)
         samp_gmin = np.full(nsamp, np.inf, np.float64)
+        own_hit_mask = np.zeros(nsamp, dtype=bool)
+        min_cap_h = 3.42 if float(c["w"]) >= 10.0 else 3.35
         if q_pts:
             try:
                 pts_q = np.vstack(q_pts)
@@ -1047,12 +1496,40 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                 if getattr(tunnels, "stage", None) is not None and getattr(tunnels, "_stage_ground", None) is not None:
                     gs_q = np.asarray(tunnels._stage_ground(pts_q), np.float64)
                     g_q = np.where(np.isfinite(gs_q), np.minimum(g_q, gs_q), g_q)
-                for si, gv in zip(q_rows, g_q):
-                    if np.isfinite(gv) and float(gv) < samp_gmin[si]:
+                for si, gv, is_pe, is_ow in zip(q_rows, g_q, q_is_para_edge, q_is_own):
+                    if not np.isfinite(gv):
+                        continue
+                    h_pr_q = max(min_cap_h, min(4.02, 0.59 * th) + 0.45 * float(grade_s[si]))
+                    if is_pe:
+                        gv_rel = float(gv) - float(z_s[si])
+                        if gv_rel < h_pr_q + 0.05 or gv_rel >= th + 0.25:
+                            continue
+                    elif float(gv) < float(z_s[si]) + h_pr_q + 0.05:
+                        continue
+                    if float(gv) < samp_gmin[si]:
                         samp_gmin[si] = float(gv)
+                        if is_ow:
+                            own_hit_mask[si] = True
             except Exception:
                 pass
         surf_hit_mask = np.isfinite(samp_gmin)
+        if near_bridges:
+            for hp_b, pxy_b, pz_b in near_bridges:
+                ab0, abb = pxy_b[:-1], np.diff(pxy_b, axis=0)
+                l2b = np.maximum((abb * abb).sum(axis=1), 1e-12)
+                for si in range(nsamp):
+                    zf_i = float(z_s[si])
+                    tcb = np.clip(((xy_s[si] - ab0) * abb).sum(axis=1) / l2b, 0.0, 1.0)
+                    projb = ab0 + tcb[:, None] * abb
+                    ddb = dnp.hypot(xy_s[si, 0] - projb[:, 0], xy_s[si, 1] - projb[:, 1])
+                    kkb = int(np.argmin(ddb))
+                    reach_b = max(float(wl_s[si]), float(wr_s[si])) + float(hp_b)
+                    if float(ddb[kkb]) <= reach_b:
+                        z_br = float(pz_b[kkb] + float(tcb[kkb]) * (pz_b[kkb + 1] - pz_b[kkb])) - 0.35
+                        h_prism_b = max(3.35, min(4.02, 0.59 * th) + 0.45 * float(grade_s[si]))
+                        if zf_i + max(3.50, h_prism_b + 0.05) <= z_br < zf_i + th + 0.45 and z_br < samp_gmin[si]:
+                            samp_gmin[si] = z_br
+                            surf_hit_mask[si] = True
         if upper_bores:
             for hp_b, pxy_u, pz_u in upper_bores:
                 au, abu = pxy_u[:-1], np.diff(pxy_u, axis=0)
@@ -1072,17 +1549,17 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
         if not np.isfinite(samp_gmin).any():
             continue
         cap_th = np.full(nsamp, th, np.float64)
+        req_th = np.full(nsamp, min_cap_h, np.float64)
         capped_mask = np.zeros(nsamp, dtype=bool)
+        has_twins = bool(c.get("twin_roads"))
         for si in range(nsamp):
-            if not np.isfinite(samp_gmin[si]):
-                continue
             zf_i = float(z_s[si])
             zf_req = zf_i
             exp_l = float(wl_s[si]) > hw + 0.6
             exp_r = float(wr_s[si]) > hw + 0.6
-            if exp_l or exp_r:
-                lim_l = (float(wl_s[si]) - 0.6) if exp_l else 0.0
-                lim_r = (float(wr_s[si]) - 0.6) if exp_r else 0.0
+            if exp_l or exp_r or has_twins:
+                lim_l = (float(wl_s[si]) - 0.6) if exp_l else (hw if has_twins else 0.0)
+                lim_r = (float(wr_s[si]) - 0.6) if exp_r else (hw if has_twins else 0.0)
                 reach_b = max(lim_l, lim_r)
                 for _rid_b, _hp_b, _wk_b, pxy, pz in near_bores:
                     a, ab = pxy[:-1], np.diff(pxy, axis=0)
@@ -1099,18 +1576,22 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                             if zt <= zf_i + 3.2 and zt > zf_req:
                                 zf_req = zt
             sv_i = float(s_q[si])
-            near_port_i = (port_c[0] and sv_i < 8.0) or (port_c[1] and (tot_len - sv_i) < 8.0)
-            h_prism_i = max(3.35, min(4.02, 0.59 * th) + 0.45 * float(grade_s[si]))
-            base_min_th = 3.35 if (bool(surf_hit_mask[si]) and not near_port_i) else h_prism_i
-            min_th_i = max(base_min_th, (zf_req - zf_i) + 3.35)
+            near_port_i = (port_c[0] and sv_i < 10.0) or (port_c[1] and (tot_len - sv_i) < 10.0)
+            h_prism_i = max(min_cap_h, min(4.02, 0.59 * th) + 0.45 * float(grade_s[si]))
+            twin_pad = 3.80 if (zf_req > zf_i + 0.15) else (3.65 if (has_twins and wlr is None and zf_req > zf_i + 0.05) else min_cap_h)
+            min_th_i = max(h_prism_i, (zf_req - zf_i) + twin_pad)
+            if th >= 6.0 and near_port_i:
+                min_th_i = max(min_th_i, 4.52)
+            req_th[si] = min_th_i
+            if not np.isfinite(samp_gmin[si]):
+                continue
             h_avail = samp_gmin[si] - zf_i
-            eff_min_i = max(min_th_i, h_prism_i) if h_avail >= h_prism_i + 0.05 else min_th_i
-            hi_lim_h = (th - 0.05) if near_port_i else (th + 0.45)
-            can_cap = (min_th_i + 0.18 <= h_avail) or (
-                not bool(surf_hit_mask[si]) and h_avail >= max(min_th_i, h_prism_i) + 0.12
-            )
+            eff_min_i = max(min_th_i, h_prism_i)
+            hi_lim_h = (th + 0.25) if near_port_i else (th + 0.45)
+            can_cap = h_avail >= eff_min_i + (0.05 if bool(surf_hit_mask[si]) else 0.12)
             if can_cap and eff_min_i + 0.05 <= h_avail < hi_lim_h:
-                target = max(eff_min_i, h_avail - 0.38)
+                pad_cap = 0.55 if bool(own_hit_mask[si]) else (0.38 if bool(surf_hit_mask[si]) else 0.12)
+                target = max(eff_min_i, h_avail - pad_cap)
                 if target < th - 0.25:
                     cap_th[si] = target
                     capped_mask[si] = True
@@ -1118,39 +1599,66 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
             continue
         th_min = float(np.min(cap_th[capped_mask]))
         if not port_c[0] and not port_c[1] and tot_len <= 70.0:
-            c["tunnel_h"] = round(th_min, 3)
-            if th_min < float(default_th) - 0.05:
-                c["concrete"] = True
+            th_all_use = min(th, max(th_min, float(np.max(req_th))))
+            if th_all_use < th - 0.15:
+                c["tunnel_h"] = round(th_all_use, 3)
+                if th_all_use < float(default_th) - 0.05:
+                    c["concrete"] = True
             continue
         cap_s = s_q[capped_mask]
         near_cap = np.array([float(np.min(np.abs(cap_s - float(sv)))) <= 8.0 for sv in s_c], dtype=bool)
-        min_port_len = 8.0
+        min_port_len = 12.0 if th <= 5.6 else 10.0
         cross_near_p0 = bool(port_c[0] and np.any(capped_mask & surf_hit_mask & (s_q < min_port_len)))
         cross_near_p1 = bool(port_c[1] and np.any(capped_mask & surf_hit_mask & ((tot_len - s_q) < min_port_len)))
-        if port_c[0] and not cross_near_p0:
-            near_cap[s_c < min_port_len] = False
+        if cross_near_p0:
+            near_cap[0] = True
+        elif port_c[0]:
+            near_cap[s_c < 8.0] = False
             near_cap[0] = False
-        if port_c[1] and not cross_near_p1:
-            near_cap[(tot_len - s_c) < min_port_len] = False
+        if cross_near_p1:
+            near_cap[-1] = True
+        elif port_c[1]:
+            near_cap[(tot_len - s_c) < 8.0] = False
             near_cap[-1] = False
         if not near_cap.any():
             continue
+        th_use = max(th_min, 4.52) if (th >= 6.0 and (cross_near_p0 or cross_near_p1)) else th_min
         if near_cap.all():
-            c["tunnel_h"] = round(th_min, 3)
-            if th_min < float(default_th) - 0.05:
-                c["concrete"] = True
+            th_use = min(th, max(th_use, float(np.max(req_th))))
+            if th_use < th - 0.15:
+                c["tunnel_h"] = round(th_use, 3)
+                if th_use < float(default_th) - 0.05:
+                    c["concrete"] = True
             continue
         idx_on = np.flatnonzero(near_cap)
         lo_lim = 1 if (port_c[0] and not cross_near_p0) else 0
         hi_lim = (len(xy) - 2) if (port_c[1] and not cross_near_p1) else (len(xy) - 1)
         m0 = max(lo_lim, int(idx_on[0]))
         m1 = min(hi_lim, int(idx_on[-1]))
+        # Ensure sparse segments containing capped overhead hits are not left in an uncapped tail.
+        if m1 < hi_lim and float(cap_s.max()) > float(s_c[m1]) + 0.5:
+            m1 = min(hi_lim, m1 + 1)
+        if m0 > lo_lim and float(cap_s.min()) < float(s_c[m0]) - 0.5:
+            m0 = max(lo_lim, m0 - 1)
+        # On short low-box chunks (th <= 5.6, L <= 36 m), carry the cap smoothly across a <= 10.5 m portal tail.
+        if th <= 5.6 and tot_len <= 36.0:
+            if port_c[1] and m1 < len(xy) - 1 and (tot_len - float(s_c[m1])) <= 10.5:
+                m1 = len(xy) - 1
+            if port_c[0] and m0 > 0 and float(s_c[m0]) <= 10.5:
+                m0 = 0
         if m1 == m0:
             if m1 + 1 <= hi_lim:
                 m1 += 1
             elif m0 - 1 >= lo_lim:
                 m0 -= 1
         if m1 < m0 + 1:
+            continue
+        in_sl = (s_q >= float(s_c[m0]) - 0.5) & (s_q <= float(s_c[m1]) + 0.5)
+        th_req_sl = float(np.max(req_th[in_sl])) if in_sl.any() else 3.35
+        mid_has_port = (port_c[0] and m0 == 0) or (port_c[1] and m1 == len(xy) - 1)
+        th_mid = max(th_min, 4.52) if (th >= 6.0 and mid_has_port) else th_min
+        th_mid = min(th, max(th_mid, th_req_sl))
+        if th_mid >= th - 0.15:
             continue
         pieces = []
         if m0 > 0:
@@ -1159,9 +1667,9 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
             c, m0, m1 + 1,
             port_c[0] if m0 == 0 else False,
             port_c[1] if m1 == len(xy) - 1 else False,
-            th_min,
+            th_mid,
         )
-        if th_min < float(default_th) - 0.05:
+        if th_mid < float(default_th) - 0.05:
             mid_ch["concrete"] = True
         pieces.append(mid_ch)
         if m1 < len(xy) - 1:
@@ -1183,6 +1691,7 @@ def fit(roads, tunnels, cells, chunks, parts):
     import roadmesh
     if not ON or getattr(tunnels, "_ground", None) is None:
         return chunks
+    _decouple_overtall_stacked_caverns(roads, chunks, parts, roadmesh.TUNNEL_H, roadmesh.TUNNEL_SHOULDER)
     _ensure_border_twinned_tubes(roads, chunks, parts, roadmesh.TUNNEL_SHOULDER, roadmesh.TUNNEL_H)
     todo = [c for c in chunks if c.get("tunnel") and not c.get("no_tube") and len(c["n"]) >= 2]
     if not todo:
@@ -1196,12 +1705,22 @@ def fit(roads, tunnels, cells, chunks, parts):
     walk_lines = _surface_walk_lines(roads, cells, tunnels.frame)
     _retract_orphan_twin_walls(roads, tunnels, cells, fit_box, chunks, parts, others, walk_lines, roadmesh.TUNNEL_SHOULDER)
     _clamp_border_sibling_walls(roads, chunks, parts, roadmesh.TUNNEL_SHOULDER, roadmesh.TUNNEL_H)
+    _raise_twin_tube_headroom(roads, chunks, parts, roadmesh.TUNNEL_H, roadmesh.TUNNEL_SHOULDER, tunnels=tunnels, others=others)
     chunks = _align_flare_joint_heights(chunks, roadmesh.TUNNEL_H, roadmesh.TUNNEL_SHOULDER)
     _trim_height_step_joint_overlaps(chunks, roadmesh.TUNNEL_H)
     chunks = _cap_chunk_th_under_surface(
         roads, tunnels, chunks, parts, others, walk_lines, roadmesh.TUNNEL_H, roadmesh.TUNNEL_SHOULDER,
     )
+    import winding_bore
+    if winding_bore.is_on():
+        chunks = winding_bore.reconcile_portal_chunks(
+            roads, chunks, parts, default_th=roadmesh.TUNNEL_H, shoulder=roadmesh.TUNNEL_SHOULDER,
+        )
     _trim_height_step_joint_overlaps(chunks, roadmesh.TUNNEL_H)
+    _retract_orphan_twin_walls(
+        roads, tunnels, cells, fit_box, chunks, parts, others, walk_lines, roadmesh.TUNNEL_SHOULDER,
+        check_open_z=True,
+    )
     todo = [c for c in chunks if c.get("tunnel") and not c.get("no_tube") and len(c["n"]) >= 2]
     for c in todo:
         n = np.asarray(c["n"], np.float64)
@@ -1251,7 +1770,10 @@ def fit(roads, tunnels, cells, chunks, parts):
             out = -t if e == 0 else t
             p = xy[at]
             zf_e = float(z[at])
-            own = _through(others, p, hw, own_roads=own_roads)
+            own = {
+                k for k in _through(others, p, hw, own_roads=own_roads)
+                if not (others[k][3] is None and not others[k][4] and not others[k][6] and _crossing(others[k][2], p, t))
+            }
             non_own = [ln for ln in others if ln[0] not in own]
             lvl_non_own = [ln for ln in non_own if _same_level_line(ln, p, zf_e, th)]
             oth = fast.Others([ln[:3] for ln in lvl_non_own])
@@ -1313,16 +1835,13 @@ def fit(roads, tunnels, cells, chunks, parts):
             wet = c.get("uw_cover") and th < roadmesh.TUNNEL_H - 0.05
             if wet and wing_roads is None:
                 wing_roads = fast.Others([ln[:3] for ln in others])
-            wing_ok = []
-            for sg, reach in zip((1.0, -1.0), sides):
-                ok = reach >= FACE_SIDE - 1e-9
-                if ok:
-                    lp = [p + ul * sg * (hw + reach + 0.5) + out * s for s in ws]
-                    ok = all(oth.clear(q, None, ROAD_GAP) for q in lp)
-                    if ok and wet:
-                        ok = all(wing_roads.clear(p + ul * sg * (hw + reach + offset) + out * s, None, ROAD_GAP)
-                                 for s in ws for offset in (0.0, LOOKS[1][9]))
-                wing_ok.append(ok)
+            if wet:
+                for si_w, (sg, reach) in enumerate(zip((1.0, -1.0), sides)):
+                    if wing_ok[si_w]:
+                        wing_ok[si_w] = all(
+                            wing_roads.clear(p + ul * sg * (hw + reach + offset) + out * s, None, ROAD_GAP)
+                            for s in ws for offset in (0.0, LOOKS[1][9])
+                        )
             # (ROAD_OVER_ON: which of the headwall's ground samples lie on another road's carriageway, a road crossing
             # over the mouth among them: one through it at more than 45 degrees to the tube, not its own approach)
             over = None

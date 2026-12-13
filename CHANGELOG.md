@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.7.0
+
+### `v1.11.3-beta` Compatibility Fix, Wave 4-12 Global Archetype Fixes & Full Lua/Solver Hardening
+- **`v1.11.3-beta` (`earthfast` `700`) capability routing & `dev.728` added-module support (`resources/patch_server.py`):** Fixes the issue on `BeamNG.Earth v1.11.3-beta` where `fast.MIN_VERSION = 700` routed to `server_v5` (`dev.728`) and crashed `revisit.scope(local=True)` (`TypeError`) during secondary loading passes, causing initially fixed bridges to revert and persist broken in cache. Capability-detects `admit` + `revisit.scope(local=...)` to route `v1.11.3-beta` cleanly to `server_v4` (`86` modules) while adding `V5_ADDED_OVERLAY_MODULES` install/restore support for `dev.728` (`96` modules). Invalidates prior cached tile plans (`PLANS_FORMAT = 9103` on `v3`, `9121` on `v4`, `9221` on `v5`).
+- **Wave 4-12 Stratified Archetype Fixes (`905 / 2,615` archetypes cleared covering `6,582,120 / 8,949,780 = 73.55%` worldwide structures; Top-50 Global Bridges `49 / 50 = 98.0%`):**
+  - *Bridges, Decks & Overpasses (`roads.py`, `roadmesh.py`, `cdae.py`):* Fixes `n == 3` and penultimate-vertex crest dihedral tent folds, symmetric staggered twin leveling with `2..6 m` soffit fade protection, row-aligned `_rp_orig` deck-skin reach parity, perpendicular rib-separation dihedral easing, uppermost overlapping deck mark snapping, and `_smooth_trimmed_abut_notch` chamfer parity across deck skins.
+  - *Stacked Viaducts, Underpasses & Solvers (`grading.py`, `gradesep.py`, `amg_esdf.py`, `clothoid_ease.py`, `spectral_cert.py`, `hermite_twist.py`, `jointsolver.py`, `harmonic_seam.py`):* Protects sibling underpass troughs during peel checks, pins grade-separated dipped underpasses/abutments against two-hop snap domino lifts, splits diamond/dumbbell mid-polyline T-junctions on choked steep fallbacks, and adds exact upper-envelope grade-cap projection, 3-tier stacked middle-deck equilibrium, and Tarjan-SPFA cycle detection.
+  - *Tunnels & Railways (`portals.py`, `tunnellids.py`, `railways.py`, `railprofile.py`, `winding_bore.py`):* Adds split-lift clear stacked sub-run headroom preservation, `th >= 3.95 m` vault crown lateral cull parity, and multi-bore/railway crossing clearance hardening.
+- **Client Lua `NaN`/`inf`/`nil` Hardening (`mod/beamng_earth/lua/`):** Guards streaming terrain, governor token bucket, wet/aquaplane tire physics, winter AI floors, road geometry, and rebase paths against non-finite inputs across `189 / 189` Lua test checks.
+
 ## v0.6.17
 
 ### Wave 3 Archetype Fixes: Underpass Prisms, Skewed Decks, Cross-Cell Railways & Low-Arch Skirts

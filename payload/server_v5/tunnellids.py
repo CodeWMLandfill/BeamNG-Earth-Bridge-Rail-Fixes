@@ -480,6 +480,11 @@ def lids_of(tunnels, roads, z_at, walk_roads=()):
                 continue
             zj = max(min(min(banks), z1, z2), fm + lid_min_clear)
             out.append((seg, np.full(len(seg), zj), thw + TUNNEL_KEEP_M))
+    import winding_bore
+    if winding_bore.is_on() and out:
+        out = winding_bore.reconcile_lids(
+            tunnels, out, z_at=z_at, soil_m=float(TUNNEL_SOIL_M), min_arch_clear_m=float(LID_ARCH_CLEAR_M),
+        )
     return out
 
 

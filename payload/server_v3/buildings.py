@@ -3764,9 +3764,14 @@ def _passages(rings, attrs, looks, mins, bridges_xy, decks=None, ground_at=None)
         if not lines or road_through(ring, lines) < 3.0 or (not decks and (not bridge_own or mh > PASSAGE_BOTTOM_M)):
             R.append(ring), A.append(at), L.append(look), M.append(mh)
             continue
+        hit_idx = [k for k, ln in enumerate(lines) if road_through(ring, [ln]) >= 3.0]
+        if not hit_idx:
+            R.append(ring), A.append(at), L.append(look), M.append(mh)
+            continue
         c = ring.mean(0)
         best = None
-        for k, ln in enumerate(lines):
+        for k in hit_idx:
+            ln = lines[k]
             for q in range(len(ln) - 1):
                 a, b = ln[q], ln[q + 1]
                 ab = b - a
@@ -3784,9 +3789,10 @@ def _passages(rings, attrs, looks, mins, bridges_xy, decks=None, ground_at=None)
         z_lo = z_hi = zd                # (the lowest and highest deck of the stack through it: PASSAGE_STACK_M)
         if decks:                       # (as wide as every deck through it at about this height, PASSAGE_MARGIN_M more)
             a_, b_ = np.inf, -np.inf
-            for k, ln in enumerate(lines):
+            for k in hit_idx:
+                ln = lines[k]
                 w_ = float(decks[k][2]) if len(decks[k]) > 2 else None
-                if w_ is None or road_through(ring, [ln]) < 3.0:
+                if w_ is None:
                     continue
                 d_ = np.diff(ln, axis=0)
                 t_ = np.clip(((c - ln[:-1]) * d_).sum(1) / np.maximum((d_ * d_).sum(1), 1e-9), 0.0, 1.0)
@@ -3807,7 +3813,17 @@ def _passages(rings, attrs, looks, mins, bridges_xy, decks=None, ground_at=None)
                 lo_w, hi_w = min(lo_w, a_ - PASSAGE_MARGIN_M), max(hi_w, b_ + PASSAGE_MARGIN_M)
         h = at.get("height")
         own = look is not None          # (a building's part carries its own height over its bottom, a building its top)
-        top = (mh + float(h) if own else float(h)) if h is not None and np.isfinite(h) else mh + PASSAGE_H + 3.0
+        if h is not None and np.isfinite(h):
+            top = mh + float(h) if own else float(h)
+        else:
+            nf = at.get("num_floors")
+            if nf is not None and np.isfinite(nf) and float(nf) > 0.0:
+                cls_l = str(at.get("class") or "").lower()
+                fh = 4.5 if cls_l in INDUSTRIAL_CLASSES else (7.5 if cls_l in CHURCH_CLASSES else FLOOR_M)
+                est_h = float(nf) * fh
+                top = (mh + est_h) if own else est_h
+            else:
+                top = mh + PASSAGE_H + 3.0
         if zd is not None and ground_at is not None and np.isfinite(zd):
             # the deck's height over the ground the part is drawn on: its footprint's highest (base_z; at its centre,
             # the Golden Gate's north tower slab, its footprint up the shore, was drawn ~2 m higher than that took,
@@ -3821,6 +3837,8 @@ def _passages(rings, attrs, looks, mins, bridges_xy, decks=None, ground_at=None)
         else:
             low, cut = mh, mh + PASSAGE_H
         cut = min(cut, top)
+        if not bridge_own and not at.get("portal") and top <= cut + 1.0:
+            low = mh
         if low > mh + 0.5:                          # solid under the deck
             R.append(ring), A.append(dict(at, height=(low - mh) if own else low)), L.append(look), M.append(mh)
         for sgn, edge in ((1, hi_w), (-1, lo_w)):
@@ -4452,6 +4470,11 @@ ROAD_CLEAR_LINTEL_M = 2.5       # m of building over it at least (a storey), els
 ROAD_CLEAR_PIECES_MIN = 0.15    # share of a low mapped footprint its pieces off the road keep at least, else left out
 ROAD_CLEAR_SKIP_SUB = ("driveway", "parking_aisle", "drive-through")    # (a garage's drive, a lot's aisles, a drive-thru:
                                                                         # roofs over them are real)
+UNDERPASS_SERVICE_SUB = ("driveway", "parking_aisle")   # service subclasses still cleared when running under a bridge
+UNDERPASS_BRIDGE_PAD_M = 2.0                            # m outside a bridge deck half-width counting as its underpass
+DECK_CLEAR_UNDER_M = 0.9        # m below deck surface where a building intrudes into the deck slab / girders
+DECK_CLEAR_EDGE_M = 0.75        # m beyond deck half-width for curb/parapet clearance
+DECK_CLEAR_SLIVER_M2 = 15.0     # m2: tiny cut slivers left beside a viaduct deck are dropped
 # ... and the racetracks (OpenStreetMap highway=raceway, drawn 12 m wide unless mapped): a building on the racing
 # surface is cut back or left out as on a street (Spa-Francorchamps, Overture 2026-10-21.0: Microsoft's footprints
 # of 282 and 679 m2, 4.0 and 4.9 m from the track's centre line, stood on its asphalt). Only the clearance: a raceway
@@ -4460,12 +4483,82 @@ ROAD_CLEAR_CLASSES = THROUGH_CLASSES | {"service", "raceway"}
 ROAD_CLEAR_SKIP_CLS = CANOPY_CLASSES | BRIDGE_CLASSES | {"ship", "toll_booth", landmarks.LANDMARK}
 
 
+def _bridge_corridors_xy(frame, cells, x0, y0, lo, hi, urban_fn=None, widths=None, left_hand=False):
+    """[(seg (k, 4), half m, bbox (x0, y0, x1, y1))] of bridge parts near [lo, hi]^2 in tile-local coords."""
+    import roads as roadsmod
+    out = []
+    seen = set()
+    for f in cells:
+        bs = roadsmod.bridge_specs(f)
+        specs = None
+        for i in range(len(f.kind)):
+            if bs[i] is None:
+                continue
+            fid = str(f.ids[i])
+            if fid in seen:
+                continue
+            seen.add(fid)
+            if specs is None:
+                specs = roadsmod.road_specs(f, urban_fn, widths, left_hand)
+            sp = specs[i] if i < len(specs) else None
+            bw = float(sp.width) if sp is not None and np.isfinite(sp.width) and sp.width > 0 else PASSAGE_W
+            bh = bw / 2.0 + UNDERPASS_BRIDGE_PAD_M
+            for bp in roadsmod.bridge_parts(f, i):
+                if len(bp) < 2:
+                    continue
+                e, n = mapgeom.enu_xy(f, frame, np.asarray(bp, np.float64))
+                xy = np.stack([np.asarray(e, np.float64) - x0, np.asarray(n, np.float64) - y0], 1)
+                xlo, ylo = float(xy[:, 0].min()), float(xy[:, 1].min())
+                xhi, yhi = float(xy[:, 0].max()), float(xy[:, 1].max())
+                if xhi < lo - bh or xlo > hi + bh or yhi < lo - bh or ylo > hi + bh:
+                    continue
+                segs = np.concatenate([xy[:-1], xy[1:]], 1)
+                out.append((segs, bh, (xlo - bh, ylo - bh, xhi + bh, yhi + bh)))
+    return out
+
+
+def _polyline_under_bridge(xy, bridge_corridors):
+    """True when ground polyline xy (k, 2) crosses or passes inside any bridge corridor."""
+    if not bridge_corridors or len(xy) < 2:
+        return False
+    xlo, ylo = float(xy[:, 0].min()), float(xy[:, 1].min())
+    xhi, yhi = float(xy[:, 0].max()), float(xy[:, 1].max())
+    for bsegs, bh, (bx0, by0, bx1, by1) in bridge_corridors:
+        if xhi < bx0 or xlo > bx1 or yhi < by0 or ylo > by1:
+            continue
+        lim2 = bh * bh
+        for q in range(len(xy) - 1):
+            ax, ay = float(xy[q, 0]), float(xy[q, 1])
+            bx, by = float(xy[q + 1, 0]), float(xy[q + 1, 1])
+            s_x0, s_x1 = (ax, bx) if ax <= bx else (bx, ax)
+            s_y0, s_y1 = (ay, by) if ay <= by else (by, ay)
+            if s_x1 < bx0 or s_x0 > bx1 or s_y1 < by0 or s_y0 > by1:
+                continue
+            for m in range(len(bsegs)):
+                cx, cy, dx, dy = float(bsegs[m, 0]), float(bsegs[m, 1]), float(bsegs[m, 2]), float(bsegs[m, 3])
+                c_x0, c_x1 = (cx, dx) if cx <= dx else (dx, cx)
+                c_y0, c_y1 = (cy, dy) if cy <= dy else (dy, cy)
+                if s_x1 < c_x0 - bh or s_x0 > c_x1 + bh or s_y1 < c_y0 - bh or s_y0 > c_y1 + bh:
+                    continue
+                if _segs_cross_2d(ax, ay, bx, by, cx, cy, dx, dy):
+                    return True
+                if (
+                    _pt_seg_dist2(ax, ay, cx, cy, dx, dy) <= lim2
+                    or _pt_seg_dist2(bx, by, cx, cy, dx, dy) <= lim2
+                    or _pt_seg_dist2(cx, cy, ax, ay, bx, by) <= lim2
+                    or _pt_seg_dist2(dx, dy, ax, ay, bx, by) <= lim2
+                ):
+                    return True
+    return False
+
+
 def carriageway_segments(frame, road_layers, x0, y0, size=256.0, margin=60.0, urban_fn=None, widths=None,
                          left_hand=False, force=False):
     """(seg (S, 4): ax ay bx by relative to (x0, y0), half (S,): each segment's half width) of the ground
     carriageways near the square [x0, x0 + size]^2 of frame, drawn as the road tiles draw them (roads.build_tile's
     ground rings: road_specs(urban_fn, widths, left_hand), the placement's lines, the tapers), of the classes
-    ROAD_CLEAR_CLASSES (no driveways or lot aisles), or None (and with the clearance off, unless force)."""
+    ROAD_CLEAR_CLASSES (no standalone driveways or lot aisles, except service underpasses running beneath a bridge),
+    or None (and with the clearance off, unless force)."""
     import roads as roadsmod
     cells = [f for f in road_layers if f is not None and len(f.kind)]
     if not cells or not (ROAD_CLEAR_ON or force):
@@ -4476,6 +4569,7 @@ def carriageway_segments(frame, road_layers, x0, y0, size=256.0, margin=60.0, ur
     def taper_of(f):
         return roadsmod.road_tapers(f, urban_fn, widths, left_hand)
     lo, hi = -margin, size + margin
+    bridge_corridors = None
     segs, halves, seen = [], [], set()
     for f in cells:
         cls = f.attrs.get("class")
@@ -4489,8 +4583,17 @@ def carriageway_segments(frame, road_layers, x0, y0, size=256.0, margin=60.0, ur
             fid = str(f.ids[i])
             if fid in seen or str(cls[i]) not in ROAD_CLEAR_CLASSES:
                 continue
-            if roadsmod._rule_value(f.rules.get("subclass"), i) in ROAD_CLEAR_SKIP_SUB:
-                continue
+            sub_v = roadsmod._rule_value(f.rules.get("subclass"), i)
+            underpass_only = False
+            if sub_v in ROAD_CLEAR_SKIP_SUB:
+                if sub_v not in UNDERPASS_SERVICE_SUB:
+                    continue
+                if bridge_corridors is None:
+                    bridge_corridors = _bridge_corridors_xy(
+                        frame, cells, x0, y0, lo, hi, urban_fn=urban_fn, widths=widths, left_hand=left_hand)
+                if not bridge_corridors:
+                    continue
+                underpass_only = True
             if specs is None:
                 specs = roadsmod.road_specs(f, urban_fn, widths, left_hand)
             sp = specs[i] if i < len(specs) else None
@@ -4505,6 +4608,8 @@ def carriageway_segments(frame, road_layers, x0, y0, size=256.0, margin=60.0, ur
                 e, n = mapgeom.enu_xy(f, frame, ring)
                 xy = np.stack([np.asarray(e, np.float64) - x0, np.asarray(n, np.float64) - y0], 1)
                 if xy[:, 0].max() < lo or xy[:, 0].min() > hi or xy[:, 1].max() < lo or xy[:, 1].min() > hi:
+                    continue
+                if underpass_only and not _polyline_under_bridge(xy, bridge_corridors):
                     continue
                 if tapers is None:
                     tapers = roadsmod.joint_desc(copies.get(fid, [(f, i)]), taper_of)
@@ -4547,7 +4652,7 @@ def _spec_copy(spec, **kw):
     return s
 
 
-def road_clearance(items, carriageways, frame, x0, y0, elev, stats=None, passages=None):
+def road_clearance(items, carriageways, frame, x0, y0, elev, stats=None, passages=None, decks=None):
     """items (tile_buildings') with every clearable footprint (_clearable) kept off the carriageways
     (carriageway_segments' (seg, half), tile-relative like the rings; the ground at new corners read again):
     - cut back to their edges where that takes at most ROAD_CLEAR_SHARE of it (ROAD_CLEAR_ML_SHARE of a machine-learned
@@ -4560,6 +4665,8 @@ def road_clearance(items, carriageways, frame, x0, y0, elev, stats=None, passage
       ROAD_CLEAR_PIECES_MIN of it (a shed or kiosk on the road's line: the map has one of them wrong).
     passages: (seg, half) of the open tunnels (_open_tunnels: a building passage on the street's level): a footprint
     one runs into is a passage as above, never cut back or left out (the map says the road goes under it).
+    decks: bridge/viaduct decks [(xy, z, width)] relative to the tile: buildings whose 3D vertical interval intrudes
+    into a deck slab or its traffic headroom are clipped clear of the overlapping deck corridors.
     stats: a dict that gets the counts per outcome."""
     if not items:
         return items
@@ -4572,7 +4679,132 @@ def road_clearance(items, carriageways, frame, x0, y0, elev, stats=None, passage
         items = _clear_passages(items, passages, frame, x0, y0, elev, count)
     if ROAD_CLEAR_ON and carriageways is not None:
         items = _clear_roads(items, carriageways, frame, x0, y0, elev, count)
+    if ROAD_CLEAR_ON and decks:
+        items = _clear_decks(items, decks, frame, x0, y0, elev, count)
     return items
+
+
+def _deck_clearable(spec):
+    """A building that 3D bridge/viaduct deck clearance may trim or split."""
+    return (spec.cls not in ROAD_CLEAR_SKIP_CLS and spec.cls != "bridge_pier"
+            and not spec.deck and not spec.portal and not spec.ship)
+
+
+def _clear_decks(items, decks, frame, x0, y0, elev, count):
+    """Clip any non-bridge building whose 3D vertical span intrudes into a bridge/viaduct deck corridor."""
+    if not items or not decks or not (fast.AVAILABLE and getattr(fast._ef, "VERSION", 0) >= 243):
+        return items
+    d_segs, d_halves, d_zlo, d_zhi = [], [], [], []
+    for d in decks:
+        if len(d) < 2 or len(d[0]) < 2:
+            continue
+        xy = np.asarray(d[0], np.float64)[:, :2]
+        zz = np.asarray(d[1], np.float64).reshape(-1)
+        if len(zz) != len(xy):
+            continue
+        w = float(d[2]) if len(d) > 2 and d[2] is not None and np.isfinite(d[2]) else PASSAGE_W
+        hw = w / 2.0 + DECK_CLEAR_EDGE_M
+        for q in range(len(xy) - 1):
+            z0_, z1_ = float(zz[q]), float(zz[q + 1])
+            if not (np.isfinite(z0_) and np.isfinite(z1_)):
+                continue
+            d_segs.append([float(xy[q, 0]), float(xy[q, 1]), float(xy[q + 1, 0]), float(xy[q + 1, 1])])
+            d_halves.append(hw)
+            d_zlo.append(min(z0_, z1_))
+            d_zhi.append(max(z0_, z1_))
+    if not d_segs:
+        return items
+    d_segs = np.asarray(d_segs, np.float64)
+    d_halves = np.asarray(d_halves, np.float64)
+    d_zlo = np.asarray(d_zlo, np.float64)
+    d_zhi = np.asarray(d_zhi, np.float64)
+    s_x0 = np.minimum(d_segs[:, 0], d_segs[:, 2]) - d_halves
+    s_x1 = np.maximum(d_segs[:, 0], d_segs[:, 2]) + d_halves
+    s_y0 = np.minimum(d_segs[:, 1], d_segs[:, 3]) - d_halves
+    s_y1 = np.maximum(d_segs[:, 1], d_segs[:, 3]) + d_halves
+
+    out = []
+    for spec, g0, g1 in items:
+        if not _deck_clearable(spec):
+            out.append((spec, g0, g1))
+            continue
+        bz = base_z(spec, g0, g1)
+        zb = bz + float(spec.min_h or 0.0)
+        zt = zb + float(spec.height or 0.0)
+        ring = np.asarray(drawn_ring(spec), np.float64)[:, :2]
+        if len(ring) < 3:
+            out.append((spec, g0, g1))
+            continue
+        rx0, ry0 = float(ring[:, 0].min()), float(ring[:, 1].min())
+        rx1, ry1 = float(ring[:, 0].max()), float(ring[:, 1].max())
+        mask = (
+            (zt > d_zlo - DECK_CLEAR_UNDER_M)
+            & (zb < d_zhi + PASSAGE_CLEAR)
+            & (s_x1 >= rx0) & (s_x0 <= rx1)
+            & (s_y1 >= ry0) & (s_y0 <= ry1)
+        )
+        if not mask.any():
+            out.append((spec, g0, g1))
+            continue
+        sub_seg = np.ascontiguousarray(d_segs[mask], np.float64)
+        sub_half = np.ascontiguousarray(d_halves[mask], np.float64)
+        boxed = np.array([drawn_ring(spec) is not spec.ring], np.uint8)
+        off = np.array([0, len(ring)], np.int64)
+        out_xy, out_off, status, share, depth, _over = fast._ef.footprint_clear(
+            np.ascontiguousarray(ring, np.float64), off, boxed, sub_seg, sub_half,
+            ROAD_CLEAR_TOL_M, ROAD_CLEAR_MARGIN_M, max(ROAD_CLEAR_SHARE, ROAD_CLEAR_ML_SHARE), ROAD_CLEAR_STEP_M)
+        st = int(status[0])
+        if st == 0:
+            out.append((spec, g0, g1))
+            continue
+        if st == 1 and (share[0] > (ROAD_CLEAR_ML_SHARE if spec.ml else ROAD_CLEAR_SHARE)
+                        or (spec.ml and depth[0] > ROAD_CLEAR_ML_DEPTH_M)):
+            st = 2
+        if st == 1:
+            nr = np.asarray(out_xy[out_off[0]:out_off[1]], np.float64)
+            gr = _ground_up(frame, x0, y0, elev, [nr])[0]
+            if np.isfinite(gr).all():
+                ns = _spec_copy(spec, ring=nr, gring=gr)
+                if ns.holes:
+                    from polygon import Path
+                    pth = Path(nr)
+                    ns.holes = [h for h in ns.holes if pth.contains_points(np.asarray(h)[:, :2]).all()] or None
+                out.append((ns, float(gr.min()), float(gr.max())))
+                count(spec, "deck_trimmed")
+            else:
+                out.append((spec, g0, g1))
+            continue
+        if spec.ml:
+            count(spec, "deck_dropped")
+            continue
+        p_xy, p_off, owner, failed = fast._ef.footprint_pieces(
+            np.ascontiguousarray(ring, np.float64), off, sub_seg, sub_half,
+            ROAD_CLEAR_TOL_M, ROAD_CLEAR_MARGIN_M, ROAD_CLEAR_STEP_M)
+        if failed[0]:
+            count(spec, "deck_dropped")
+            continue
+        whole = abs(_area2(ring)) / 2.0
+        ps = []
+        for pi in range(len(owner)):
+            pr = np.asarray(p_xy[p_off[pi]:p_off[pi + 1]], np.float64)
+            if len(pr) >= 3 and abs(_area2(pr)) / 2.0 >= DECK_CLEAR_SLIVER_M2:
+                ps.append(pr)
+        kept = sum(abs(_area2(p)) / 2.0 for p in ps)
+        if not ps or kept < ROAD_CLEAR_PIECES_MIN * whole:
+            count(spec, "deck_dropped")
+            continue
+        gs = _ground_up(frame, x0, y0, elev, ps)
+        added = 0
+        for pr, gp in zip(ps, gs):
+            if not np.isfinite(gp).all():
+                continue
+            out.append((_spec_copy(spec, ring=pr, gring=gp, roof="flat", holes=None,
+                                   door=None, porch=False, stoop=None, sign=None,
+                                   steeple=False, tank=False, hf=False, skel=False, fr_house=False),
+                        float(gp.min()), float(gp.max())))
+            added += 1
+        count(spec, "deck_pieces" if added else "deck_dropped")
+    return out
 
 
 def _clear_rings(items):
@@ -5749,12 +5981,12 @@ def tile_buildings(frame, x0, y0, x1, y1, layers, elev, water=None, part_layers=
         isl = _toll_islands(frame, layers, parts_of, lines, x0, y0)
         if isl:
             out = _toll_mark(out, isl)
-    if carriageways is not None or tun_passages[0]:
+    if carriageways is not None or tun_passages[0] or decks:
         passages = None
         if tun_passages[0]:
             passages = (np.ascontiguousarray(np.concatenate(tun_passages[0]), np.float64),
                         np.ascontiguousarray(np.concatenate(tun_passages[1]), np.float64))
-        out = road_clearance(out, carriageways, frame, x0, y0, elev, clear_stats, passages=passages)
+        out = road_clearance(out, carriageways, frame, x0, y0, elev, clear_stats, passages=passages, decks=decks)
     return out
 
 

@@ -2058,9 +2058,24 @@ def _tile_parts(mark, frame, tile, zoom, g, buildings, left_hand, mph, gas_stati
     mark("build_tile")
     import railways
     rail_cells = bands.rail_cells(cells) if bands else cells
-    rcells = [road_cell(k) for k in roadsmod.cells_of_tile(frame, tx, ty, railways.REACH_M)]
+    cell_by_key = dict(zip(cell_keys, cells))
+    rkeys = roadsmod.cells_of_tile(frame, tx, ty, railways.REACH_M)
+    missing_rkeys = [k for k in rkeys if k not in cell_by_key]
+    if missing_rkeys:
+        try:
+            for k, cd in zip(missing_rkeys, mapcells.load_cells(_s.md, missing_rkeys, ("roads",))):
+                cell_by_key[k] = cd.layers.get("roads")
+        except pools.Abandoned:
+            raise
+        except Exception:
+            import revisit
+            revisit.fault()
+            for k in missing_rkeys:
+                cell_by_key[k] = road_cell(k)
+    rcells = [cell_by_key.get(k) for k in rkeys]
     if bands:
         rcells = bands.rail_cells(rcells)
+    _rground = _rfar = None
     rail_rec = rail_early = None    # (BNE_RAIL_ROAD_FIT: one record of the level crossings, the track made first from it,
     if railways.RAIL_ROAD_FIT:      # the decks here for the parts it drew)
         _rground = railways.point_ground(frame, elev, rkey)
@@ -2228,7 +2243,7 @@ def _tile_parts(mark, frame, tile, zoom, g, buildings, left_hand, mph, gas_stati
             source_elev=lambda la, lo: ground(frame, la, lo, _s.dem.sample(la, lo, zoom)),
             settings=cliff_settings, defer_strips=hasattr(tile, "box"))
         mark("cliffs")
-    rground = railways.point_ground(frame, elev, rkey)
+    rground = _rground if _rground is not None else railways.point_ground(frame, elev, rkey)
     fra_kits = None                 # (the US: the FRA inventory's gates and lamps, else the road classes')
     if getattr(_s, "fra", None) is not None:
         try:
@@ -2243,9 +2258,10 @@ def _tile_parts(mark, frame, tile, zoom, g, buildings, left_hand, mph, gas_stati
         try:
             # (the graded ground only near the tile, as the track's mesh reads it: the masts' spans reach 130 m out, and
             # asking the graded ground there made the grader plan every cell round the tile first)
-            c_ground = railways._mixed(rground, railways.point_ground(
-                frame, lambda la, lo: ground(frame, la, lo, _s.dem.sample(la, lo, zoom)), ("raw",) + tuple(rkey)),
-                roadsmod.tile_bbox(tx, ty))
+            if _rfar is None:
+                _rfar = railways.point_ground(
+                    frame, lambda la, lo: ground(frame, la, lo, _s.dem.sample(la, lo, zoom)), ("raw",) + tuple(rkey))
+            c_ground = railways._mixed(rground, _rfar, roadsmod.tile_bbox(tx, ty))
             _bx, _by = roadsmod.tile_bbox(tx, ty)[:2]
             c_rows, c_wires = catenary.build(frame, tx, ty, rcells, c_ground,
                                              [np.asarray(sp.ring, np.float64) + [_bx, _by] for sp, _g0, _g1 in (items or [])], country)
@@ -2258,10 +2274,12 @@ def _tile_parts(mark, frame, tile, zoom, g, buildings, left_hand, mph, gas_stati
     if rail_early is not None:      # (made above, before the decks: BNE_RAIL_ROAD_FIT)
         (P.rmesh, rail_decks), rail_props = rail_early, rail_early_props
     else:
+        if _rfar is None:
+            _rfar = railways.point_ground(
+                frame, lambda la, lo: ground(frame, la, lo, _s.dem.sample(la, lo, zoom)),
+                ("raw",) + tuple(rkey))
         P.rmesh, rail_decks = railways.tile_mesh(frame, tx, ty, rcells, rground,
-                                   far_ground=railways.point_ground(
-                                       frame, lambda la, lo: ground(frame, la, lo, _s.dem.sample(la, lo, zoom)),
-                                       ("raw",) + tuple(rkey)),
+                                   far_ground=_rfar,
                                    return_decks=True, load=road_cell,
                                    bed_elev=getattr(getattr(_s, "plan_store", None), "elev", None), furniture=rail_props,
                                    under=((lambda xy: buildingsmod._under_bridges(_bridge_fps, xy))

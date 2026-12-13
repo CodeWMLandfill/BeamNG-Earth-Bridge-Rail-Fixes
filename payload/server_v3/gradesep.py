@@ -38,7 +38,7 @@ log = logging.getLogger("earthd.gradesep")
 MODE = os.environ.get("BNE_GRADESEP", "tunnels")
 ON = MODE == "on"
 TUNNELS = MODE in ("on", "tunnels")
-VERSION = 3             # in MapData.versions(): every cell's ranges (cell_facts) and tiles made again on a change
+VERSION = 8             # in MapData.versions(): every cell's ranges (cell_facts) and tiles made again on a change
 DEM_ZOOM = 15
 SEP_M = 4.0             # m the upper line's ground stands above the lower one's (medians of four heights each)
 SIDE_M = 2.0            # m ... at least, on each side of each line
@@ -57,6 +57,8 @@ GAP_SHARE = 1.0         # one shorter than this times the longer deck it joins (
 TOUCH_M = 1.0           # m: ends this close are joined
 TURN_COS = 0.7          # a span goes on onto a joined line turning less than ~45 degrees
 SHORT_ROAD_TUNNEL_M = 80.0  # m: a road's tunnel this short crossed by a ground line ...
+MIN_UNDERPASS_TUNNEL_M = 4.0  # m: shorter isolated road-tunnel stubs are not open-air underpasses
+STUB_END_TOL_M = 0.5          # m: a crossing this close to a tunnel chain's free portal is a T-junction, not a pass-through
 UNDERPASS_COVER_M = 12.0    # ... with less ground over it than this (over its approaches PORTAL_OUT_M past its portals)
 PORTAL_OUT_M = 10.0         # is an underpass: ground under the line over it, which gets the bridge (_underpasses)
 CUT_SIDE_M = (15.0, 25.0, 35.0, 45.0)  # m along the line over a longer one's crossing where its ground is read either
@@ -340,8 +342,10 @@ def _sea_floor_blocked_tunnels(md, frame, pts, starts, kinds, halves, groups, la
                        np.interp(max(0.0, sc - half_span), s_r, rp[:, 1])])
         e1 = np.array([np.interp(min(s_r[-1], sc + half_span), s_r, rp[:, 0]),
                        np.interp(min(s_r[-1], sc + half_span), s_r, rp[:, 1])])
+        tp_t = pts[starts[t_i]:starts[t_i + 1]]
+        p0_t, p1_t = tp_t[0], tp_t[-1]
         spans.append((t_i, half_span, len(qpts)))
-        qpts.extend([pt, e0, e1])
+        qpts.extend([pt, e0, e1, p0_t, p1_t])
     qarr = np.asarray(qpts, np.float64)
     try:
         la_q, lo_q, _ = frame.enu_to_geodetic(qarr[:, 0], qarr[:, 1], 0.0)
@@ -350,12 +354,18 @@ def _sea_floor_blocked_tunnels(md, frame, pts, starts, kinds, halves, groups, la
         return keep
     by_t = {}
     for t_i, half_span, q0 in spans:
-        zu, z0, z1 = float(z_q[q0]), float(z_q[q0 + 1]), float(z_q[q0 + 2])
-        if not (np.isfinite(zu) and np.isfinite(z0) and np.isfinite(z1)):
+        zu, z0, z1, zp0, zp1 = (float(z_q[q0]), float(z_q[q0 + 1]), float(z_q[q0 + 2]),
+                                float(z_q[q0 + 3]), float(z_q[q0 + 4]))
+        if not (np.isfinite(zu) and np.isfinite(z0) and np.isfinite(z1) and np.isfinite(zp0) and np.isfinite(zp1)):
             by_t[t_i] = False
             continue
-        max_deck = 0.5 * (z0 + z1) + 0.06 * min(half_span, 20.0)
-        blocked = (zu >= floor_m) and ((max_deck - deck_depth_m) < (floor_m + min_clear_m - 0.5))
+        flat_coastal = min(zp0, zp1) >= floor_m + 3.0 and (0.5 * (z0 + z1) - min(zp0, zp1)) < 2.0
+        if flat_coastal:
+            max_deck = 0.5 * (z0 + z1) + 0.03 * min(half_span, 20.0)
+            blocked = (zu >= floor_m) and ((max_deck - deck_depth_m) < (floor_m + min_clear_m))
+        else:
+            max_deck = 0.5 * (z0 + z1) + 0.06 * min(half_span, 20.0)
+            blocked = (zu >= floor_m) and ((max_deck - deck_depth_m) < (floor_m + min_clear_m - 0.5))
         by_t[t_i] = by_t.get(t_i, True) and blocked
     out_keep = keep.copy()
     for t_i, is_blk in by_t.items():
@@ -364,15 +374,155 @@ def _sea_floor_blocked_tunnels(md, frame, pts, starts, kinds, halves, groups, la
     return out_keep
 
 
+def _drop_stub_underpasses(pts, starts, kinds, keep):
+    """Keep micro-stub road tunnels (< MIN_UNDERPASS_TUNNEL_M total connected chain length) and
+    T-junction tunnels whose only ground-road contact lies at a free portal endpoint as tunnels
+    rather than opening them to ground and synthesizing overpass bridges over them."""
+    keep_arr = np.asarray(keep, bool)
+    kept_tun = np.flatnonzero((np.asarray(kinds) == 3) & keep_arr)
+    if not len(kept_tun):
+        return keep_arr
+    tun_idx = np.flatnonzero(np.asarray(kinds) == 3)
+    gnd_idx = np.flatnonzero((np.asarray(kinds) == 0) | (np.asarray(kinds) == 1))
+    ends = {}
+    lens = {}
+    for t_i in tun_idx.tolist():
+        tp = np.asarray(pts[starts[t_i]:starts[t_i + 1]], np.float64).reshape(-1, 2)
+        if len(tp) < 2:
+            ends[t_i] = (tp[0], tp[0]) if len(tp) == 1 else None
+            lens[t_i] = 0.0
+        else:
+            ends[t_i] = (tp[0], tp[-1])
+            lens[t_i] = float(np.sum(dnp.hypot(*np.diff(tp, axis=0).T)))
+
+    # Group connected road-tunnel pieces whose endpoints touch within TOUCH_M.
+    tun_list = tun_idx.tolist()
+    adj = {t_i: [] for t_i in tun_list}
+    for a_pos, t_a in enumerate(tun_list):
+        ea = ends[t_a]
+        if ea is None:
+            continue
+        for t_b in tun_list[a_pos + 1:]:
+            eb = ends[t_b]
+            if eb is None:
+                continue
+            if any(float(dnp.hypot(*(pa - pb))) <= TOUCH_M for pa in ea for pb in eb):
+                adj[t_a].append(t_b)
+                adj[t_b].append(t_a)
+
+    seen = set()
+    out_keep = keep_arr.copy()
+    gnd_polys = []
+    for g_i in gnd_idx.tolist():
+        gp = np.asarray(pts[starts[g_i]:starts[g_i + 1]], np.float64).reshape(-1, 2)
+        if len(gp) >= 2:
+            gnd_polys.append((gp, gp.min(0), gp.max(0)))
+
+    for t_root in tun_list:
+        if t_root in seen:
+            continue
+        comp = []
+        stack = [t_root]
+        seen.add(t_root)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nb in adj[cur]:
+                if nb not in seen:
+                    seen.add(nb)
+                    stack.append(nb)
+        if not any(keep_arr[t_i] for t_i in comp):
+            continue
+        total_len = sum(lens[t_i] for t_i in comp)
+        if total_len < MIN_UNDERPASS_TUNNEL_M:
+            for t_i in comp:
+                out_keep[t_i] = False
+            continue
+        if not gnd_polys:
+            continue
+        free_ends = []
+        for t_i in comp:
+            ei = ends[t_i]
+            if ei is None:
+                continue
+            for end_pt in ei:
+                linked = False
+                for t_o in comp:
+                    if t_o == t_i or ends[t_o] is None:
+                        continue
+                    if any(float(dnp.hypot(*(end_pt - po))) <= TOUCH_M for po in ends[t_o]):
+                        linked = True
+                        break
+                if not linked:
+                    free_ends.append(end_pt)
+        has_interior_cross = False
+        for t_i in comp:
+            tp = np.asarray(pts[starts[t_i]:starts[t_i + 1]], np.float64).reshape(-1, 2)
+            if len(tp) < 2:
+                continue
+            tlo, thi = tp.min(0) - 1e-6, tp.max(0) + 1e-6
+            a1, a2 = tp[:-1, None, :], tp[1:, None, :]
+            da = a2 - a1
+            for gp, glo, ghi in gnd_polys:
+                if ghi[0] < tlo[0] or glo[0] > thi[0] or ghi[1] < tlo[1] or glo[1] > thi[1]:
+                    continue
+                b1, b2 = gp[None, :-1, :], gp[None, 1:, :]
+                db = b2 - b1
+                denom = da[..., 0] * db[..., 1] - da[..., 1] * db[..., 0]
+                ab = b1 - a1
+                good = np.abs(denom) > 1e-9
+                safe_d = np.where(good, denom, 1.0)
+                u = (ab[..., 0] * db[..., 1] - ab[..., 1] * db[..., 0]) / safe_d
+                v = (ab[..., 0] * da[..., 1] - ab[..., 1] * da[..., 0]) / safe_d
+                hit = good & (u >= -1e-6) & (u <= 1.0 + 1e-6) & (v >= -1e-6) & (v <= 1.0 + 1e-6)
+                if not hit.any():
+                    continue
+                for ti_s, ri_s in np.argwhere(hit):
+                    pt = tp[int(ti_s)] + float(np.clip(u[ti_s, ri_s], 0.0, 1.0)) * (tp[int(ti_s) + 1] - tp[int(ti_s)])
+                    if not free_ends or min(float(dnp.hypot(*(pt - fe))) for fe in free_ends) > STUB_END_TOL_M:
+                        has_interior_cross = True
+                        break
+                if has_interior_cross:
+                    break
+            if has_interior_cross:
+                break
+        if not has_interior_cross:
+            for t_i in comp:
+                out_keep[t_i] = False
+    return out_keep
+
+
+def _end_unit_tangent(poly, at_start):
+    """Unit 2D vector pointing into poly away from its start (at_start=True) or end (at_start=False)."""
+    if len(poly) < 2:
+        return None
+    if at_start:
+        p0 = poly[0]
+        for idx in range(1, len(poly)):
+            v = poly[idx] - p0
+            n = float(dnp.hypot(v[0], v[1]))
+            if n > 1e-6:
+                return v / n
+    else:
+        p0 = poly[-1]
+        for idx in range(len(poly) - 2, -1, -1):
+            v = poly[idx] - p0
+            n = float(dnp.hypot(v[0], v[1]))
+            if n > 1e-6:
+                return v / n
+    return None
+
+
 def _drop_collinear_portal_bridges(cand, smp, pts, starts, kinds):
-    """Drop how==1 candidates where a ground road meets a short tunnel's portal end-to-end colinearly."""
+    """Drop how==1 candidates where a ground road meets a short tunnel's portal at-grade:
+    either collinearly end-to-end (sin < MIN_SIN) or as an angled ground-road Y-fork terminating
+    at a road tunnel's endpoint with no opposing ground road continuing across the junction."""
     if not len(cand):
         return cand, smp
     drop = np.zeros(len(cand), bool)
+    gnd_road_idx = None
     for k in range(len(cand)):
         if float(cand[k, 5]) != 1.0:
-            continue
-        if float(cand[k, 4]) >= MIN_SIN:
             continue
         ln, ot = int(cand[k, 0]), int(cand[k, 1])
         s_ln, s_ot = float(cand[k, 2]), float(cand[k, 3])
@@ -380,7 +530,36 @@ def _drop_collinear_portal_bridges(cand, smp, pts, starts, kinds):
         p_ot = pts[starts[ot]:starts[ot + 1]]
         l_ln = float(np.sum(np.hypot(*np.diff(p_ln, axis=0).T))) if len(p_ln) >= 2 else 0.0
         l_ot = float(np.sum(np.hypot(*np.diff(p_ot, axis=0).T))) if len(p_ot) >= 2 else 0.0
-        if min(s_ln, max(0.0, l_ln - s_ln)) <= END_M and min(s_ot, max(0.0, l_ot - s_ot)) <= END_M:
+        if not (min(s_ln, max(0.0, l_ln - s_ln)) <= END_M and min(s_ot, max(0.0, l_ot - s_ot)) <= END_M):
+            continue
+        if float(cand[k, 4]) < MIN_SIN:
+            drop[k] = True
+            continue
+        if int(kinds[ln]) != 0 or int(kinds[ot]) != 3:
+            continue
+        at_start = s_ln <= max(0.0, l_ln - s_ln)
+        ep = p_ln[0] if at_start else p_ln[-1]
+        u_ln = _end_unit_tangent(p_ln, at_start)
+        if u_ln is None:
+            continue
+        if gnd_road_idx is None:
+            gnd_road_idx = np.flatnonzero(np.asarray(kinds) == 0).tolist()
+        has_opposite = False
+        for j in gnd_road_idx:
+            if j == ln:
+                continue
+            p_j = pts[starts[j]:starts[j + 1]]
+            if len(p_j) < 2:
+                continue
+            for j_start, j_pt in ((True, p_j[0]), (False, p_j[-1])):
+                if float(dnp.hypot(j_pt[0] - ep[0], j_pt[1] - ep[1])) <= TOUCH_M:
+                    u_j = _end_unit_tangent(p_j, j_start)
+                    if u_j is not None and float(u_ln[0] * u_j[0] + u_ln[1] * u_j[1]) <= -TURN_COS:
+                        has_opposite = True
+                        break
+            if has_opposite:
+                break
+        if not has_opposite:
             drop[k] = True
     if not drop.any():
         return cand, smp
@@ -504,6 +683,203 @@ def _spur_tunnels(md, feats):
     return out, why
 
 
+def _tram_tunnel_spans(feats, lays, frame, pts, starts, kinds, halves, back):
+    """Synthesize how==1 bridge ranges for built street-running tram tracks crossing kept short tunnels
+    (kind 2 rail tunnels or kind 3 already-opened road underpasses). Trams stay excluded from _underpasses
+    and how==0 height checks so they never open road tunnels on their own or trigger DEM-step bridges."""
+    tun_idx = np.flatnonzero((kinds == 2) | (kinds == 3))
+    if not len(tun_idx):
+        return []
+    import math
+    own_by_id = {str(feats.ids[r]): r for r in range(len(feats))}
+    seen_ids = set()
+    pieces = []  # (owner_i, a_f, b_f, xy, s, L, lo, hi)
+    for li, f in enumerate(lays):
+        if "subtype" not in f.attrs or "class" not in f.attrs:
+            continue
+        sub_col = f.attrs["subtype"]
+        cls_col = f.attrs["class"]
+        unbuilt = None
+        tags = None
+        xy_all = None
+        lonlat = None
+        for i in range(len(f)):
+            if str(sub_col[i]) != "rail" or str(cls_col[i]) != "tram":
+                continue
+            fid = str(f.ids[i])
+            if fid in seen_ids:
+                continue
+            seen_ids.add(fid)
+            if unbuilt is None:
+                unbuilt = roads.unbuilt_mask(f)
+            if bool(unbuilt[i]):
+                continue
+            p0, p1 = int(f.part_off[i]), int(f.part_off[i + 1])
+            if p1 - p0 != 1:
+                continue
+            r0, r1 = int(f.ring_off[p0]), int(f.ring_off[p0 + 1])
+            if r1 - r0 != 1:
+                continue
+            c0, c1 = int(f.coord_off[r0]), int(f.coord_off[r0 + 1])
+            if c1 - c0 < 2:
+                continue
+            if tags is None:
+                tags = roads._tag_ranges_list(f)
+                xy_all = np.asarray(f.xy_in(frame), np.float64)
+                lonlat = np.asarray(f.lonlat, np.float64).reshape(-1, 2)
+            xy_full = xy_all[c0:c1]
+            ll_full = lonlat[c0:c1]
+            ds_f = dnp.hypot(*np.diff(xy_full, axis=0).T)
+            s_f = np.r_[0.0, np.cumsum(ds_f)]
+            L_f = float(s_f[-1])
+            if L_f <= roads.MIN_PART:
+                continue
+            kx = 111320.0 * math.cos(math.radians(float(np.mean(ll_full[:, 1]))))
+            ds_ll = dnp.hypot(np.diff(ll_full[:, 0]) * kx, np.diff(ll_full[:, 1]) * 111320.0)
+            s_ll = np.r_[0.0, np.cumsum(ds_ll)]
+            L_ll = float(s_ll[-1])
+            if L_ll <= 1e-9:
+                continue
+            owner_i = i if li == 0 else own_by_id.get(fid, -1)
+            for ga, gb in roads.ground_ranges(tags[i]):
+                if gb - ga <= 1e-6:
+                    continue
+                sa = float(np.interp(float(ga) * L_ll, s_ll, s_f))
+                sb = float(np.interp(float(gb) * L_ll, s_ll, s_f))
+                if sb - sa < roads.MIN_PART:
+                    continue
+                mid = np.flatnonzero((s_f > sa + 1e-6) & (s_f < sb - 1e-6))
+                xs = np.r_[np.interp(sa, s_f, xy_full[:, 0]), xy_full[mid, 0], np.interp(sb, s_f, xy_full[:, 0])]
+                ys = np.r_[np.interp(sa, s_f, xy_full[:, 1]), xy_full[mid, 1], np.interp(sb, s_f, xy_full[:, 1])]
+                xy_sub = np.column_stack([xs, ys])
+                s_sub = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy_sub, axis=0).T))]
+                L_sub = float(s_sub[-1])
+                if L_sub < roads.MIN_PART:
+                    continue
+                pieces.append((owner_i, sa / L_f, sb / L_f, xy_sub, s_sub, L_sub, xy_sub.min(0), xy_sub.max(0)))
+    if not pieces:
+        return []
+    tuns = []
+    for t_i in tun_idx.tolist():
+        tp = np.asarray(pts[starts[t_i]:starts[t_i + 1]], np.float64).reshape(-1, 2)
+        if len(tp) < 2:
+            continue
+        ts = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(tp, axis=0).T))]
+        tuns.append((tp, ts, float(ts[-1]), float(halves[t_i]), tp.min(0), tp.max(0)))
+    if not tuns:
+        return []
+    road_lines = []
+    for r_i in np.flatnonzero(kinds == 0).tolist():
+        rp = np.asarray(pts[starts[r_i]:starts[r_i + 1]], np.float64).reshape(-1, 2)
+        if len(rp) >= 2:
+            road_lines.append((rp, float(halves[r_i]), rp.min(0), rp.max(0)))
+    raw_spans = {}  # piece_idx -> list of (s0, s1)
+    h_tram = float(railways.TRAM_DECK_HALF_M)
+    for mi, (_oi, _af, _bf, xy_m, s_m, L_m, mlo, mhi) in enumerate(pieces):
+        a1, a2 = xy_m[:-1, None, :], xy_m[1:, None, :]
+        da = a2 - a1
+        la = dnp.hypot(da[..., 0], da[..., 1])
+        for tp, ts, L_t, h_ot, tlo, thi in tuns:
+            if thi[0] < mlo[0] - 1e-6 or tlo[0] > mhi[0] + 1e-6 or thi[1] < mlo[1] - 1e-6 or tlo[1] > mhi[1] + 1e-6:
+                continue
+            b1, b2 = tp[None, :-1, :], tp[None, 1:, :]
+            db = b2 - b1
+            denom = da[..., 0] * db[..., 1] - da[..., 1] * db[..., 0]
+            ab = b1 - a1
+            good = np.abs(denom) > 1e-9
+            safe_d = np.where(good, denom, 1.0)
+            u = (ab[..., 0] * db[..., 1] - ab[..., 1] * db[..., 0]) / safe_d
+            v = (ab[..., 0] * da[..., 1] - ab[..., 1] * da[..., 0]) / safe_d
+            hit = good & (u >= 0.0) & (u <= 1.0) & (v >= 0.0) & (v <= 1.0)
+            if not hit.any():
+                continue
+            lb = dnp.hypot(db[..., 0], db[..., 1])
+            for ai, bi in np.argwhere(hit):
+                ai, bi = int(ai), int(bi)
+                s_tr = float(s_m[ai]) + float(u[ai, bi]) * float(la[ai, 0])
+                s_tu = float(ts[bi]) + float(v[ai, bi]) * float(lb[0, bi])
+                sn = abs(float(denom[ai, bi])) / max(float(la[ai, 0]) * float(lb[0, bi]), 1e-9)
+                if sn < MIN_SIN and min(s_tr, L_m - s_tr) <= END_M and min(s_tu, L_t - s_tu) <= END_M:
+                    continue
+                # Match the widest parallel carrier road within 12 m so a street-running tram's skew
+                # bridge span extends flush with the avenue bridge instead of dropping beneath its edge.
+                h_eff = h_tram
+                pt_c = xy_m[ai] + float(u[ai, bi]) * (xy_m[ai + 1] - xy_m[ai])
+                t_dir = (xy_m[ai + 1] - xy_m[ai]) / max(float(la[ai, 0]), 1e-9)
+                for rp, rh_r, rlo, rhi in road_lines:
+                    if rh_r <= h_eff:
+                        continue
+                    if pt_c[0] < rlo[0] - 12.0 or pt_c[0] > rhi[0] + 12.0 or pt_c[1] < rlo[1] - 12.0 or pt_c[1] > rhi[1] + 12.0:
+                        continue
+                    d_r = roads._seg_dist(pt_c[None], rp[:-1], rp[1:])[0]
+                    rj = int(np.argmin(d_r))
+                    if float(d_r[rj]) <= 12.0:
+                        rv = rp[rj + 1] - rp[rj]
+                        rn = float(dnp.hypot(rv[0], rv[1]))
+                        if rn > 1e-9 and abs(float(t_dir[0] * rv[0] + t_dir[1] * rv[1]) / rn) >= 0.85:
+                            h_eff = max(h_eff, rh_r)
+                sn_eff = max(sn, MIN_SIN)
+                half_span = max(
+                    MIN_HALF_M,
+                    (h_ot + CLEAR_M) / sn_eff + h_eff * math.sqrt(max(0.0, 1.0 - sn_eff * sn_eff)) / sn_eff,
+                )
+                raw_spans.setdefault(mi, []).append((s_tr - half_span, s_tr + half_span))
+    if not raw_spans:
+        return []
+
+    def _end_dir(xy_p, at_end):
+        v = (xy_p[-1] - xy_p[-2]) if at_end else (xy_p[0] - xy_p[1])
+        vn = float(dnp.hypot(v[0], v[1]))
+        return v / vn if vn > 1e-9 else None
+
+    # Propagate spans that extend past a piece end onto colinear joined tram pieces (TOUCH_M / TURN_COS).
+    queue = [(mi, s0, s1, 0) for mi, ivs in raw_spans.items() for s0, s1 in ivs]
+    final_spans = {}
+    while queue:
+        mi, s0, s1, depth = queue.pop()
+        _oi, _af, _bf, xy_m, _sm, L_m, _lo, _hi = pieces[mi]
+        c0, c1 = max(0.0, s0), min(L_m, s1)
+        if c1 - c0 > 1e-3:
+            final_spans.setdefault(mi, []).append((c0, c1))
+        if depth >= 4:
+            continue
+        for at_end, over in ((False, -s0), (True, s1 - L_m)):
+            if over <= 1e-3:
+                continue
+            ep = xy_m[-1] if at_end else xy_m[0]
+            du = _end_dir(xy_m, at_end)
+            if du is None:
+                continue
+            for nj, (_oj, _afj, _bfj, xy_j, _sj, L_j, _loj, _hij) in enumerate(pieces):
+                if nj == mi:
+                    continue
+                for j_end in (False, True):
+                    ep_j = xy_j[-1] if j_end else xy_j[0]
+                    if float(dnp.hypot(*(ep - ep_j))) > TOUCH_M:
+                        continue
+                    dj = _end_dir(xy_j, j_end)
+                    if dj is None:
+                        continue
+                    # Outgoing direction into nj is -dj
+                    if float(du[0] * (-dj[0]) + du[1] * (-dj[1])) < TURN_COS:
+                        continue
+                    if j_end:
+                        queue.append((nj, L_j - over, L_j, depth + 1))
+                    else:
+                        queue.append((nj, 0.0, over, depth + 1))
+    got = []
+    for mi, ivs in final_spans.items():
+        oi, af, bf, _xy, _s, L_m, _lo, _hi = pieces[mi]
+        if oi < 0 or L_m <= 0.0:
+            continue
+        for s0, s1 in ivs:
+            got.append((oi, af + (bf - af) * float(s0) / L_m, af + (bf - af) * float(s1) / L_m))
+    if not got:
+        return []
+    ab = back([g[0] for g in got for _ in (0, 1)], [x for g in got for x in g[1:3]])
+    return [(got[k][0], round(ab[2 * k], 6), round(ab[2 * k + 1], 6)) for k in range(len(got))]
+
+
 def _spans(md, key, feats):
     if feats is None or not len(feats) or "subtype" not in feats.attrs:
         return {}
@@ -547,6 +923,8 @@ def _spans(md, key, feats):
             keep &= ~_under_raceways(frame, lays, pts, starts, kinds)
         if keep.any():
             keep = _sea_floor_blocked_tunnels(md, frame, pts, starts, kinds, halves, groups, lays, row_layer, row, keep)
+        if keep.any():
+            keep = _drop_stub_underpasses(pts, starts, kinds, keep)
         if not keep.all():
             pts = pts[np.repeat(keep, np.diff(starts))]
             starts = np.r_[0, np.cumsum(np.diff(starts)[keep])].astype(np.int64)
@@ -579,6 +957,9 @@ def _spans(md, key, feats):
         i, a, b = oi_l[ln], ab[2 * k], ab[2 * k + 1]
         out.setdefault(i, []).append((round(a, 6), round(b, 6), "ground"))
         why.append((i, round(a, 6), round(b, 6), 3))
+    for i, fa, fbb in _tram_tunnel_spans(feats, lays, frame, pts, starts, kinds, halves, back):
+        out.setdefault(i, []).append((fa, fbb, "bridge"))
+        why.append((i, fa, fbb, 1))
     if not len(cand):
         return _merged(feats, out, why)
     z = np.full(len(smp), np.nan)
