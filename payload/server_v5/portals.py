@@ -1274,14 +1274,21 @@ def _raise_twin_tube_headroom(roads, chunks, parts, default_th, shoulder, tunnel
             if th < 4.2 and g_max_dz >= 4.40:
                 target_th = max(target_th, 4.25)
             cap_hi = float(default_th) if is_tall_conc else 4.85
-            if is_tall_conc and g_fn is not None:
+            if g_fn is not None:
                 try:
                     gv_tc = np.asarray(g_fn(xy), np.float64)
                     if np.isfinite(gv_tc).any():
-                        g_max_tc = float(np.nanmax(gv_tc - z))
-                        cap_hi = min(cap_hi, max(th, g_max_tc - 0.15))
+                        g_dz_tc = gv_tc - z
+                        if is_tall_conc:
+                            g_max_tc = float(np.nanmax(g_dz_tc))
+                            cap_hi = min(cap_hi, max(th, g_max_tc - 0.15))
+                        else:
+                            cov_tc = np.isfinite(g_dz_tc) & (g_dz_tc >= th - 0.15)
+                            if cov_tc.any():
+                                cap_hi = min(cap_hi, max(th, float(np.min(g_dz_tc[cov_tc])) - 0.15))
                 except Exception:
-                    cap_hi = th
+                    if is_tall_conc:
+                        cap_hi = th
             if th < min(cap_hi, target_th):
                 c["tunnel_h"] = round(min(cap_hi, target_th), 3)
             if not from_surf and float(c.get("tunnel_h") or default_th) < float(default_th) - 0.05:
@@ -1557,6 +1564,9 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
         cap_th = np.full(nsamp, th, np.float64)
         req_th = np.full(nsamp, min_cap_h, np.float64)
         port_min_h = min(4.52, max(min_cap_h, 0.65 * th + 0.10))
+        sloped_port_min_h = min(4.52, max(3.65, 0.65 * th + 0.10))
+        is_sloped_port_box = bool(th >= 5.0 and (float(z.max()) - float(z.min())) >= 0.15 and not own_hit_mask.any())
+        is_steep_narrow_ramp = bool(float(c["w"]) <= 6.0 and (float(z.max()) - float(z.min())) >= 0.50 and tot_len <= 30.0)
         capped_mask = np.zeros(nsamp, dtype=bool)
         has_twins = bool(c.get("twin_roads"))
         for si in range(nsamp):
@@ -1603,7 +1613,9 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
                             min_th_i = max(min_th_i, 4.02)
                             break
             if th >= 5.2 and near_port_i:
-                min_th_i = max(min_th_i, port_min_h)
+                min_th_i = max(min_th_i, sloped_port_min_h if (is_sloped_port_box and (not np.isfinite(samp_gmin[si]) or (samp_gmin[si] - zf_i) >= sloped_port_min_h + 0.10)) else port_min_h)
+            elif is_sloped_port_box and near_port_i and (not np.isfinite(samp_gmin[si]) or (samp_gmin[si] - zf_i) >= sloped_port_min_h + 0.10):
+                min_th_i = max(min_th_i, sloped_port_min_h)
             req_th[si] = min_th_i
             if not np.isfinite(samp_gmin[si]):
                 continue
@@ -1620,8 +1632,10 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
         if not capped_mask.any():
             continue
         th_min = float(np.min(cap_th[capped_mask]))
+        avail_hit = (samp_gmin[capped_mask] - z_s[capped_mask])
+        g_roof_lim = float(np.min(avail_hit)) - 0.15 if (is_steep_narrow_ramp and len(avail_hit)) else th
         if not port_c[0] and not port_c[1] and tot_len <= 70.0:
-            th_all_use = min(th, max(th_min, float(np.max(req_th))))
+            th_all_use = min(th, max(th_min, min(float(np.max(req_th)), max(th_min, g_roof_lim))))
             if th_all_use < th - 0.15:
                 c["tunnel_h"] = round(th_all_use, 3)
                 if th_all_use < float(default_th) - 0.05:
@@ -1644,9 +1658,10 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
             near_cap[-1] = False
         if not near_cap.any():
             continue
-        th_use = max(th_min, port_min_h) if (th >= 5.2 and (cross_near_p0 or cross_near_p1)) else th_min
+        eff_port_min = sloped_port_min_h if (is_sloped_port_box and (len(avail_hit) == 0 or float(np.min(avail_hit)) >= sloped_port_min_h + 0.10)) else port_min_h
+        th_use = max(th_min, eff_port_min) if ((th >= 5.2 or is_sloped_port_box) and (cross_near_p0 or cross_near_p1)) else th_min
         if near_cap.all():
-            th_use = min(th, max(th_use, float(np.max(req_th))))
+            th_use = min(th, max(th_use, min(float(np.max(req_th)), max(th_use, g_roof_lim))))
             if th_use < th - 0.15:
                 c["tunnel_h"] = round(th_use, 3)
                 if th_use < float(default_th) - 0.05:
@@ -1677,9 +1692,11 @@ def _cap_chunk_th_under_surface(roads, tunnels, chunks, parts, others, walk_line
             continue
         in_sl = (s_q >= float(s_c[m0]) - 0.5) & (s_q <= float(s_c[m1]) + 0.5)
         th_req_sl = float(np.max(req_th[in_sl])) if in_sl.any() else 3.35
+        in_sl_cap = in_sl & capped_mask
+        g_sl_lim = float(np.min(samp_gmin[in_sl_cap] - z_s[in_sl_cap])) - 0.15 if (is_steep_narrow_ramp and in_sl_cap.any()) else g_roof_lim
         mid_has_port = (port_c[0] and m0 == 0) or (port_c[1] and m1 == len(xy) - 1)
         th_mid = max(th_min, 4.52) if (th >= 6.0 and mid_has_port) else th_min
-        th_mid = min(th, max(th_mid, th_req_sl))
+        th_mid = min(th, max(th_mid, min(th_req_sl, max(th_mid, g_sl_lim))))
         if th_mid >= th - 0.15:
             continue
         pieces = []

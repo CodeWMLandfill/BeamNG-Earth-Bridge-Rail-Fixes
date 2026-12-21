@@ -2967,8 +2967,14 @@ def _relaxed_deck_top_tris(rbc, ctx, junctions):
             l_d, r_d, el, er, z_d, dk_all, dd=c_d.get("dd"), self_fid=c_d.get("fid")
         )
         bk = _bank_rows(c_d, k)
+        zl_raw = tilted(l_d, r_d, z_d, bk, el) if bk is not None else z_d
+        zr_raw = tilted(l_d, r_d, z_d, bk, er) if bk is not None else z_d
         zl, zr, z_lc, z_rc, changed = _relax_deck_edges_for_skin(c_d, l_d, r_d, el, er, z_d, bk=bk)
         if not changed:
+            continue
+        row_rel = (np.abs(zl - zl_raw) > 1e-4) | (np.abs(zr - zr_raw) > 1e-4)
+        seg_rel = row_rel[:-1] | row_rel[1:]
+        if not seg_rel.any():
             continue
         w_off = LIFT["base"] + DECK_SKIN + (NOSLAB_LIFT if c_d.get("noslab") else 0.0)
         El3 = np.c_[el, zl + w_off]
@@ -2981,9 +2987,9 @@ def _relaxed_deck_top_tris(rbc, ctx, junctions):
             cols.append(El3 + t_w * (Er3 - El3))
         cols.append(Er3)
         for outer, inner in zip(cols[:-1], cols[1:]):
-            parts_a.extend((outer[:-1], outer[:-1]))
-            parts_b.extend((inner[:-1], inner[1:]))
-            parts_c.extend((inner[1:], outer[1:]))
+            parts_a.extend((outer[:-1][seg_rel], outer[:-1][seg_rel]))
+            parts_b.extend((inner[:-1][seg_rel], inner[1:][seg_rel]))
+            parts_c.extend((inner[1:][seg_rel], outer[1:][seg_rel]))
     if not parts_a:
         return None
     return np.concatenate(parts_a), np.concatenate(parts_b), np.concatenate(parts_c)
@@ -3460,10 +3466,11 @@ def _marks_on_decks(P, T, M, mats, fixed, cell=2.0, ctx=(), junctions=None, ot_a
                         dz_in = mc[2] - z_in
                         # Drop draped marks conflicting near the deck top, trapped inside slab/girder depth (-2.20 m),
                         # climbing steep abutment slopes (nz < 0.88) inside < 2.84 m clearance, or hanging as orphan
-                        # markings on bare under-deck terrain (< 3.05 m below deck with no draped road beneath).
+                        # markings on bare under-deck terrain (< 6.95 m below deck with no draped road beneath,
+                        # covering the full 6.00 m underpass clearance plus girder depth).
                         if (((dz_in >= -2.20) & (dz_in <= 0.55) & ((dz_in < dz_lo) | (dz_in > 0.045))).any()
                                 or ((nz_m < 0.88) & (dz_in >= -2.84) & (dz_in < dz_lo)).any()
-                                or (((dz_in >= -3.05) & (dz_in < -2.20)).any()
+                                or (((dz_in >= -6.95) & (dz_in < -2.20)).any()
                                     and not _has_draped_road_under(float(mc[0]), float(mc[1]), float(mc[2])))):
                             conflict = True
                             break
@@ -5886,17 +5893,21 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
         for gi in range(ncg):
             merged_map.setdefault(_fcg(gi), []).append(gi)
         replaced_groups = []
+        raw_fallbacks = []
         for g_list in merged_map.values():
             if len(g_list) >= 2:
                 comb = []
                 for gi in g_list:
                     comb.extend(comp_groups[gi])
-                replaced_groups.append(comb)
+                    raw_fallbacks.append((comp_groups[gi], "wide_fallback"))
+                replaced_groups.append((comb, "narrow_only"))
             else:
-                replaced_groups.append(comp_groups[g_list[0]])
-        comp_groups = replaced_groups
+                replaced_groups.append((comp_groups[g_list[0]], "both"))
+        comp_groups = replaced_groups + raw_fallbacks
+    else:
+        comp_groups = [(g, "both") for g in comp_groups]
 
-    for a_idxs in comp_groups:
+    for a_idxs, grp_mode in comp_groups:
         dpts = tv[a_idxs].reshape(-1, 3)
         uniq_xy = np.unique(np.round(dpts[:, :2], 3), axis=0)
         pts_pca = uniq_xy if len(uniq_xy) >= 3 else dpts[:, :2]
@@ -5915,12 +5926,25 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
         if lmaj < 8.0 or (lmaj < 16.0 and lmaj < 1.6 * max(lmin, 1e-6)) or lmaj < 1.05 * max(lmin, 1e-6):
             continue
         dz_med = float(np.median(dpts[:, 2]))
+
+        def _make_deck_z_prof(dp_arr):
+            bins_d = np.floor(dp_arr * 4.0).astype(np.int64)
+            ub_d = np.unique(bins_d)
+            if len(ub_d) >= 2:
+                ps_d = np.array([float(np.median(dp_arr[bins_d == b])) for b in ub_d], dtype=np.float64)
+                pz_d = np.array([float(np.median(dpts[bins_d == b, 2])) for b in ub_d], dtype=np.float64)
+                return ps_d, pz_d
+            return None
+
+        z_prof = _make_deck_z_prof(d_proj)
         if lmaj < 2.2 * max(lmin, 1e-6):
             # Obliquely clipped wide deck skins can rotate PCA slightly off the carriageway tangent;
             # align u_ax to the local lane-marking tangent when markings clearly agree with the deck axis.
+            mp_pre = dnp.matmul(m_v_pts[:, :2] - cen, u_ax)
+            z_ref_pre = np.interp(mp_pre, z_prof[0], z_prof[1]) if z_prof is not None else dz_med
             m_near_mask = (
                 (dnp.hypot(m_v_pts[:, 0] - cen[0], m_v_pts[:, 1] - cen[1]) <= max(lmaj, lmin) * 0.75 + 15.0)
-                & (np.abs(m_v_pts[:, 2] - dz_med) <= 2.50)
+                & (np.abs(m_v_pts[:, 2] - z_ref_pre) <= 1.25)
                 & (m_v_pw < 0.22)
                 & (np.abs(dnp.matmul(m_v_u, u_ax)) >= 0.78)
             )
@@ -5937,26 +5961,43 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
                     p_lo, p_hi = float(d_proj.min()), float(d_proj.max())
                     lmaj = p_hi - p_lo
                     lmin = float(d_lat.max() - d_lat.min())
+                    z_prof = _make_deck_z_prof(d_proj)
         half_w = max(1.5, 0.5 * lmin)
+        # Match deck-width corridor parity: road_data asphalt excludes concrete deck parapets
+        # (PARAPET_W per side), so include PARAPET_W inside the 0.90 deck half-width corridor;
+        # on-deck ribbon emission still nudges segments strictly onto paved asphalt.
+        half_w_corr = 0.90 * (half_w + PARAPET_W)
         ax_cos = 0.85 if lmaj < 2.0 * max(lmin, 1e-6) else 0.94
 
         rel_m = m_v_pts[:, :2] - cen
         mp = dnp.matmul(rel_m, u_ax)
         mlat = dnp.matmul(rel_m, u_lat)
         mz = m_v_pts[:, 2]
-        corr = (
-            (np.abs(mlat) <= half_w * 0.90)
-            & (np.abs(mz - dz_med) <= 2.50)
+        # Interpolate local deck elevation along the span (endpoint-clamped outside [p_lo, p_hi])
+        # matching world_audit.detect_lane_marking_discontinuity so steeply graded spans heal real
+        # low/high abutment voids while rejecting floating paint and lower-level crossing roads.
+        z_ref_m = np.interp(mp, z_prof[0], z_prof[1]) if z_prof is not None else np.full(len(mp), dz_med, dtype=np.float64)
+        on_span_m = (mp >= p_lo - 0.25) & (mp <= p_hi + 0.25)
+        z_tol_m = np.where(on_span_m, 0.85, 1.25)
+        corr_base = (
+            (np.abs(mlat) <= half_w_corr)
+            & (np.abs(mz - z_ref_m) <= z_tol_m)
             & (np.abs(dnp.matmul(m_v_u, u_ax)) >= ax_cos)
-            & (m_v_pw < 0.22)
         )
-        if not corr.any():
+        if grp_mode == "narrow_only":
+            if not (corr_base & (m_v_pw < 0.22)).any():
+                continue
+        elif not (corr_base & (m_v_pw < 0.42)).any():
             continue
-        mp_c, mlat_c, mi_c = mp[corr], mlat[corr], m_v_mi[corr]
-        mxy_c, mu_c = m_v_pts[corr, :2], m_v_u[corr]
 
         seg_cos = min(0.90, ax_cos)
-        seg_ok = (np.abs(m_seg_z - dz_med) <= 2.50) & (np.abs(dnp.matmul(m_seg_u, u_ax)) >= seg_cos) if len(m_seg_a) else np.zeros(0, bool)
+        if len(m_seg_a):
+            m_seg_s = dnp.matmul(0.5 * (m_seg_a + m_seg_b) - cen, u_ax)
+            seg_z_ref = np.interp(m_seg_s, z_prof[0], z_prof[1]) if z_prof is not None else np.full(len(m_seg_s), dz_med, dtype=np.float64)
+            seg_z_tol = np.where((m_seg_s >= p_lo - 0.25) & (m_seg_s <= p_hi + 0.25), 0.85, 1.25)
+            seg_ok = (np.abs(m_seg_z - seg_z_ref) <= seg_z_tol) & (np.abs(dnp.matmul(m_seg_u, u_ax)) >= seg_cos)
+        else:
+            seg_ok = np.zeros(0, bool)
         if seg_ok.any():
             sa_p = dnp.matmul(m_seg_a[seg_ok] - cen, u_ax)
             sb_p = dnp.matmul(m_seg_b[seg_ok] - cen, u_ax)
@@ -5970,176 +6011,357 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
             seg_s0 = seg_s1 = seg_l_lo = seg_l_hi = np.zeros(0, np.float64)
 
         for _end_s, p_end, sgn in (("lo", p_lo, -1.0), ("hi", p_hi, 1.0)):
-            out_side = ((mp_c - p_end) * sgn > 0.25) & ((mp_c - p_end) * sgn <= 55.0)
-            in_side = ((p_end - mp_c) * sgn >= -0.25) & ((p_end - mp_c) * sgn <= min(55.0, lmaj))
-            if not (out_side.any() and in_side.any()):
-                continue
-            out_p, out_l = mp_c[out_side], mlat_c[out_side]
-            in_p, in_l, in_mi = mp_c[in_side], mlat_c[in_side], mi_c[in_side]
-            out_xy, out_uv = mxy_c[out_side], mu_c[out_side]
-            in_xy, in_uv = mxy_c[in_side], mu_c[in_side]
-            # Evaluate each lateral lane offset independently so an unbroken edge/sibling line
-            # never masks a multi-dash marking void in another lane on the same carriageway.
-            lane_used = []
-            order_oi = np.argsort(out_l)
-            for oi in order_oi:
-                ol = float(out_l[oi])
-                if any(abs(ol - ul) <= 0.85 for ul in lane_used):
+            covered_narrow = False
+            pw_passes = ((0.22, 65.0),) if grp_mode == "narrow_only" else ((0.22, 65.0), (0.42, 45.0))
+            for pw_lim, gap_cap in pw_passes:
+                # Only widen beyond narrow (<0.22 m) lane lines when no narrow collinear pair
+                # covers this abutment end within <=15 m, so wide solid edge lines on multi-lane
+                # decks never spawn spurious ticks while single-lane 0.35 m edge-only decks heal.
+                if pw_lim > 0.22 and covered_narrow:
+                    break
+                check_only = (grp_mode == "wide_fallback" and pw_lim <= 0.22)
+                corr = corr_base & (m_v_pw < pw_lim)
+                if not corr.any():
                     continue
-                lm_i = np.abs(in_l - ol) <= 0.55
-                if not lm_i.any():
+                mp_c, mlat_c, mi_c = mp[corr], mlat[corr], m_v_mi[corr]
+                mxy_c, mu_c, mpw_c = m_v_pts[corr, :2], m_v_u[corr], m_v_pw[corr]
+                out_side = ((mp_c - p_end) * sgn > 0.25) & ((mp_c - p_end) * sgn <= 55.0)
+                in_side = ((p_end - mp_c) * sgn >= -0.25) & ((p_end - mp_c) * sgn <= min(55.0, lmaj))
+                if not (out_side.any() and in_side.any()):
                     continue
-                cand_in = np.flatnonzero(lm_i)
-                i_near = int(cand_in[int(np.argmin((p_end - in_p[cand_in]) * sgn))])
-                il_ref = float(in_l[i_near])
-                # Match outward markings strictly within <= 0.55 m of the deck marking's true lateral offset
-                # so a curved approach marking drifting laterally never masks a real collinear abutment void.
-                lm_o = np.abs(out_l - il_ref) <= 0.55
-                if not lm_o.any():
-                    continue
-                lane_used.append(il_ref)
-                cand_out = np.flatnonzero(lm_o)
-                o_near = int(cand_out[int(np.argmin((out_p[cand_out] - p_end) * sgn))])
-                s_out_near = max(0.0, float((out_p[o_near] - p_end) * sgn))
-                s_in_near = max(0.0, float((p_end - in_p[i_near]) * sgn))
-                gap_lane = s_out_near + s_in_near
-                if not (15.0 < gap_lane <= 65.0):
-                    continue
-                in_u, out_u = in_uv[i_near], out_uv[o_near]
-                if abs(float(in_u[0] * out_u[0] + in_u[1] * out_u[1])) < 0.85:
-                    continue
-                lat_c = 0.5 * (float(in_l[i_near]) + float(out_l[o_near]))
-                if len(seg_s0):
-                    in_lane_seg = (seg_l_lo >= il_ref - 0.52) & (seg_l_hi <= il_ref + 0.52)
-                    lane_ivals = sorted(
-                        (float(a), float(b)) for a, b in zip(seg_s0[in_lane_seg].tolist(), seg_s1[in_lane_seg].tolist())
-                    )
-                else:
-                    lane_ivals = []
-                w_lo = float(min(p_end - sgn * s_in_near, p_end + sgn * s_out_near))
-                w_hi = float(max(p_end - sgn * s_in_near, p_end + sgn * s_out_near))
-                if lane_ivals:
-                    cur_s, max_uncov = w_lo, 0.0
-                    for iv0, iv1 in lane_ivals:
-                        if iv1 <= cur_s:
-                            continue
-                        if iv0 >= w_hi:
-                            break
-                        if iv0 > cur_s:
-                            max_uncov = max(max_uncov, iv0 - cur_s)
-                        cur_s = max(cur_s, min(iv1, w_hi))
-                    max_uncov = max(max_uncov, w_hi - cur_s)
-                    if max_uncov <= 15.0:
+                out_p, out_l = mp_c[out_side], mlat_c[out_side]
+                in_p, in_l, in_mi = mp_c[in_side], mlat_c[in_side], mi_c[in_side]
+                out_xy, out_uv, out_pw_c = mxy_c[out_side], mu_c[out_side], mpw_c[out_side]
+                in_xy, in_uv, in_pw_c = mxy_c[in_side], mu_c[in_side], mpw_c[in_side]
+                # Evaluate each lateral lane offset independently so an unbroken edge/sibling line
+                # never masks a multi-dash marking void in another lane on the same carriageway.
+                lane_used = []
+                order_oi = np.argsort(out_l)
+                for oi in order_oi:
+                    ol = float(out_l[oi])
+                    if any(abs(ol - ul) <= 0.85 for ul in lane_used):
                         continue
-                mat_i = int(in_mi[i_near])
-                u_out_v = u_ax * float(sgn)
-                ep_xy = cen + u_ax * p_end
-                hw_v = u_lat * 0.075
-                end_m_z = np.abs(d_proj - p_end) <= 1.2
-                ez = float(np.median(dpts[end_m_z, 2])) if end_m_z.any() else dz_med
-
-                def _emit_dash(c0, c1, is_out):
-                    nonlocal n_cur
-                    s_c0 = float(dnp.matmul(c0 - cen, u_ax))
-                    s_c1 = float(dnp.matmul(c1 - cen, u_ax))
-                    d_lo, d_hi = min(s_c0, s_c1) - 0.5, max(s_c0, s_c1) + 0.5
-                    if any(iv1 >= d_lo and iv0 <= d_hi for iv0, iv1 in lane_ivals):
-                        return False
-                    q4 = np.vstack([c0 - hw_v, c0 + hw_v, c1 + hw_v, c1 - hw_v])
-                    if not all(_pt_inside_clip(pt, clip=clip, clip_poly=clip_poly, margin=0.05) for pt in q4):
-                        return False
-                    if not _dash_clear_of_hooks(q4, u_out_v):
-                        return False
-                    # Prefer exact deck-surface Z whenever all 4 corners land on the bridge deck;
-                    # fall back to draped ground-grid Z for off-deck stations (including the ground-side
-                    # triangle of a skewed abutment whose lane edge sits inward of p_end).
-                    zs_d = [_deck_z_at(float(pt[0]), float(pt[1]), ez) for pt in q4]
-                    on_deck = all(zv is not None for zv in zs_d)
-                    if on_deck and not is_out:
-                        zq = np.asarray(zs_d, np.float64) + LIFT["mark"]
-                        if float(np.max(np.abs(zq - dz_med))) > 2.48:
-                            return False
+                    lm_i = np.abs(in_l - ol) <= 0.55
+                    if not lm_i.any():
+                        continue
+                    cand_in = np.flatnonzero(lm_i)
+                    i_near = int(cand_in[int(np.argmin((p_end - in_p[cand_in]) * sgn))])
+                    il_ref = float(in_l[i_near])
+                    # Match outward markings strictly within <= 0.55 m of the deck marking's true lateral offset
+                    # so a curved approach marking drifting laterally never masks a real collinear abutment void.
+                    lm_o = np.abs(out_l - il_ref) <= 0.55
+                    if not lm_o.any():
+                        continue
+                    lane_used.append(il_ref)
+                    cand_out = np.flatnonzero(lm_o)
+                    o_near = int(cand_out[int(np.argmin((out_p[cand_out] - p_end) * sgn))])
+                    s_out_near = max(0.0, float((out_p[o_near] - p_end) * sgn))
+                    s_in_near = max(0.0, float((p_end - in_p[i_near]) * sgn))
+                    gap_lane = s_out_near + s_in_near
+                    if pw_lim <= 0.22 and gap_lane <= 15.0:
+                        covered_narrow = True
+                    if check_only:
+                        continue
+                    if not (15.0 < gap_lane <= gap_cap):
+                        continue
+                    in_u, out_u = in_uv[i_near], out_uv[o_near]
+                    if abs(float(in_u[0] * out_u[0] + in_u[1] * out_u[1])) < 0.85:
+                        continue
+                    lat_c = 0.5 * (float(in_l[i_near]) + float(out_l[o_near]))
+                    if len(seg_s0):
+                        in_lane_seg = (seg_l_lo >= il_ref - 0.52) & (seg_l_hi <= il_ref + 0.52)
+                        lane_ivals = sorted(
+                            (float(a), float(b)) for a, b in zip(seg_s0[in_lane_seg].tolist(), seg_s1[in_lane_seg].tolist())
+                        )
                     else:
-                        if grid_pack is None:
-                            return False
-                        g_arr, gi0, gj0 = grid_pack
-                        zf_q = _grid_surface_floor(q4, g_arr, gi0, gj0, np.full(4, np.nan))
-                        if not np.all(np.isfinite(zf_q)):
-                            return False
-                        zq = zf_q + LIFT["mark"] + float(lift) + (0.002 if not lift else 0.0)
-                        if float(np.max(np.abs(zq - dz_med))) > 2.48:
-                            return False
-                        # Never drape a synthetic abutment fill dash down a steep embankment slope or cut wall.
-                        if float(np.max(zq) - np.min(zq)) > 0.35:
-                            return False
-                        d_ab_m = float(dnp.hypot(*(0.5 * (c0 + c1) - ep_xy)))
-                        if d_ab_m <= 5.0 and (ez - float(np.min(zq))) > 0.55:
-                            return False
-                        z_dk = _deck_z_at(float(q4[:, 0].mean()), float(q4[:, 1].mean()), float(zq.mean()))
-                        if z_dk is not None and z_dk - float(zq.mean()) > 0.25:
-                            return False
-                    q_pts_chk = [
-                        np.array([float(q4[0, 0]), float(q4[0, 1]), float(zq[0])]),
-                        np.array([float(q4[1, 0]), float(q4[1, 1]), float(zq[1])]),
-                        np.array([float(q4[2, 0]), float(q4[2, 1]), float(zq[2])]),
-                        np.array([float(q4[3, 0]), float(q4[3, 1]), float(zq[3])]),
-                        np.array([float(q4[:, 0].mean()), float(q4[:, 1].mean()), float(zq.mean())]),
+                        lane_ivals = []
+                    w_lo = float(min(p_end - sgn * s_in_near, p_end + sgn * s_out_near))
+                    w_hi = float(max(p_end - sgn * s_in_near, p_end + sgn * s_out_near))
+                    if lane_ivals:
+                        cur_s, max_uncov = w_lo, 0.0
+                        for iv0, iv1 in lane_ivals:
+                            if iv1 <= cur_s:
+                                continue
+                            if iv0 >= w_hi:
+                                break
+                            if iv0 > cur_s:
+                                max_uncov = max(max_uncov, iv0 - cur_s)
+                            cur_s = max(cur_s, min(iv1, w_hi))
+                        max_uncov = max(max_uncov, w_hi - cur_s)
+                        if max_uncov <= 15.0:
+                            continue
+                    mat_i = int(in_mi[i_near])
+                    u_out_v = u_ax * float(sgn)
+                    ep_xy = cen + u_ax * p_end
+                    # Match deck/approach stripe width on wide edge-line fallbacks while keeping narrow lines 0.15 m.
+                    if pw_lim > 0.22:
+                        w_match = max(float(in_pw_c[i_near]), float(out_pw_c[o_near]))
+                        hw_rib = 0.5 * min(0.35, max(0.15, w_match))
+                    else:
+                        hw_rib = 0.075
+                    end_m_z = np.abs(d_proj - p_end) <= 1.2
+                    ez = float(np.median(dpts[end_m_z, 2])) if end_m_z.any() else dz_med
+
+                    s_a_rib = -min(s_in_near, lmaj - 0.5)
+                    s_b_rib = s_out_near
+                    # Use the transverse centerline of the anchor marking end (not a single corner vertex).
+                    in_s_all = (p_end - in_p) * sgn
+                    in_end_m = lm_i & (np.abs(in_s_all - s_in_near) <= 0.35)
+                    lat_a_rib = float(np.mean(in_l[in_end_m])) if in_end_m.any() else float(in_l[i_near])
+                    out_s_all = (out_p - p_end) * sgn
+                    out_end_m = lm_o & (np.abs(out_s_all - s_out_near) <= 0.35)
+                    lat_b_rib = float(np.mean(out_l[out_end_m])) if out_end_m.any() else float(out_l[o_near])
+                    span_ab = max(s_b_rib - s_a_rib, 1e-6)
+                    # Anchor C1 lateral slopes d(lat)/ds from deck/approach marking tangents; zero out tiny
+                    # diagonal-edge wobble (< 0.025) and enforce Fritsch-Carlson monotone clamp so the ribbon
+                    # never bows outside [min(lat_a, lat_b), max(lat_a, lat_b)].
+                    dlat_ab = lat_b_rib - lat_a_rib
+                    m_lim = min(0.12, 3.0 * abs(dlat_ab) / span_ab)
+                    u_in_s = float(in_u[0] * u_out_v[0] + in_u[1] * u_out_v[1])
+                    u_in_l = float(in_u[0] * u_lat[0] + in_u[1] * u_lat[1])
+                    if u_in_s < 0.0:
+                        u_in_s, u_in_l = -u_in_s, -u_in_l
+                    raw_m0 = u_in_l / max(u_in_s, 0.5)
+                    m0_rib = 0.0 if abs(raw_m0) < 0.025 or raw_m0 * dlat_ab <= 0.0 else max(-m_lim, min(m_lim, raw_m0))
+                    u_out_s = float(out_u[0] * u_out_v[0] + out_u[1] * u_out_v[1])
+                    u_out_l = float(out_u[0] * u_lat[0] + out_u[1] * u_lat[1])
+                    if u_out_s < 0.0:
+                        u_out_s, u_out_l = -u_out_s, -u_out_l
+                    raw_m1 = u_out_l / max(u_out_s, 0.5)
+                    m1_rib = 0.0 if abs(raw_m1) < 0.025 or raw_m1 * dlat_ab <= 0.0 else max(-m_lim, min(m_lim, raw_m1))
+
+                    def _lat_at(sv):
+                        t = max(0.0, min(1.0, (sv - s_a_rib) / span_ab))
+                        t2 = t * t
+                        t3 = t2 * t
+                        return (
+                            (2.0 * t3 - 3.0 * t2 + 1.0) * lat_a_rib
+                            + (t3 - 2.0 * t2 + t) * (m0_rib * span_ab)
+                            + (-2.0 * t3 + 3.0 * t2) * lat_b_rib
+                            + (t3 - t2) * (m1_rib * span_ab)
+                        )
+
+                    def _hw_vec_at(sv):
+                        d_s = 0.25
+                        cm_pt = ep_xy + u_out_v * (sv - d_s) + u_lat * _lat_at(sv - d_s)
+                        cp_pt = ep_xy + u_out_v * (sv + d_s) + u_lat * _lat_at(sv + d_s)
+                        dv = cp_pt - cm_pt
+                        nl = float(dnp.hypot(dv[0], dv[1]))
+                        tv_s = dv / nl if nl > 1e-9 else u_out_v
+                        nv_s = np.array([-tv_s[1], tv_s[0]], dtype=np.float64)
+                        if float(nv_s[0] * u_lat[0] + nv_s[1] * u_lat[1]) < 0.0:
+                            nv_s = -nv_s
+                        return nv_s * hw_rib
+
+                    # Exclude interior existing lane-line intervals while allowing flush connection at both anchors.
+                    s_lo_void = min(p_end + sgn * s_a_rib, p_end + sgn * s_b_rib) + 0.35
+                    s_hi_void = max(p_end + sgn * s_a_rib, p_end + sgn * s_b_rib) - 0.35
+                    int_ivals = [
+                        (iv0, iv1) for iv0, iv1 in lane_ivals
+                        if iv1 > s_lo_void and iv0 < s_hi_void
                     ]
-                    if _pts_conflict_with_decks(q_pts_chk, A_chk, B_chk, C_chk, chk_grid, cell=2.0, strict_v=False):
-                        return False
-                    v3d = np.c_[q4, zq]
-                    nrm_chk = np.cross(v3d[1] - v3d[0], v3d[2] - v3d[0])
-                    t_pair = (np.array([[0, 1, 2], [0, 2, 3]], np.int64)
-                              if float(nrm_chk[2]) >= 0.0 else np.array([[0, 2, 1], [0, 3, 2]], np.int64))
-                    new_P.append(v3d)
-                    new_UV.append(np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 0.18], [0.0, 0.18]], np.float64))
-                    new_T.append(t_pair + n_cur)
-                    new_M.append(np.array([mat_i], M.dtype))
-                    new_RI.append(np.array([-1, -1], RI.dtype))
-                    n_cur += 4
-                    return True
 
-                placed_pts = [-s_in_near, s_out_near]
+                    def _eval_station_z(xy_pair, is_out):
+                        s_xy = dnp.matmul(xy_pair - cen, u_ax)
+                        z_ref_q = (
+                            np.interp(s_xy, z_prof[0], z_prof[1])
+                            if z_prof is not None
+                            else np.full(len(s_xy), dz_med, dtype=np.float64)
+                        )
+                        zs_d = [_deck_z_at(float(pt[0]), float(pt[1]), float(zr_pt)) for pt, zr_pt in zip(xy_pair, z_ref_q)]
+                        if not is_out:
+                            if not all(zv is not None for zv in zs_d):
+                                return None
+                            zq = np.asarray(zs_d, np.float64) + LIFT["mark"]
+                            if float(np.max(np.abs(zq - z_ref_q))) > 0.85:
+                                return None
+                            return zq
+                        if grid_pack is None:
+                            return None
+                        g_arr, gi0, gj0 = grid_pack
+                        zf_q = _grid_surface_floor(xy_pair, g_arr, gi0, gj0, np.full(len(xy_pair), np.nan))
+                        if not np.all(np.isfinite(zf_q)):
+                            return None
+                        zq = zf_q + LIFT["mark"] + float(lift) + (0.002 if not lift else 0.0)
+                        if float(np.max(np.abs(zq - z_ref_q))) > 1.25:
+                            return None
+                        return zq
 
-                def _max_span_gap(pts_sorted):
-                    s_arr = sorted(pts_sorted)
-                    return max((b - a for a, b in zip(s_arr[:-1], s_arr[1:])), default=0.0)
-
-                if s_out_near >= 3.0 and grid_pack is not None:
-                    d0_o = 0.9
-                    while d0_o + 2.2 <= s_out_near and _max_span_gap(placed_pts) > 14.5:
-                        placed_here = False
-                        for nudge in (0.0, 1.5, -0.5, 3.0):
-                            da = d0_o + nudge
-                            db = da + 1.8
-                            if da < 0.35 or db + 0.4 > s_out_near:
+                    def _emit_ribbon_seg(sa, sb, is_out, v0_uv, v1_uv):
+                        nonlocal n_cur
+                        c0 = ep_xy + u_out_v * sa + u_lat * _lat_at(sa)
+                        c1 = ep_xy + u_out_v * sb + u_lat * _lat_at(sb)
+                        s_c0 = float(dnp.matmul(c0 - cen, u_ax))
+                        s_c1 = float(dnp.matmul(c1 - cen, u_ax))
+                        d_lo, d_hi = min(s_c0, s_c1) - 0.15, max(s_c0, s_c1) + 0.15
+                        if any(iv1 >= d_lo and iv0 <= d_hi for iv0, iv1 in int_ivals):
+                            return False
+                        hw0 = _hw_vec_at(sa)
+                        hw1 = _hw_vec_at(sb)
+                        q4_base = np.vstack([c0 - hw0, c0 + hw0, c1 + hw1, c1 - hw1])
+                        if not is_out:
+                            # If an on-deck ribbon segment clips slightly past the paved asphalt edge or conflicts
+                            # with an adjacent concrete curb lip, nudge it gently inward (<= 0.50 m) onto clear
+                            # deck asphalt rather than skipping the segment or dropping below the deck.
+                            lat_m = 0.5 * (_lat_at(sa) + _lat_at(sb))
+                            in_sgn = -1.0 if lat_m > 0.0 else 1.0
+                            nudges = (0.0, 0.15, 0.30, 0.45, 0.50)
+                        else:
+                            in_sgn = 0.0
+                            nudges = (0.0,)
+                        chosen = None
+                        for nudge_in in nudges:
+                            shift_v = u_lat * (in_sgn * nudge_in)
+                            q4_n = q4_base + shift_v[None, :]
+                            zq_n = _eval_station_z(q4_n, is_out)
+                            if zq_n is None:
                                 continue
-                            c0 = ep_xy + u_out_v * da + u_lat * lat_c
-                            c1 = ep_xy + u_out_v * db + u_lat * lat_c
-                            if _emit_dash(c0, c1, True):
-                                placed_pts.extend([da, db])
-                                placed_here = True
-                                break
-                        d0_o += (9.5 if placed_here else 2.0)
-
-                if _max_span_gap(placed_pts) > 14.5 and s_in_near >= 3.0:
-                    # Step from abutment inward across long/skewed voids in <= 9.5 m intervals.
-                    d0_i = 0.9
-                    in_lim = min(s_in_near, lmaj - 0.5)
-                    while d0_i + 2.2 <= in_lim and _max_span_gap(placed_pts) > 14.5:
-                        placed_here = False
-                        for nudge in (0.0, 1.5, -0.5, 3.0):
-                            da = d0_i + nudge
-                            db = da + 1.8
-                            if da < 0.35 or db + 0.4 > in_lim:
+                            if not all(_pt_inside_clip(pt, clip=clip, clip_poly=clip_poly, margin=0.05) for pt in q4_n):
                                 continue
-                            c0 = ep_xy - u_out_v * db + u_lat * lat_c
-                            c1 = ep_xy - u_out_v * da + u_lat * lat_c
-                            if _emit_dash(c0, c1, False):
-                                placed_pts.extend([-db, -da])
-                                placed_here = True
-                                break
-                        d0_i += (9.5 if placed_here else 2.0)
+                            if not _dash_clear_of_hooks(q4_n, u_out_v):
+                                continue
+                            c0_n, c1_n = c0 + shift_v, c1 + shift_v
+                            q_pts_n = [
+                                np.array([float(q4_n[0, 0]), float(q4_n[0, 1]), float(zq_n[0])]),
+                                np.array([float(q4_n[1, 0]), float(q4_n[1, 1]), float(zq_n[1])]),
+                                np.array([float(q4_n[2, 0]), float(q4_n[2, 1]), float(zq_n[2])]),
+                                np.array([float(q4_n[3, 0]), float(q4_n[3, 1]), float(zq_n[3])]),
+                                np.array([float(q4_n[:, 0].mean()), float(q4_n[:, 1].mean()), float(zq_n.mean())]),
+                            ]
+                            if is_out:
+                                if _pts_conflict_with_decks(
+                                    q_pts_n, A_chk, B_chk, C_chk, chk_grid, cell=2.0,
+                                    strict_v=False, fascia_edge=True,
+                                ):
+                                    continue
+                            else:
+                                # On-deck points already sit flush on bne_bridge_asphalt (+LIFT["mark"]); check only
+                                # vertical interior collisions against decks (so a sloped deck's own uphill triangle
+                                # edge 0.9 m away cannot falsely reject a flush on-deck marking).
+                                hit_dk = False
+                                for qpt in q_pts_n:
+                                    vx, vy, vz = float(qpt[0]), float(qpt[1]), float(qpt[2])
+                                    qcand = chk_grid.get((int(dmath.floor(vx / 2.0)), int(dmath.floor(vy / 2.0))))
+                                    if not qcand:
+                                        continue
+                                    qc = np.asarray(qcand, np.int64)
+                                    qa, qb, qcc = A_chk[qc], B_chk[qc], C_chk[qc]
+                                    vd = ((qb[:, 1] - qcc[:, 1]) * (qa[:, 0] - qcc[:, 0])
+                                          + (qcc[:, 0] - qb[:, 0]) * (qa[:, 1] - qcc[:, 1]))
+                                    vok = np.abs(vd) > 1e-12
+                                    vdd = np.where(vok, vd, 1.0)
+                                    vl1 = ((qb[:, 1] - qcc[:, 1]) * (vx - qcc[:, 0])
+                                           + (qcc[:, 0] - qb[:, 0]) * (vy - qcc[:, 1])) / vdd
+                                    vl2 = ((qcc[:, 1] - qa[:, 1]) * (vx - qcc[:, 0])
+                                           + (qa[:, 0] - qcc[:, 0]) * (vy - qcc[:, 1])) / vdd
+                                    vl3 = 1.0 - vl1 - vl2
+                                    vin = vok & (vl1 >= -0.01) & (vl2 >= -0.01) & (vl3 >= -0.01)
+                                    if vin.any():
+                                        vdz = vz - (vl1 * qa[:, 2] + vl2 * qb[:, 2] + vl3 * qcc[:, 2])[vin]
+                                        if ((vdz >= -2.20) & (vdz <= 0.55) & ((vdz < -0.015) | (vdz > 0.045))).any():
+                                            hit_dk = True
+                                            break
+                                if hit_dk:
+                                    continue
+                            chosen = (q4_n, zq_n, c0_n, c1_n, q_pts_n)
+                            break
+                        if chosen is None:
+                            return False
+                        q4, zq, c0, c1, q_pts_chk = chosen
+                        if is_out:
+                            # Never drape a synthetic ribbon segment down a steep embankment slope or cut wall.
+                            if float(np.max(zq) - np.min(zq)) > 0.35:
+                                return False
+                            d_ab_m = float(dnp.hypot(*(0.5 * (c0 + c1) - ep_xy)))
+                            if d_ab_m <= 5.0 and (ez - float(np.min(zq))) > 0.55:
+                                return False
+                            for pt_k, zk in zip(q4, zq):
+                                z_dk = _deck_z_at(float(pt_k[0]), float(pt_k[1]), float(zk))
+                                if z_dk is not None and z_dk - float(zk) > 0.25:
+                                    return False
+                            z_dk_c = _deck_z_at(float(q4[:, 0].mean()), float(q4[:, 1].mean()), float(zq.mean()))
+                            if z_dk_c is not None and z_dk_c - float(zq.mean()) > 0.25:
+                                return False
+                            # Also reject ground-side ribbon sub-quads running directly beneath or alongside
+                            # an adjacent deck edge (within 1.05 m XY and [-2.48, -0.25] m Z) so synthetic
+                            # ribbons never trigger deck-sinking-into-road near concrete curbs or narrowings.
+                            for qpt in q_pts_chk:
+                                vx, vy, vz = float(qpt[0]), float(qpt[1]), float(qpt[2])
+                                qcand = chk_grid.get((int(dmath.floor(vx / 2.0)), int(dmath.floor(vy / 2.0))))
+                                if not qcand:
+                                    continue
+                                qc = np.asarray(qcand, np.int64)
+                                qa, qb, qcc = A_chk[qc], B_chk[qc], C_chk[qc]
+                                e0 = np.stack([qa, qb, qcc], axis=1)
+                                e1 = np.stack([qb, qcc, qa], axis=1)
+                                eab = e1[:, :, :2] - e0[:, :, :2]
+                                el2 = np.maximum((eab * eab).sum(axis=2), 1e-12)
+                                et = np.clip(((qpt[:2] - e0[:, :, :2]) * eab).sum(axis=2) / el2, 0.0, 1.0)
+                                ep = e0[:, :, :2] + et[:, :, None] * eab
+                                d_seg = dnp.hypot(ep[:, :, 0] - vx, ep[:, :, 1] - vy)
+                                ez_d = e0[:, :, 2] + et * (e1[:, :, 2] - e0[:, :, 2])
+                                dz_d = vz - ez_d
+                                if ((d_seg <= 1.05) & (dz_d >= -2.48) & (dz_d <= -0.25)).any():
+                                    return False
+                        v3d = np.c_[q4, zq]
+                        nrm_chk = np.cross(v3d[1] - v3d[0], v3d[2] - v3d[0])
+                        t_pair = (np.array([[0, 1, 2], [0, 2, 3]], np.int64)
+                                  if float(nrm_chk[2]) >= 0.0 else np.array([[0, 2, 1], [0, 3, 2]], np.int64))
+                        new_P.append(v3d)
+                        new_UV.append(np.array([[0.0, v0_uv], [1.0, v0_uv], [1.0, v1_uv], [0.0, v1_uv]], np.float64))
+                        new_T.append(t_pair + n_cur)
+                        new_M.append(np.array([mat_i], M.dtype))
+                        new_RI.append(np.array([-1, -1], RI.dtype))
+                        n_cur += 4
+                        return True
+
+                    placed_pts = [-s_in_near, s_out_near]
+
+                    def _max_span_gap(pts_sorted):
+                        s_arr = sorted(pts_sorted)
+                        return max((b - a for a, b in zip(s_arr[:-1], s_arr[1:])), default=0.0)
+
+                    # Partition [s_a_rib + 0.02, s_b_rib - 0.02] into <= 1.8 m segments, splitting cleanly at s = 0
+                    # so no quad bridges diagonally across the deck-to-approach seam.
+                    sub_ranges = []
+                    s_start_emit = s_a_rib + 0.02
+                    s_end_emit = s_b_rib - 0.02
+                    if s_start_emit < -0.05 and s_end_emit > 0.05:
+                        sub_ranges.append((s_start_emit, 0.0, False))
+                        sub_ranges.append((0.0, s_end_emit, True))
+                    elif s_end_emit > s_start_emit + 0.25:
+                        sub_ranges.append((s_start_emit, s_end_emit, 0.5 * (s_start_emit + s_end_emit) > 0.0))
+
+                    v_uv = 0.0
+                    for r0, r1, is_out_seg in sub_ranges:
+                        rlen = r1 - r0
+                        if rlen <= 0.05:
+                            continue
+                        n_seg = max(1, int(dmath.ceil(rlen / 1.8)))
+                        knots = np.linspace(r0, r1, n_seg + 1)
+                        for ki in range(n_seg):
+                            sa_k = float(knots[ki])
+                            sb_k = float(knots[ki + 1])
+                            v_next = v_uv + (sb_k - sa_k) * 0.10
+                            if _emit_ribbon_seg(sa_k, sb_k, is_out_seg, v_uv, v_next):
+                                placed_pts.extend([sa_k, sb_k])
+                            elif (not is_out_seg) and ki == n_seg - 1 and sb_k == 0.0 and sa_k <= -0.95:
+                                # On skewed or flared abutments where p_end leads the paved slab edge by
+                                # ~0.15-0.25 m, try a short inset on-deck segment seated cleanly on deck asphalt.
+                                for sb_in in (-0.25, -0.35):
+                                    for span_in in (1.00, 0.70):
+                                        sa_in = max(sa_k, sb_in - span_in)
+                                        if sb_in - sa_in >= 0.45 and _emit_ribbon_seg(
+                                            sa_in, sb_in, False, v_uv, v_uv + (sb_in - sa_in) * 0.10
+                                        ):
+                                            placed_pts.extend([sa_in, sb_in])
+                                            break
+                                    else:
+                                        continue
+                                    break
+                            v_uv = v_next
+                    if pw_lim <= 0.22 and _max_span_gap(placed_pts) <= 14.5:
+                        covered_narrow = True
 
     if not new_T:
         return P, UV, T, M, RI
@@ -12660,6 +12882,18 @@ def _filter_intruding_sidewall_tris(tri, pts, cen, nrm, bi, bore_envs, lane_envs
                     if z_r < float(z_sc[pi]) + 1.5:
                         continue
                     zv = float(flat_cr[pi, 2])
+                    # Preserve buried tunnel crowns grazing only the outer shoulder of an adjacent sub-grade ramp
+                    # buried >= 2.5 m below the tunnel's surface ground (gr_sc); surface roads and central crossings
+                    # still cull intruding crowns normally. Check the triangle centroid distance (samp_k[:, 0]) so an
+                    # outer edge vertex touching the ramp curb cannot wipe out an entire buried ceiling triangle.
+                    pi_cen = (pi // nk_s) * nk_s
+                    d_cen_r = float(dd[pi_cen, int(ks[pi_cen])])
+                    if (renv["has_z"] and gr_sc is not None
+                            and float(gr_sc[pi]) - z_r >= 2.50
+                            and zv <= float(gr_sc[pi]) - 0.25
+                            and (float(dd[pi, kk]) >= renv["hw_p"] - 1.20
+                                 or d_cen_r >= renv["hw_p"] - 0.90)):
+                        continue
                     if z_r + 0.18 <= zv <= z_r + z_hi_cr:
                         bad_cr[pi] = True
             keep[c_idx[cr_pos_r[bad_cr.reshape(len(cr_pos_r), nk_s).any(axis=1)]]] = False

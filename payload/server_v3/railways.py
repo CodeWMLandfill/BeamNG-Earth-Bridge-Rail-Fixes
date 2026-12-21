@@ -732,6 +732,75 @@ def _split_motorway_tile_parts(rails, prof, mw_crossers, ground, gauges, sign_st
     return new_rails, new_prof, new_levels
 
 
+_MULTICELL_BRIDGE_LOCK = threading.Lock()
+_MULTICELL_BRIDGE_MEMOS = weakref.WeakKeyDictionary()
+
+
+def _cell_bridge_spans(feats, frame, idx):
+    """Cached per-(feats, frame) list of (bxy, bb, blv) bridge spans for rail feature `idx`."""
+    lat0_r = round(float(getattr(frame, "lat0", 0.0)), 7)
+    lon0_r = round(float(getattr(frame, "lon0", 0.0)), 7)
+    fkey = (lat0_r, lon0_r)
+    fcache = None
+    try:
+        with _MULTICELL_BRIDGE_LOCK:
+            fmap = _MULTICELL_BRIDGE_MEMOS.get(feats)
+            if fmap is not None:
+                fcache = fmap.get(fkey)
+                if fcache is not None and idx in fcache:
+                    return fcache[idx]
+    except TypeError:
+        fmap = None
+    rngs = roads.level_ranges(feats, idx)
+    spans_out = []
+    if rngs:
+        L_feat = roads._feature_length_m(feats, idx)
+        min_part = min(roads.MIN_PART, MIN_PART_M / max(L_feat, 1.0))
+        br_spans = [(a, b) for a, b, k in rngs if k == "bridge" and (b - a) > min_part]
+        if br_spans:
+            lv_spans = None
+            t_lv = feats.rules.get("level")
+            if t_lv is not None and len(t_lv.feature):
+                lv_spans = roads._bridge_level_spans(feats, idx, rngs=rngs)
+            for part in feats.parts(idx):
+                for ring in part:
+                    if len(ring) < 2:
+                        continue
+                    for a, b in br_spans:
+                        sub_r = ring if (a, b) == (0.0, 1.0) else roads.sub_polyline(ring, a, b)
+                        if len(sub_r) < 2:
+                            continue
+                        e, n = mapgeom.enu_xy(feats, frame, sub_r)
+                        bxy = np.column_stack((np.asarray(e, np.float64), np.asarray(n, np.float64)))
+                        bb = (float(bxy[:, 0].min()), float(bxy[:, 1].min()),
+                              float(bxy[:, 0].max()), float(bxy[:, 1].max()))
+                        blv = 1.0
+                        if lv_spans:
+                            mid_f = 0.5 * (a + b)
+                            for la, lb, lv_v in lv_spans:
+                                if la - 1e-6 <= mid_f <= lb + 1e-6:
+                                    blv = float(lv_v)
+                                    break
+                        spans_out.append((bxy, bb, blv))
+    res_tup = tuple(spans_out)
+    try:
+        with _MULTICELL_BRIDGE_LOCK:
+            fmap = _MULTICELL_BRIDGE_MEMOS.get(feats)
+            if fmap is None:
+                fmap = {}
+                _MULTICELL_BRIDGE_MEMOS[feats] = fmap
+            fcache = fmap.get(fkey)
+            if fcache is None:
+                if len(fmap) >= 4:
+                    fmap.pop(next(iter(fmap)))
+                fcache = {}
+                fmap[fkey] = fcache
+            fcache[idx] = res_tup
+    except TypeError:
+        pass
+    return res_tup
+
+
 def _merge_multicell_bridges(frame, cells, rails, near, lv_map=None):
     """Preserve local-cell bridge spans on long rail features copied across multiple cells.
 
@@ -760,40 +829,10 @@ def _merge_multicell_bridges(frame, cells, rails, near, lv_map=None):
     for fid, rows in multi.items():
         br_list = []
         for feats, i in rows:
-            rngs = roads.level_ranges(feats, i)
-            if not rngs:
-                continue
-            L_feat = roads._feature_length_m(feats, i)
-            min_part = min(roads.MIN_PART, MIN_PART_M / max(L_feat, 1.0))
-            br_spans = [(a, b) for a, b, k in rngs if k == "bridge" and (b - a) > min_part]
-            if not br_spans:
-                continue
-            lv_spans = None
-            t_lv = feats.rules.get("level")
-            if t_lv is not None and len(t_lv.feature):
-                lv_spans = roads._bridge_level_spans(feats, i, rngs=rngs)
-            for part in feats.parts(i):
-                for ring in part:
-                    if len(ring) < 2:
-                        continue
-                    for a, b in br_spans:
-                        sub_r = ring if (a, b) == (0.0, 1.0) else roads.sub_polyline(ring, a, b)
-                        if len(sub_r) < 2:
-                            continue
-                        e, n = mapgeom.enu_xy(feats, frame, sub_r)
-                        bxy = np.column_stack((np.asarray(e, np.float64), np.asarray(n, np.float64)))
-                        bb = (float(bxy[:, 0].min()), float(bxy[:, 1].min()),
-                              float(bxy[:, 0].max()), float(bxy[:, 1].max()))
-                        if not _box_hit(bb, near) or not roads.clip_polyline(bxy, *near):
-                            continue
-                        blv = 1.0
-                        if lv_spans:
-                            mid_f = 0.5 * (a + b)
-                            for la, lb, lv_v in lv_spans:
-                                if la - 1e-6 <= mid_f <= lb + 1e-6:
-                                    blv = float(lv_v)
-                                    break
-                        br_list.append((bxy, bb, blv))
+            for bxy, bb, blv in _cell_bridge_spans(feats, frame, i):
+                if not _box_hit(bb, near) or not roads.clip_polyline(bxy, *near):
+                    continue
+                br_list.append((bxy, bb, blv))
         if br_list:
             extra_bridges[fid] = br_list
     if not extra_bridges:
@@ -2273,29 +2312,69 @@ def _pieces_of(feats, i, rngs):
     return list(out.items())
 
 
+_ROAD_CROSSINGS_LOCK = threading.Lock()
+_ROAD_CROSSINGS_MEMOS = weakref.WeakKeyDictionary()
+
+
 def _all_road_crossings(frame, cells, box, reach=REACH_M, parts_fn=roads.ground_parts, specs_fn=roads.road_specs,
                         with_class=False):
     """Multi-cell per-part road polylines near box (either (xy, half_width) or (xy, half_width, road_class))."""
     near = (box[0] - reach, box[1] - reach, box[2] + reach, box[3] + reach)
+    lat0_r = round(float(getattr(frame, "lat0", 0.0)), 7)
+    lon0_r = round(float(getattr(frame, "lon0", 0.0)), 7)
+    ckey = (lat0_r, lon0_r, parts_fn, specs_fn, bool(with_class))
     seen, out = {}, []
     for feats in cells:
         if feats is None or len(feats) == 0:
             continue
-        specs = specs_fn(feats)
-        cls_arr = feats.attrs.get("class") if with_class else None
+        cent = None
+        try:
+            with _ROAD_CROSSINGS_LOCK:
+                fmap = _ROAD_CROSSINGS_MEMOS.get(feats)
+                if fmap is not None:
+                    cent = fmap.get(ckey)
+        except TypeError:
+            cent = None
+        if cent is None:
+            specs = specs_fn(feats)
+            cls_arr = feats.attrs.get("class") if with_class else None
+            cent = (specs, cls_arr, {})
+            try:
+                with _ROAD_CROSSINGS_LOCK:
+                    fmap = _ROAD_CROSSINGS_MEMOS.get(feats)
+                    if fmap is None:
+                        fmap = {}
+                        _ROAD_CROSSINGS_MEMOS[feats] = fmap
+                    if ckey not in fmap:
+                        if len(fmap) >= 8:
+                            fmap.pop(next(iter(fmap)))
+                        fmap[ckey] = cent
+                    else:
+                        cent = fmap[ckey]
+            except TypeError:
+                pass
+        specs, cls_arr, ring_cache = cent
         for i in _box_hits(feats.boxes(frame), near):
             sp = specs[i]
             if sp is None:
                 continue
-            fid = str(feats.ids[i])
-            cls = str(getattr(sp, "cls", None) or (cls_arr[i] if cls_arr is not None else "")) if with_class else None
-            hw = float(sp.width) / 2.0
-            for ring in parts_fn(feats, i):
-                e, n = mapgeom.enu_xy(feats, frame, ring)
-                if len(e) < 2:
-                    continue
-                key = (fid, round(float(e[0]), 1), round(float(n[0]), 1),
-                       round(float(e[-1]), 1), round(float(n[-1]), 1))
+            cached_rings = ring_cache.get(i)
+            if cached_rings is None:
+                fid = str(feats.ids[i])
+                cls = str(getattr(sp, "cls", None) or (cls_arr[i] if cls_arr is not None else "")) if with_class else None
+                hw = float(sp.width) / 2.0
+                built = []
+                for ring in parts_fn(feats, i):
+                    e, n = mapgeom.enu_xy(feats, frame, ring)
+                    if len(e) < 2:
+                        continue
+                    key = (fid, round(float(e[0]), 1), round(float(n[0]), 1),
+                           round(float(e[-1]), 1), round(float(n[-1]), 1))
+                    xy = np.column_stack((e, n))
+                    built.append((key, hw, cls, xy))
+                cached_rings = tuple(built)
+                ring_cache[i] = cached_rings
+            for key, hw, cls, xy in cached_rings:
                 prev_idx = seen.get(key)
                 if prev_idx is not None:
                     if hw > out[prev_idx][1]:
@@ -2303,7 +2382,6 @@ def _all_road_crossings(frame, cells, box, reach=REACH_M, parts_fn=roads.ground_
                         out[prev_idx] = (prev[0], hw, prev[2]) if with_class else (prev[0], hw)
                     continue
                 seen[key] = len(out)
-                xy = np.column_stack((e, n))
                 out.append((xy, hw, cls) if with_class else (xy, hw))
     return out
 
