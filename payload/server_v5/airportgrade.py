@@ -203,3 +203,17 @@ class GradedRunwayDem:
 
     def __getattr__(self, name):        # everything else (zoom limits, stats...) is the DEM's
         return getattr(self.dem, name)
+
+
+MAX_GRADED_LEVEL = 4
+MIN_GRADED_ZOOM = 13
+
+
+def graded_level(level):
+    """True when an anchor far level's terrain reads airport ground."""
+    return int(level) <= MAX_GRADED_LEVEL
+
+
+def graded_zoom(z):
+    """True when a global far tile of Web-Mercator zoom z reads airport ground."""
+    return int(z) >= MIN_GRADED_ZOOM

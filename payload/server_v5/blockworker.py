@@ -281,6 +281,28 @@ SIGNALS_MARGIN_M = 60.0         # m around a road tile its junctions' mapped tra
 WATER_BED_M = 0.05           # ground carved deeper than this under the water gets the bed layer (MUD)
 
 
+AIRPORTS_POINTER = "pointer"
+_no_airports = threading.local()
+
+
+def airports_of(holder):
+    """Return holder's airport grader, or None when disabled inside airport_free."""
+    return None if getattr(_no_airports, "on", False) else getattr(holder, "airports", None)
+
+
+def airport_free(elev):
+    """Wrap elev(la, lo) with airports disabled via _no_airports thread-local."""
+    def free(la, lo):
+        was = getattr(_no_airports, "on", False)
+        _no_airports.on = True
+        try:
+            return elev(la, lo)
+        finally:
+            _no_airports.on = was
+    free.tag = ("airport_free", getattr(elev, "tag", getattr(elev, "__name__", "")))
+    return free
+
+
 def load_airports(cache_dir, dem):
     """An airportgrade.AirportGrader over the OurAirports copy in the cache (no download), or None."""
     import airportgrade
@@ -5534,3 +5556,30 @@ if _roadsys.CEIL:
     # plans' first stage as _bridges makes it under the road system, so the ceiling is the drawn decks' whoever asks)
     _roadsys.DECKS_FN = lambda frame: _bridges(None, frame, _elev_stage1) if getattr(_s, "md", None) is not None else None
 _roadsys.AREAS_MD_FN = lambda: getattr(_s, "md", None)     # (BNE_ROADSYS_AREAS: the decks' mapped road areas)
+
+
+def far_policy_r(ag, grading, level):
+    """True when an anchor far tile at level uses policy R."""
+    return ag is not None and bool(grading) and level <= 0 and _joint_built()
+
+
+def far_global_tag(ag, z, x, y):
+    """Airport tag for a global far tile's geometry/texture cache key."""
+    import airportgrade
+    on = ag is not None and airportgrade.graded_zoom(z)
+    if not on:
+        return False
+    cell_fn = globals().get("_airport_area_cell_of")
+    return (cell_fn(ag, z, x, y) or True) if callable(cell_fn) else True
+
+
+def far_tag(ag, lat, lon, tile, *, grading, rules):
+    """Airport tag for an anchor far tile's geometry/texture cache key."""
+    import airportgrade
+    if far_policy_r(ag, grading, tile.level):
+        return ("rules", rules())
+    on = ag is not None and airportgrade.graded_level(tile.level)
+    if not on:
+        return False
+    area_fn = globals().get("_airport_area_of")
+    return (area_fn(ag, lat, lon, *tile.bbox) or True) if callable(area_fn) else True

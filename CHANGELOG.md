@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.7.3
+
+### Upstream `v1.11.4-beta` & `v1.11.5-beta` (`fast_min=702/703`) `full_solver` Compatibility
+- **Restores `full_solver` (`server_v5`) routing on `BeamNG.Earth v1.11.4-beta` (`fast_min=702`) and `v1.11.5-beta` / `dev.765..766` (`fast_min=703`):** Bumps `MAX_V5_SOLVER_FAST_VERSION` in `resources/patch_server.py` from `700` to `703`.
+- **Forward-compat shims in `payload/server_v5/`:** Adds `AIRPORTS_POINTER`, `_no_airports`, `airports_of(holder)`, `airport_free(elev)`, `far_policy_r`, `far_global_tag`, and `far_tag` in `blockworker.py`; `frames_dir(root)` in `plancache.py`; `_MirrorTmp` and `start_pruner(cache_dir)` in `mapdata.py`; `MAX_GRADED_LEVEL`, `MIN_GRADED_ZOOM`, `graded_level`, and `graded_zoom` in `airportgrade.py`; and `message_materials(layers)` in `surface.py`.
+
 ## v0.7.2
 
 ### Upstream `v1.11.4-beta` & `v1.11.5-beta.dev.765` Compatibility + Wave 13-24 Archetype Fixes

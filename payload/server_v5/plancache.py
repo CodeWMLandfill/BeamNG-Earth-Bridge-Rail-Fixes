@@ -187,6 +187,13 @@ def plans_format():
 FRAMES = "r10"          # the plans' frames: their planning regions' (geotiles.PLAN_Z), not an anchor's
 
 
+def frames_dir(root):
+    """Return a run folder's plans directory under revisit.ISO_TAG when present."""
+    import revisit
+    iso = getattr(revisit, "ISO_TAG", "")
+    return os.path.join(root, FRAMES, iso) if iso else os.path.join(root, FRAMES)
+
+
 def for_grader(cache_dir, grader, widths, wet):
     """The PlanCache of a grading.Grader (any anchor's: the plans are its store's, in the planning regions' frames;
     settings that change plans in the signature), or None outside a server run. Complete plans are kept in the revisit

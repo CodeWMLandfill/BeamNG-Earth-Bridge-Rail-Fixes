@@ -1588,6 +1588,11 @@ def mask_names(stem):
     return [f"{stem}_m{i}.png" for i in range(len(MATERIALS))]
 
 
+def message_materials(layers):
+    """Return MATERIALS prefix matching layers, or full MATERIALS when layers is empty."""
+    return MATERIALS[:len(layers)] if layers else MATERIALS
+
+
 def write_masks(idx, out_dir, stem, south_first=False):
     """One 0/255 greyscale PNG per material (rows as the heightmap's: row 0 = north), written
     atomically. Returns the file names (in out_dir), in MATERIALS order."""

@@ -2819,5 +2819,60 @@ def main(argv=None):
         fetcher.close()
 
 
+class _MirrorTmp:
+    """Atomic staging directory for mirror entries (e.g. roadlayercache)."""
+
+    def __init__(self, target_dir):
+        self.target = os.fspath(target_dir)
+        self._tmp = None
+
+    def __enter__(self):
+        import uuid
+        parent = os.path.dirname(self.target) or "."
+        os.makedirs(parent, exist_ok=True)
+        name = f".{os.path.basename(self.target)}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        self._tmp = os.path.join(parent, name)
+        os.makedirs(self._tmp, exist_ok=False)
+        return self
+
+    def open(self, rel_name, text=False):
+        path = os.path.join(self._tmp, rel_name)
+        return open(path, "w" if text else "wb", encoding="utf-8" if text else None)
+
+    def publish(self):
+        if not self._tmp or not os.path.isdir(self._tmp):
+            return False
+        aside = None
+        if os.path.exists(self.target):
+            aside = f"{self._tmp}.old"
+            try:
+                os.replace(self.target, aside)
+            except OSError:
+                return False
+        try:
+            os.replace(self._tmp, self.target)
+            self._tmp = None
+        except OSError:
+            if aside and os.path.exists(aside) and not os.path.exists(self.target):
+                try:
+                    os.replace(aside, self.target)
+                except OSError:
+                    pass
+            return False
+        if aside and os.path.exists(aside):
+            shutil.rmtree(aside, ignore_errors=True)
+        return True
+
+    def __exit__(self, *args):
+        if self._tmp and os.path.exists(self._tmp):
+            shutil.rmtree(self._tmp, ignore_errors=True)
+            self._tmp = None
+
+
+def start_pruner(cache_dir):
+    """Compatibility shim for sharehelper; server_v5 prunes mirror entries inline."""
+    return None
+
+
 if __name__ == "__main__":
     sys.exit(main())
