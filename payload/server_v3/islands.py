@@ -75,11 +75,11 @@ def _graph(roads_list):
         return k
     edges = []
     for fid, spec, pts, _ in roads_list:
-        if len(pts) < 2:
+        if len(pts) < 2 or not np.isfinite(pts[:, :2]).all():
             continue
         a, b = node_of(pts[0]), node_of(pts[-1])
         L = _length(pts)
-        if L <= 0:
+        if not (math.isfinite(L) and L > 0):
             continue
         edges.append((fid, spec, pts, a, b, L))
     adj = {}
@@ -223,7 +223,9 @@ def find(roads_list, is_oneway=lambda spec: bool(getattr(spec, "oneway", False))
             inner[fid] = side_trav if fwd else -side_trav
         if not ccw:
             poly = poly[::-1]
-        z = float(np.mean(np.concatenate([edges[k][2][:, 2] for k, _ in cyc])))
+        zs_cyc = np.concatenate([edges[k][2][:, 2] for k, _ in cyc])
+        zs_fin = zs_cyc[np.isfinite(zs_cyc)]
+        z = float(np.mean(zs_fin)) if len(zs_fin) else 0.0
         sides_3d = [(edges[k][2][:, :3], edges[k][1].width / 2.0) for k, _ in cyc]
         sides = [(pts[:, :2], hw) for pts, hw in sides_3d]
         slip_triangle = len(cyc) == 3 and any(getattr(edges[k][1], "link", False) for k, _ in cyc)
@@ -335,7 +337,7 @@ def _ring_z(ring, z, sides_3d):
     rx, ry = ring[:, 0], ring[:, 1]
     for pts3, hw in sides_3d:
         pts3 = np.asarray(pts3, np.float64)
-        if len(pts3) < 2:
+        if len(pts3) < 2 or not np.isfinite(pts3[:, :2]).all():
             continue
         pa = pts3[:-1]
         pab = np.diff(pts3, axis=0)
@@ -348,10 +350,12 @@ def _ring_z(ring, z, sides_3d):
         d_xy = np.hypot(rx[:, None] - px, ry[:, None] - py)
         j = np.argmin(d_xy, axis=1)
         row_k = np.arange(len(ring))
+        pz_hit = pz[row_k, j]
+        ok = np.isfinite(pz_hit) & np.isfinite(d_xy[row_k, j])
         d_clr = np.maximum(d_xy[row_k, j] - float(hw), 0.0)
-        w = 1.0 / ((d_clr + 0.35) ** 2)
+        w = np.where(ok, 1.0 / ((d_clr + 0.35) ** 2), 0.0)
         w_sum += w
-        wz_sum += w * pz[row_k, j]
+        wz_sum += w * np.where(ok, pz_hit, 0.0)
     zv = np.where(w_sum > 1e-12, wz_sum / np.maximum(w_sum, 1e-12), float(z))
     if len(zv) >= 3:
         zv = 0.25 * np.roll(zv, 1) + 0.50 * zv + 0.25 * np.roll(zv, -1)
@@ -397,7 +401,12 @@ def _splitter_flow(point, into, lanes):
 
 def _splitter_noses(ring):
     """A point inside each end of the raised curb and its inward approach axis."""
+    ring = np.asarray(ring, np.float64)
+    if len(ring) < 3:
+        return
     xy = ring[:, :2]
+    if not np.isfinite(xy).all():
+        return
     d = xy - xy.mean(axis=0)
     axes = dnp.eigh(dnp.matmul(d.T, d))[1][:, ::-1].T      # rows: the principal axis, then the other (no LAPACK SVD)
     along, across = (dnp.matmul(xy, axes.T)).T

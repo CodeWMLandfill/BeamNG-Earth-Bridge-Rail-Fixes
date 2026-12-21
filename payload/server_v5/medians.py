@@ -140,13 +140,17 @@ def modules(roads_near, box, left_hand=False, country=None, mapped_rows=(), deck
     lines += [(item[0], item[1], np.asarray(item[2], np.float64)[:, :2], np.asarray(item[3], np.float64))
               for item in decks]
     for fid, spec, xy, z in lines:
-        if len(xy) < 2 or spec is None:
+        if len(xy) < 2 or spec is None or not np.isfinite(xy).all():
             continue
+        if z is not None:
+            z = z.reshape(-1)
+            if len(z) != len(xy) or not np.isfinite(z).all():
+                continue
         f = flags_of(spec, z is not None, country)
         if bands and f & 1 and z is None and bands.intersects(xy, spec.width / 2 + MAX_GAP_M):
             f &= ~1  # Keep this carriageway as an obstacle to other runs.
         pts.append(xy)
-        zs.append(np.zeros(len(xy)) if z is None else z.reshape(-1))
+        zs.append(np.zeros(len(xy)) if z is None else z)
         off.append(off[-1] + len(xy))
         half.append(float(spec.width) / 2)
         flags.append(f)
@@ -194,16 +198,30 @@ def tile_rows(frame, roads_near, box, elev, left_hand=False, country=None, mappe
         ez = np.asarray(frame.geodetic_to_enu(la, lo, np.asarray(elev(la, lo), np.float64))[2], np.float64)
         ez = ez.reshape(len(lats), len(g_idx))
         z_ctr = ez[lats.index(0.0)]
-        z_min = np.nanmin(ez, axis=0)
-        z_seat = np.where(np.isfinite(z_ctr), np.maximum(z_min, z_ctr - 0.55), z_min)
+        fin_ez = np.isfinite(ez)
+        any_ez = fin_ez.any(axis=0)
+        z_min = np.where(any_ez, np.min(np.where(fin_ez, ez, np.inf), axis=0), np.nan)
+        z_seat = np.where(np.isfinite(z_ctr) & any_ez, np.maximum(z_min, z_ctr - 0.55), z_min)
         z[g_idx] = np.where(np.isfinite(z_seat), z_seat, z_ctr)
         # Keep shared joints between consecutive ground modules at the same seated height.
         for i in range(n - 1):
             if ground[n + i] and ground[i + 1]:
-                if float(np.hypot(mods[i, 4] - mods[i + 1, 2], mods[i, 5] - mods[i + 1, 3])) <= 0.20:
-                    zv = min(float(z[n + i]), float(z[i + 1]))
-                    z[n + i] = zv
-                    z[i + 1] = zv
-    rows = fast._ef.median_rows(np.ascontiguousarray(mods), np.ascontiguousarray(z[:n]),
-                                np.ascontiguousarray(z[n:]))
+                za_j, zb_j = float(z[n + i]), float(z[i + 1])
+                if np.isfinite(za_j) and np.isfinite(zb_j):
+                    if float(np.hypot(mods[i, 4] - mods[i + 1, 2], mods[i, 5] - mods[i + 1, 3])) <= 0.20:
+                        zv = min(za_j, zb_j)
+                        z[n + i] = zv
+                        z[i + 1] = zv
+    keep = np.isfinite(z[:n]) & np.isfinite(z[n:]) & np.isfinite(mods[:, 2:6]).all(axis=1)
+    if not keep.all():
+        if not keep.any():
+            return []
+        mods = mods[keep]
+        za_k = z[:n][keep]
+        zb_k = z[n:][keep]
+    else:
+        za_k = z[:n]
+        zb_k = z[n:]
+    rows = fast._ef.median_rows(np.ascontiguousarray(mods), np.ascontiguousarray(za_k),
+                                np.ascontiguousarray(zb_k))
     return np.round(np.asarray(rows, np.float64), 4).tolist()

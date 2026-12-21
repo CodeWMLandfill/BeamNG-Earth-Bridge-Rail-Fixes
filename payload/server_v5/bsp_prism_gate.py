@@ -819,6 +819,7 @@ def bsp_prism_heightfield_ceiling(
     batter_slope: float = BSP_BATTER_SLOPE,
     abut_guard_m: float = BSP_ABUT_GUARD_M,
     apply_abut_shield: bool = True,
+    inside_out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float]]:
     """Evaluate exact 3D oblique half-space BSP prism & tapered-skirt ceiling on (e, n).
 
@@ -929,6 +930,10 @@ def bsp_prism_heightfield_ceiling(
         z_env = z_sof + bs * dl + (0.175 / max(bm, 1.0)) * (dl * dl)
         env[idx_s] = np.minimum(env[idx_s], z_env)
         hit_any[idx_s] = True
+        if inside_out is not None:
+            in_core = dl <= 1e-9
+            if in_core.any():
+                inside_out[idx_s[in_core]] = True
 
     if apply_abut_shield and hit_any.any() and any(
         not (bool(it[3][0]) and bool(it[3][1])) if len(it) == 4
@@ -939,6 +944,8 @@ def bsp_prism_heightfield_ceiling(
         if shield.any():
             env[shield] = np.inf
             hit_any[shield] = False
+            if inside_out is not None:
+                inside_out[shield] = False
 
     stats["n_hit"] = float(np.sum(hit_any))
     stats["elapsed_ms"] = (time.perf_counter() - t0) * 1e3

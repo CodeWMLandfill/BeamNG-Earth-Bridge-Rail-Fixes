@@ -158,9 +158,12 @@ def _propagate_switch_lifts(rails, off, z0, z1, inside):
             ua, ub, _s = edges[ei]
             i0, i1 = int(off[n]), int(off[n + 1]) - 1
             for u_end, idx in ((ua, i0), (ub, i1)):
-                d_end = abs(float(z1[idx] - z0[idx]))
+                z1v, z0v = float(z1[idx]), float(z0[idx])
+                if not (math.isfinite(z1v) and math.isfinite(z0v)):
+                    continue
+                d_end = abs(z1v - z0v)
                 if d_end > 1e-3:
-                    sw_anchors.setdefault(u_end, []).append(float(z1[idx]))
+                    sw_anchors.setdefault(u_end, []).append(z1v)
                     if d_end > max_sw_dz:
                         max_sw_dz = d_end
         if not sw_anchors:
@@ -194,7 +197,9 @@ def _propagate_switch_lifts(rails, off, z0, z1, inside):
                 ei0 = edge_of_node[u][0]
                 n0 = sub[ei0]
                 idx0 = int(off[n0]) if edges[ei0][0] == u else int(off[n0 + 1]) - 1
-                v_pin[n_verts] = float(z0[idx0])
+                z_tun = float(z0[idx0])
+                if math.isfinite(z_tun):
+                    v_pin[n_verts] = z_tun
             n_verts += 1
         segs = []
         for ei in comp_e:
@@ -213,13 +218,15 @@ def _propagate_switch_lifts(rails, off, z0, z1, inside):
             for k in range(m):
                 vk = vids[k]
                 px, py = float(rxy[k, 0]), float(rxy[k, 1])
+                z1k = float(z1[i0 + k])
                 if has_box and (px < bx0 or px > bx1 or py < by0 or py > by1):
-                    v_pin.setdefault(vk, float(z1[i0 + k]))
+                    if math.isfinite(z1k):
+                        v_pin.setdefault(vk, z1k)
                 elif kind == "ground" and vk not in v_pin:
                     dg_a = d_sw[c_map[ua]] + float(s[k])
                     dg_b = d_sw[c_map[ub]] + float(s[-1] - s[k])
-                    if min(dg_a, dg_b) >= reach_m:
-                        v_pin[vk] = float(z1[i0 + k])
+                    if min(dg_a, dg_b) >= reach_m and math.isfinite(z1k):
+                        v_pin[vk] = z1k
             for k in range(m - 1):
                 ds = max(float(s[k + 1] - s[k]), 1e-3)
                 segs.append((vids[k], vids[k + 1], 1.0 / ds))
@@ -248,7 +255,14 @@ def _propagate_switch_lifts(rails, off, z0, z1, inside):
                             A[fb, fa] -= cond
                         else:
                             rhs[fb] += cond * v_z[va]
-                v_z[free] = dnp.solve(A, rhs)
+                try:
+                    sol = dnp.solve(A, rhs)
+                except np.linalg.LinAlgError:
+                    sol = np.full(nf, np.nan, np.float64)
+                if np.isfinite(sol).all():
+                    v_z[free] = sol
+                else:
+                    v_z[free] = float(np.mean(list(v_pin.values())))
             else:
                 # Vectorized iterative harmonic relaxation fallback for very large components.
                 eu = []
@@ -295,9 +309,13 @@ def _propagate_switch_lifts(rails, off, z0, z1, inside):
         # Preserve any higher existing bridge envelope (e.g. underpass clearance) without dropping below v_z.
         for _ei, n, kind, s, i0, vids in vid_of:
             zn = np.array([v_z[v] for v in vids], np.float64)
+            if not np.isfinite(zn).all():
+                continue
             if kind == "bridge":
                 g_n = railways.LINE_GRADE.get(rails[n][1], railways.GRADE)
-                zn = railways._envelope(s, np.maximum(zn, z0[i0:i0 + len(s)]), grade=g_n)
+                z0_seg = z0[i0:i0 + len(s)]
+                z_base = np.where(np.isfinite(z0_seg), np.maximum(zn, z0_seg), zn)
+                zn = railways._envelope(s, z_base, grade=g_n)
             out[i0:i0 + len(s)] = zn
     return out
 
@@ -510,11 +528,17 @@ def beds(frame, akey, load, ground, rails, _call_nodes=None):
         xy = np.asarray(xy, np.float64)
         z = np.full(len(xy), np.nan)
         if cls != "tram" and len(xy):
-            cm = _cm(xy)
-            fx, fy = xy[:, 0] / NODE_M, xy[:, 1] / NODE_M
+            fin_xy = np.isfinite(xy).all(axis=1)
+            if not fin_xy.any():
+                out.append(z)
+                continue
+            f_idx = np.flatnonzero(fin_xy)
+            xy_f = xy[f_idx]
+            cm = _cm(xy_f)
+            fx, fy = xy_f[:, 0] / NODE_M, xy_f[:, 1] / NODE_M
             ix, iy = np.floor(fx).astype(np.int64), np.floor(fy).astype(np.int64)
             tx, ty = fx - ix, fy - iy
-            num, den = np.zeros(len(xy)), np.zeros(len(xy))
+            num, den = np.zeros(len(xy_f)), np.zeros(len(xy_f))
             for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
                 w = (tx if dx else 1.0 - tx) * (ty if dy else 1.0 - ty)
                 for cell in set(zip((ix + dx).tolist(), (iy + dy).tolist())):
@@ -539,7 +563,7 @@ def beds(frame, akey, load, ground, rails, _call_nodes=None):
                     num[idx[ok]] += w[idx[ok]] * zz[ok]
                     den[idx[ok]] += w[idx[ok]]
             have = den > 1e-9
-            z[have] = num[have] / den[have]
+            z[f_idx[have]] = num[have] / den[have]
         out.append(z)
     return out
 
@@ -691,6 +715,12 @@ def _tunnel_in(frame, akey, load, ground, part):
             _TUNNELS.move_to_end(key)
             return key, _TUNNELS[key], False
     g = np.asarray(ground(xy), np.float64).reshape(len(xy))
+    fin_g = np.isfinite(g)
+    if not fin_g.all():
+        if not fin_g.any():
+            return None
+        g_idx = np.arange(len(g), dtype=np.float64)
+        g = np.interp(g_idx, g_idx[fin_g], g[fin_g])
 
     def portal(end):
         if end is None:
@@ -706,7 +736,7 @@ def _tunnel_in(frame, akey, load, ground, part):
         )[0][0]
         if not np.isfinite(z):
             z = float(np.asarray(ground(np.asarray(pt, np.float64)[None]), np.float64).ravel()[0])
-        return float(z)
+        return float(z) if math.isfinite(float(z)) else None
 
     za, zb = portal(end_a), portal(end_b)
     s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy, axis=0).T))]

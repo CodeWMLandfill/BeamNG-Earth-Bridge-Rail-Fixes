@@ -122,6 +122,20 @@ def _ref_tracks(pl):
     return [best[1]] if best else []
 
 
+def _finite_1d(vals):
+    """Fill non-finite 1D samples by linear interpolation from finite neighbors; return None if none are finite."""
+    arr = np.asarray(vals, np.float64)
+    if not len(arr):
+        return None
+    fin = np.isfinite(arr)
+    if fin.all():
+        return arr
+    if not fin.any():
+        return None
+    idx = np.arange(len(arr), dtype=np.float64)
+    return np.interp(idx, idx[fin], arr[fin])
+
+
 def reference(frame, elev, pl):
     """[(poly (k, 2), z (k,))] the rail head's height along each track the platform stands by: the drawn ground at points
     every REF_STEP_M of the track within REF_NEAR_M of the platform (and a window past its ends), smoothed along the track (the
@@ -142,7 +156,10 @@ def reference(frame, elev, pl):
         sel = q[lo:hi + 1]
         if len(sel) < 2:
             continue
-        z = _smooth(_smooth(bm.ground(frame, elev, sel), SMOOTH_N), SMOOTH_N) + RAIL_TOP_M
+        g = _finite_1d(bm.ground(frame, elev, sel))
+        if g is None:
+            continue
+        z = _smooth(_smooth(g, SMOOTH_N), SMOOTH_N) + RAIL_TOP_M
         out.append((sel, z))
     return out
 
@@ -172,6 +189,8 @@ def top_z(ref, xy, fallback):
     feet: flat across, with no ridge where the nearer track changes. A track farther than ISLAND_M past the nearest (another
     platform's) counts for nothing, fading over ISLAND_FADE_M. Without a reference (fallback: xy -> z) the terrain's."""
     xy = np.asarray(xy, float).reshape(-1, 2)
+    if not len(xy):
+        return np.zeros(0, float)
     if not ref:
         return fallback(xy)
     out = np.empty(len(xy))
@@ -183,9 +202,18 @@ def top_z(ref, xy, fallback):
             ds.append(d)
             zs.append(zz)
         ds, zs = np.array(ds), np.array(zs)
-        extra = ds - ds.min(0)                                                 # (how much farther than the nearest track)
-        w = np.clip((ISLAND_M - extra) / ISLAND_FADE_M, 0.0, 1.0)              # (1 up to ISLAND_M - ISLAND_FADE_M past it)
-        out[c:c + 1500] = (w * zs).sum(0) / w.sum(0)
+        valid = np.isfinite(zs) & np.isfinite(ds)
+        ds_eff = np.where(valid, ds, np.inf)
+        dmin = ds_eff.min(0)
+        extra = np.where(np.isfinite(dmin), ds_eff - dmin, np.inf)             # (how much farther than the nearest track)
+        w = np.where(valid, np.clip((ISLAND_M - extra) / ISLAND_FADE_M, 0.0, 1.0), 0.0)
+        wsum = w.sum(0)
+        zs_safe = np.where(valid, zs, 0.0)
+        chunk = (w * zs_safe).sum(0) / np.maximum(wsum, 1e-12)
+        miss = wsum <= 1e-12
+        if miss.any():
+            chunk = np.where(miss, fallback(q), chunk)
+        out[c:c + 1500] = chunk
     return out
 
 
@@ -207,8 +235,10 @@ def _clip_half(poly, u, c, keep_ge):
         if va >= 0:
             out.append(a)
         if (va >= 0) != (vb >= 0):
-            t = va / (va - vb)
-            out.append(a + (b - a) * t)
+            denom = va - vb
+            if abs(denom) > 1e-12:
+                t = va / denom
+                out.append(a + (b - a) * t)
     return np.asarray(out) if out else np.zeros((0, 2))
 
 
@@ -216,6 +246,9 @@ def bands(ring, step=BAND_M):
     """[polygon (k, 2)] the ring cut by lines across its long axis every `step` m (counter-clockwise pieces): each piece is
     small, so its ear-clipped triangles are too, and the top follows the track's profile between them (one ear-clipped
     ring made slivers the length of the platform: facets and waves across it)."""
+    ring = np.asarray(ring, float)
+    if len(ring) < 3 or not np.isfinite(ring).all():
+        return []
     ring = bm._ccw(ring)
     import buildings
     try:
@@ -224,6 +257,8 @@ def bands(ring, step=BAND_M):
     except Exception:
         u = np.array([1.0, 0.0])
     t = dnp.matmul(ring, u)
+    if not (np.isfinite(t).all() and t.max() > t.min()):
+        return []
     out = []
     lo = np.floor(t.min() / step) * step
     for c0 in np.arange(lo, t.max(), step):
@@ -250,8 +285,10 @@ def _ground_2m_env(frame, elev, xy):
         np.c_[xy[:, 0], xy[:, 1] + 1.0],
     ])
     zn = np.asarray(bm.ground(frame, elev, off), np.float64).reshape(4, len(xy))
-    z_avg = 0.25 * (zn[0] + zn[1] + zn[2] + zn[3])
-    return np.where(np.isfinite(z_avg) & ((z_avg - z0) > 1e-6), z_avg, z0)
+    fin_n = np.isfinite(zn)
+    cnt_n = fin_n.sum(axis=0)
+    z_avg = np.where(cnt_n > 0, np.where(fin_n, zn, 0.0).sum(axis=0) / np.maximum(cnt_n, 1), np.nan)
+    return np.where(np.isfinite(z_avg) & ((~np.isfinite(z0)) | ((z_avg - z0) > 1e-6)), z_avg, z0)
 
 
 def _trim_buried_platform_tris(P, UV, T, frame, elev, bury_lim=PLATFORM_BURY_LIM_M):
@@ -407,15 +444,20 @@ def _slab(mesh, frame, elev, ref, ring, height):
         T = bm._triangulate(piece)
         if not len(T):
             continue
-        zt = top_z(ref, piece, fb) + height
+        zt = _finite_1d(top_z(ref, piece, fb) + height)
+        if zt is None:
+            continue
         fP, fUV, fT = _trim_buried_platform_tris(
             np.column_stack((piece, zt)), piece / TOP[1], T, frame, elev
         )
         if len(fT):
             mesh.add(TOP[0], fP, fUV, fT)
-    zd = bm.ground(frame, elev, dense)
-    zt = top_z(ref, dense, fb) + height
-    bm.walls(mesh, KERB[0], KERB[1], dense, np.minimum(zd, zt - 0.3) - bm.SLAB_FOOT_M, zt)
+    zd = np.asarray(bm.ground(frame, elev, dense), np.float64)
+    zt = _finite_1d(top_z(ref, dense, fb) + height)
+    if zt is None:
+        return dense, np.full(len(dense), np.nan)
+    zd_safe = np.where(np.isfinite(zd), zd, zt - 0.3)
+    bm.walls(mesh, KERB[0], KERB[1], dense, np.minimum(zd_safe, zt - 0.3) - bm.SLAB_FOOT_M, zt)
     return dense, zt
 
 
@@ -439,6 +481,8 @@ def _strips(mesh, ref, pl, height, frame, elev):
             a, b = pts + nrm * off, pts + nrm * (off + w)
             za = top_z(ref, a, fb) + height + LIFT_M
             zb = top_z(ref, b, fb) + height + LIFT_M
+            if not (np.isfinite(za).all() and np.isfinite(zb).all()):
+                continue
             P = np.vstack((np.column_stack((a, za)), np.column_stack((b, zb))))
             m = len(pts)
             T = []
@@ -485,6 +529,9 @@ def _roofs(mesh, frame, elev, st, box, columns_only=False):
     stand on the platform (a grid and along the edge, bm._column_points)."""
     placed = []
     for rid, ring in st.roofs:
+        ring = np.asarray(ring, float)
+        if len(ring) < 3 or not np.isfinite(ring).all():
+            continue
         ring = bm._ccw(ring)
         lo, hi = ring.min(0), ring.max(0)
         if hi[0] < box[0] - 15 or lo[0] > box[2] + 15 or hi[1] < box[1] - 15 or lo[1] > box[3] + 15:
@@ -495,7 +542,10 @@ def _roofs(mesh, frame, elev, st, box, columns_only=False):
         surfs = [surface(frame, elev, st, pl) for pl in plats]
         probe = np.vstack((ring, bs.centroid(ring)[None]))
         zs = np.concatenate([f(probe) for f in surfs])
-        ztop = float(np.median(zs)) + ROOF_H_M + ROOF_THICK_M              # (one height for the whole roof: every tile alike)
+        zs_fin = zs[np.isfinite(zs)]
+        if not len(zs_fin):
+            continue
+        ztop = float(np.median(zs_fin)) + ROOF_H_M + ROOF_THICK_M          # (one height for the whole roof: every tile alike)
         zbot = ztop - ROOF_THICK_M
         step = ROOF_STEP_M
         mat, rep = rs.canopy_material(st.roof_looks.get(rid, rs.CANOPY_DEFAULT)), STEEL[1]
@@ -506,7 +556,11 @@ def _roofs(mesh, frame, elev, st, box, columns_only=False):
         pts = [q for q in _roof_columns(st, ring, plats, surfs) if all(float(dnp.hypot(*(q - o))) >= 1.5 for o in placed)]
         placed += pts
         for q in pts:
-            zf = float(np.median([f(np.asarray(q)[None])[0] for f in surfs]))
+            col_zs = np.asarray([f(np.asarray(q)[None])[0] for f in surfs], np.float64)
+            col_fin = col_zs[np.isfinite(col_zs)]
+            zf = float(np.median(col_fin)) if len(col_fin) else (zbot - ROOF_H_M)
+            if not math.isfinite(zf) or zf - 0.05 >= zbot:
+                continue
             half = bm.COLUMN_M / 2
             sq = np.array([[q[0] - half, q[1] - half], [q[0] + half, q[1] - half],
                            [q[0] + half, q[1] + half], [q[0] - half, q[1] + half]])
@@ -517,7 +571,13 @@ LINK_MARGIN_M = 40.0        # a footbridge's flights may run this far past its w
 
 
 def _link_near(ln, box, margin=LINK_MARGIN_M):
-    pts = np.vstack([np.asarray(ln.xy, float)] + [np.asarray(s, float) for s in ln.steps])
+    parts = [np.asarray(ln.xy, float)] + [np.asarray(s, float) for s in ln.steps]
+    parts = [p.reshape(-1, 2) for p in parts if len(p)]
+    if not parts:
+        return False
+    pts = np.vstack(parts)
+    if not np.isfinite(pts).all():
+        return False
     lo, hi = pts.min(0), pts.max(0)
     return not (hi[0] < box[0] - margin or lo[0] > box[2] + margin or hi[1] < box[1] - margin or lo[1] > box[3] + margin)
 
@@ -551,7 +611,7 @@ def _ramps(mesh, frame, elev, ref, pl, height):
             start = a + n * RAMP_IN_M
             z0 = float(top_z(ref, start[None], fb)[0]) + height
             g0 = float(bm.ground(frame, elev, start[None])[0])
-            if z0 - g0 < RAMP_MIN_H_M:
+            if not (math.isfinite(z0) and math.isfinite(g0)) or z0 - g0 < RAMP_MIN_H_M:
                 continue
             length = min(RAMP_MAX_M, (z0 - g0) / RAMP_SLOPE)
             line = np.c_[start[0] + t[0] * np.arange(0.0, length + 0.5, 1.0), start[1] + t[1] * np.arange(0.0, length + 0.5, 1.0)]
@@ -559,21 +619,27 @@ def _ramps(mesh, frame, elev, ref, pl, height):
             s_ = np.arange(len(line)) * 1.0
             z = z0 - s_ * RAMP_SLOPE
             lat_n = np.array([-t[1], t[0]]) * (0.5 * RAMP_W_M)
+            g_c = _ground_2m_env(frame, elev, line)
+            g_p = _ground_2m_env(frame, elev, line + lat_n)
+            g_m = _ground_2m_env(frame, elev, line - lat_n)
             gg = np.maximum(
-                _ground_2m_env(frame, elev, line),
+                np.where(np.isfinite(g_c), g_c, -np.inf),
                 np.maximum(
-                    _ground_2m_env(frame, elev, line + lat_n),
-                    _ground_2m_env(frame, elev, line - lat_n),
+                    np.where(np.isfinite(g_p), g_p, -np.inf),
+                    np.where(np.isfinite(g_m), g_m, -np.inf),
                 ),
             )
-            z = np.maximum(z, gg + 0.03)
+            z = np.where(np.isfinite(gg), np.maximum(z, gg + 0.03), z)
             sub = bm._Mesh()
             railbridges._strip(sub, line, z, RAMP_W_M, 0.4, CONCRETE, KERB)
             _merge_trimmed_upward(mesh, sub, frame, elev)
 
 
 def _near(pl, box, margin=TILE_MARGIN_M):
-    lo, hi = pl.ring.min(0), pl.ring.max(0)
+    ring = np.asarray(pl.ring, float)
+    if len(ring) < 3 or not np.isfinite(ring).all():
+        return False
+    lo, hi = ring.min(0), ring.max(0)
     return not (hi[0] < box[0] - margin or lo[0] > box[2] + margin or hi[1] < box[1] - margin or lo[1] > box[3] + margin)
 
 
@@ -628,6 +694,9 @@ def collision(frame, box, stations, elev, origin):
     if got is None:
         return None, []
     V = np.asarray(got[0], float) + np.asarray(origin, float)
+    V = V[np.isfinite(V).all(axis=1)]
+    if not len(V):
+        return None, []
     boxes = []
     keys = np.floor(V[:, :2] / 20.0).astype(np.int64)
     for k in np.unique(keys, axis=0):

@@ -117,7 +117,7 @@ AGGLO_MARGIN_M = 400.0          # m around a commune its grid reaches (a town ac
 # 14 islands of 26.6 km2 from North Bimini to the Cay Sal Bank, has a 126 x 255 km box over Miami's map cells, an
 # 81 M cell grid whose land cover sampling took a 16 GB Windows PC's server out of memory (a road tile's process at
 # 14.8 GB on the PC, 2026-11-27). A square commune of WHOLE_MAX_KM2 is ~2.6 M cells (~160 MB while it is made)
-AGGLO_MAX_CELLS = 16000000
+AGGLO_MAX_CELLS = 16_000_000
 # points: the land cover is read this many grid points at a time (each point's class is its own: the same grid in
 # fewer, smaller arrays; surface.classes holds ~180 bytes a point while it reads them)
 AGGLO_CHUNK = 1 << 19

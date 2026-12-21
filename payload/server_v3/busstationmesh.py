@@ -121,9 +121,12 @@ def _lift_grid_2m_env(zg):
     out = np.asarray(zg, np.float64).copy()
     if out.ndim != 2 or out.shape[0] < 3 or out.shape[1] < 3:
         return out
-    z_avg = 0.25 * (out[:-2, 1:-1] + out[2:, 1:-1] + out[1:-1, :-2] + out[1:-1, 2:])
+    nb = np.stack((out[:-2, 1:-1], out[2:, 1:-1], out[1:-1, :-2], out[1:-1, 2:]), axis=0)
+    fin = np.isfinite(nb)
+    cnt = fin.sum(axis=0)
+    z_avg = np.where(cnt > 0, np.where(fin, nb, 0.0).sum(axis=0) / np.maximum(cnt, 1), np.nan)
     mid = out[1:-1, 1:-1]
-    out[1:-1, 1:-1] = np.where(np.isfinite(z_avg) & ((z_avg - mid) > 1e-6), z_avg, mid)
+    out[1:-1, 1:-1] = np.where(np.isfinite(z_avg) & ((~np.isfinite(mid)) | ((z_avg - mid) > 1e-6)), z_avg, mid)
     return out
 
 
@@ -138,6 +141,11 @@ def zone(frame, elev, st, mesh, tactile=True):
     if lattice is None:
         return
     zg = _lift_grid_2m_env(ground(frame, elev, lattice).reshape(F.shape))
+    if not np.isfinite(zg).all():
+        fin = zg[np.isfinite(zg)]
+        if not len(fin):
+            return
+        zg = np.where(np.isfinite(zg), zg, float(np.median(fin)))
     H = _kerb_heights(st, lattice).reshape(F.shape)
     fast.require(494, "station_zone")
     P, T, wall_P, wall_UV, wall_T, tac_P, tac_UV, tac_T = fast._ef.station_zone(
@@ -204,7 +212,9 @@ def roof_base(frame, dem, st, cn, ring):
     la, lo_, _ = frame.enu_to_geodetic(pts[:, 0], pts[:, 1], np.zeros(len(pts)))
     h = np.asarray(dem.sample(la, lo_, demmod.zoom_for(float(np.mean(la)), ROOF_DEM_M)), np.float64).ravel()
     _, _, z = frame.geodetic_to_enu(la, lo_, h)
-    memo[key] = float(np.median(z))
+    z = np.asarray(z, np.float64)
+    fin = z[np.isfinite(z)]
+    memo[key] = float(np.median(fin)) if len(fin) else float("nan")
     return memo[key]
 
 
@@ -288,7 +298,12 @@ def bollard_points(st):
 
 def _bollard(mesh, frame, elev, st, p, collide=False):
     xy = np.asarray(p, float).reshape(1, 2)
-    z = float(ground(frame, elev, xy)[0]) + float(_kerb_heights(st, xy)[0])
+    g = float(ground(frame, elev, xy)[0])
+    if not np.isfinite(g):
+        return None
+    z = g + float(_kerb_heights(st, xy)[0])
+    if not np.isfinite(z):
+        return None
     return _native.bus_post(mesh, tuple(p), z)
 
 

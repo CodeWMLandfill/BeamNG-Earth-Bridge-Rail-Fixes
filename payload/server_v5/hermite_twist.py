@@ -46,6 +46,9 @@ HERMITE_BANK_STIFFNESS = 36.0
 HERMITE_MAX_BANK_SLOPE = 0.12
 
 _CLAMPED_BIHARM_CACHE: dict[tuple[int, float], np.ndarray] = {}
+_PENTADIAG_BIHARM_CACHE: dict[tuple[int, float], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+_BIHARM_DENSE_MAX_M = 64
+_BIHARM_CACHE_LIMIT = 256
 
 
 def is_on() -> bool:
@@ -85,8 +88,92 @@ def _clamped_biharmonic_inverse(m: int, stiffness: float) -> np.ndarray:
         d2[j + 2, j] = 1.0
     mat = np.eye(m, dtype=np.float64) + float(stiffness) * (d2.T @ d2)
     inv_mat = np.linalg.inv(mat)
+    if len(_CLAMPED_BIHARM_CACHE) >= _BIHARM_CACHE_LIMIT:
+        _CLAMPED_BIHARM_CACHE.clear()
     _CLAMPED_BIHARM_CACHE[key] = inv_mat
     return inv_mat
+
+
+def _pentadiag_biharmonic_factors(
+    m: int, stiffness: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cached exact O(m) LDL^T Cholesky factors of Toeplitz pentadiagonal I + lam * D2^T D2."""
+    key = (int(m), round(float(stiffness), 4))
+    got = _PENTADIAG_BIHARM_CACHE.get(key)
+    if got is not None:
+        return got
+    lam = float(stiffness)
+    a0 = 1.0 + 6.0 * lam
+    a1 = -4.0 * lam
+    a2 = lam
+    d = np.empty(m, dtype=np.float64)
+    l1 = np.zeros(m, dtype=np.float64)
+    l2 = np.zeros(m, dtype=np.float64)
+    for i in range(m):
+        val = a0
+        if i >= 1:
+            val -= l1[i - 1] * l1[i - 1] * d[i - 1]
+        if i >= 2:
+            val -= l2[i - 2] * l2[i - 2] * d[i - 2]
+        d[i] = val
+        if i + 1 < m:
+            v1 = a1
+            if i >= 1:
+                v1 -= l1[i - 1] * l2[i - 1] * d[i - 1]
+            l1[i] = v1 / val
+        if i + 2 < m:
+            l2[i] = a2 / val
+    if len(_PENTADIAG_BIHARM_CACHE) >= _BIHARM_CACHE_LIMIT:
+        _PENTADIAG_BIHARM_CACHE.clear()
+    factors = (d, l1, l2)
+    _PENTADIAG_BIHARM_CACHE[key] = factors
+    return factors
+
+
+def _apply_clamped_biharmonic_1d(rhs: np.ndarray, stiffness: float) -> np.ndarray:
+    """Solve (I + stiffness * D2_clamped^T D2_clamped) x = rhs in O(m) for large m."""
+    m = len(rhs)
+    if m == 0:
+        return np.zeros(0, dtype=np.float64)
+    if m <= _BIHARM_DENSE_MAX_M:
+        return _clamped_biharmonic_inverse(m, stiffness) @ rhs
+    d, l1, l2 = _pentadiag_biharmonic_factors(m, stiffness)
+    y = np.asarray(rhs, dtype=np.float64).copy()
+    for i in range(1, m):
+        s = l1[i - 1] * y[i - 1]
+        if i >= 2:
+            s += l2[i - 2] * y[i - 2]
+        y[i] -= s
+    y /= d
+    for i in range(m - 2, -1, -1):
+        s = l1[i] * y[i + 1]
+        if i + 2 < m:
+            s += l2[i] * y[i + 2]
+        y[i] -= s
+    return y
+
+
+def _apply_clamped_biharmonic_batch(rhs: np.ndarray, stiffness: float) -> np.ndarray:
+    """Solve (I + stiffness * D2_clamped^T D2_clamped) X^T = rhs^T for (B, m) in O(B * m)."""
+    m = rhs.shape[1]
+    if m == 0:
+        return np.zeros_like(rhs)
+    if m <= _BIHARM_DENSE_MAX_M:
+        return rhs @ _clamped_biharmonic_inverse(m, stiffness).T
+    d, l1, l2 = _pentadiag_biharmonic_factors(m, stiffness)
+    y = np.asarray(rhs, dtype=np.float64).copy()
+    for i in range(1, m):
+        if i >= 2:
+            y[:, i] -= l1[i - 1] * y[:, i - 1] + l2[i - 2] * y[:, i - 2]
+        else:
+            y[:, i] -= l1[i - 1] * y[:, i - 1]
+    y /= d[None, :]
+    for i in range(m - 2, -1, -1):
+        if i + 2 < m:
+            y[:, i] -= l1[i] * y[:, i + 1] + l2[i] * y[:, i + 2]
+        else:
+            y[:, i] -= l1[i] * y[:, i + 1]
+    return y
 
 
 def eval_quintic_hermite(
@@ -249,26 +336,40 @@ def _apply_c2_epigraph_bounds_1d(
     span_z = max(float(s[-2] - s[1]), 1e-9)
     u = np.clip((s[2:-2] - float(s[1])) / span_z, 0.0, 1.0)
     phi = (u * u) * ((1.0 - u) * (1.0 - u))
-    du = u[:, None] - u[None, :]
-    kernel = (phi[:, None] / np.maximum(phi[None, :], 1e-4)) / (1.0 + (du / 0.35) ** 2)
-    op_epi = _clamped_biharmonic_inverse(m_z, 4.0)
+
+    def _arch_lift_1d(val: np.ndarray) -> np.ndarray:
+        act = np.flatnonzero(val > 0.0)
+        if act.size == 0:
+            return val
+        if act.size <= 128 or m_z <= 128:
+            du = (u[:, None] - u[None, act]) * (1.0 / 0.35)
+            scaled = val[act] / np.maximum(phi[act], 1e-4)
+            env = phi * np.max(scaled[None, :] / (1.0 + du * du), axis=1)
+        else:
+            env = np.zeros(m_z, dtype=np.float64)
+            scaled_all = val[act] / np.maximum(phi[act], 1e-4)
+            for c0 in range(0, act.size, 64):
+                sl = slice(c0, min(c0 + 64, act.size))
+                du = (u[:, None] - u[None, act[sl]]) * (1.0 / 0.35)
+                np.maximum(env, phi * np.max(scaled_all[None, sl] / (1.0 + du * du), axis=1), out=env)
+        arch = np.maximum(val, env)
+        return np.maximum(val, _apply_clamped_biharmonic_1d(arch, 4.0))
+
     out = z_int.copy()
     if lb_int is not None:
         deficit = np.maximum(0.0, lb_int - out)
         if float(deficit.max()) > 0.0:
-            arch = np.maximum(deficit, np.max(deficit[None, :] * kernel, axis=1))
-            out = out + np.maximum(deficit, op_epi @ arch)
+            out = out + _arch_lift_1d(deficit)
     if ub_int is not None:
         excess = np.maximum(0.0, out - ub_int)
         if float(excess.max()) > 0.0:
-            arch_u = np.maximum(excess, np.max(excess[None, :] * kernel, axis=1))
-            out = out - np.maximum(excess, op_epi @ arch_u)
+            out = out - _arch_lift_1d(excess)
             if lb_int is not None:
                 out = np.maximum(out, lb_int)
     return out
 
 
-def _c2_arch_lift_for_active(s_rows: np.ndarray, val_a: np.ndarray, op_epi_t: np.ndarray) -> np.ndarray:
+def _c2_arch_lift_for_active(s_rows: np.ndarray, val_a: np.ndarray) -> np.ndarray:
     col_idx = np.flatnonzero(np.any(val_a > 0.0, axis=0))
     if col_idx.size == 0:
         return val_a
@@ -276,14 +377,24 @@ def _c2_arch_lift_for_active(s_rows: np.ndarray, val_a: np.ndarray, op_epi_t: np
     u = np.minimum(np.maximum((s_rows[:, 2:-2] - s_rows[:, 1:2]) / span_z, 0.0), 1.0)
     omu = 1.0 - u
     phi = (u * u) * (omu * omu)
-    u_c = u[:, col_idx]
-    phi_c = np.maximum(phi[:, col_idx], 1e-4)
-    val_c = val_a[:, col_idx]
-    du = (u[:, :, None] - u_c[:, None, :]) * (1.0 / 0.35)
-    scaled_c = val_c / phi_c
-    env = phi * np.max(scaled_c[:, None, :] / (1.0 + du * du), axis=2)
+    if col_idx.size <= 128 or u.shape[1] <= 128:
+        u_c = u[:, col_idx]
+        phi_c = np.maximum(phi[:, col_idx], 1e-4)
+        val_c = val_a[:, col_idx]
+        du = (u[:, :, None] - u_c[:, None, :]) * (1.0 / 0.35)
+        scaled_c = val_c / phi_c
+        env = phi * np.max(scaled_c[:, None, :] / (1.0 + du * du), axis=2)
+    else:
+        env = np.zeros_like(val_a)
+        for c0 in range(0, col_idx.size, 64):
+            ci = col_idx[c0:min(c0 + 64, col_idx.size)]
+            u_c = u[:, ci]
+            phi_c = np.maximum(phi[:, ci], 1e-4)
+            scaled_c = val_a[:, ci] / phi_c
+            du = (u[:, :, None] - u_c[:, None, :]) * (1.0 / 0.35)
+            np.maximum(env, phi * np.max(scaled_c[:, None, :] / (1.0 + du * du), axis=2), out=env)
     arch = np.maximum(val_a, env)
-    return np.maximum(val_a, arch @ op_epi_t)
+    return np.maximum(val_a, _apply_clamped_biharmonic_batch(arch, 4.0))
 
 
 def _apply_c2_epigraph_bounds_batch(
@@ -296,7 +407,6 @@ def _apply_c2_epigraph_bounds_batch(
     m_z = z_int.shape[1]
     if m_z == 0 or (lb_int is None and ub_int is None):
         return z_int
-    op_epi_t = _clamped_biharmonic_inverse(m_z, 4.0).T
     out = z_int
     copied = False
     if lb_int is not None:
@@ -305,14 +415,14 @@ def _apply_c2_epigraph_bounds_batch(
         if act_idx.size > 0:
             out = out.copy()
             copied = True
-            out[act_idx] = out[act_idx] + _c2_arch_lift_for_active(s[act_idx], deficit[act_idx], op_epi_t)
+            out[act_idx] = out[act_idx] + _c2_arch_lift_for_active(s[act_idx], deficit[act_idx])
     if ub_int is not None:
         excess = np.maximum(0.0, out - ub_int)
         act_u = np.flatnonzero(np.any(excess > 0.0, axis=1))
         if act_u.size > 0:
             if not copied:
                 out = out.copy()
-            out[act_u] = out[act_u] - _c2_arch_lift_for_active(s[act_u], excess[act_u], op_epi_t)
+            out[act_u] = out[act_u] - _c2_arch_lift_for_active(s[act_u], excess[act_u])
             if lb_int is not None:
                 out[act_u] = np.maximum(out[act_u], lb_int[act_u])
     return out
@@ -431,8 +541,7 @@ def fair_deck_hermite_c2(
     for _attempt in range(4):
         z_cand = z_carrier.copy()
         if m_z > 0:
-            op_z = _clamped_biharmonic_inverse(m_z, cur_z_stiff)
-            z_int = z_carrier[2:-2] + (op_z @ z_res_raw)
+            z_int = z_carrier[2:-2] + _apply_clamped_biharmonic_1d(z_res_raw, cur_z_stiff)
             if lb_a is not None or ub_a is not None:
                 z_int = _apply_c2_epigraph_bounds_1d(
                     s,
@@ -449,8 +558,7 @@ def fair_deck_hermite_c2(
 
         b_cand = b_carrier.copy()
         if m_b > 0:
-            op_b = _clamped_biharmonic_inverse(m_b, cur_b_stiff)
-            b_cand[1:-1] = b_carrier[1:-1] + (op_b @ b_res_raw)
+            b_cand[1:-1] = b_carrier[1:-1] + _apply_clamped_biharmonic_1d(b_res_raw, cur_b_stiff)
         if turn_damp > 0.0:
             # Smoothly attenuate interior bank where horizontal bend * bank induces normal tilt
             atten = 1.0 / (1.0 + turn_damp * c2_bell * (1.0 + 8.0 * turn_rad))
@@ -651,8 +759,7 @@ def _fair_uniform_group_hermite_batch(
             break
         zc_p = z_carrier[p_idx].copy()
         if m_z > 0 and z_res_raw is not None:
-            op_z_t = _clamped_biharmonic_inverse(m_z, cur_z_stiff).T
-            z_int_p = zc_p[:, 2:-2] + (z_res_raw[p_idx] @ op_z_t)
+            z_int_p = zc_p[:, 2:-2] + _apply_clamped_biharmonic_batch(z_res_raw[p_idx], cur_z_stiff)
             if has_lb or has_ub:
                 z_int_p = _apply_c2_epigraph_bounds_batch(
                     s[p_idx],
@@ -668,8 +775,7 @@ def _fair_uniform_group_hermite_batch(
 
         bc_p = b_carrier[p_idx].copy()
         if m_b > 0 and b_res_raw is not None:
-            op_b_t = _clamped_biharmonic_inverse(m_b, cur_b_stiff).T
-            bc_p[:, 1:-1] = bc_p[:, 1:-1] + (b_res_raw[p_idx] @ op_b_t)
+            bc_p[:, 1:-1] = bc_p[:, 1:-1] + _apply_clamped_biharmonic_batch(b_res_raw[p_idx], cur_b_stiff)
         if turn_damp > 0.0:
             if c2_bell is None or turn_rad is None:
                 omu_b = 1.0 - ub_u

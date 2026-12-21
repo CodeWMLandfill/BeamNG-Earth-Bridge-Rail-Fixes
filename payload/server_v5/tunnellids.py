@@ -50,12 +50,15 @@ M_LAT = 111320.0
 
 def _resample(xy, step):
     """(xy, s): the polyline xy every ~step m (its vertices' arc lengths s). Pure."""
-    xy = np.asarray(xy, np.float64)
+    xy = np.asarray(xy, np.float64).reshape(-1, 2)
+    xy = xy[np.isfinite(xy).all(axis=1)]
+    if len(xy) < 2:
+        return xy, np.zeros(len(xy), np.float64)
     d = dnp.hypot(*np.diff(xy, axis=0).T)
     s0 = np.r_[0.0, np.cumsum(d)]
-    if s0[-1] <= 0:
+    if not (math.isfinite(float(s0[-1])) and s0[-1] > 0):
         return xy[:1], np.zeros(1)
-    n = max(1, int(math.ceil(s0[-1] / step)))
+    n = max(1, int(math.ceil(s0[-1] / max(float(step), 1e-3))))
     s = np.linspace(0.0, s0[-1], n + 1)
     return np.c_[dnp.interp(s, s0, xy[:, 0]), dnp.interp(s, s0, xy[:, 1])], s
 
@@ -474,8 +477,16 @@ def lids_of(tunnels, roads, z_at, walk_roads=()):
             banks = []
             for side in (-1.0, 1.0):
                 pts = seg[mid] + side * (thw + np.asarray(LID_BANK_M))[:, None] * nrm
-                banks.append(float(np.median(np.asarray(z_at(pts), np.float64))))
+                zb = np.asarray(z_at(pts), np.float64)
+                zfin = zb[np.isfinite(zb)]
+                if not len(zfin):
+                    break
+                banks.append(float(np.median(zfin)))
+            if len(banks) != 2:
+                continue
             fm = float(dnp.interp(0.5 * (s1 + s2), sT, floor))
+            if not (math.isfinite(fm) and math.isfinite(float(z1)) and math.isfinite(float(z2))):
+                continue
             if min(banks) < fm + TUNNEL_OPEN_COVER:
                 continue
             zj = max(min(min(banks), z1, z2), fm + lid_min_clear)

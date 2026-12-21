@@ -952,15 +952,47 @@ def ease_road_layer(feats, frame) -> dict[str, float]:
         import roadsmooth as _rs_mod
         drivable = set(_rs_mod.RADIUS_M) | {"service"}
         is_road &= np.array([str(v) in drivable for v in cls_col], dtype=bool)
-    # Never perturb bridge/tunnel structure spans laterally (preserves deck quad triangulation & abutment joints)
+    # Never perturb bridge/tunnel structure spans laterally (preserves deck quad triangulation & abutment joints).
+    # For elevated/covered non-bridge spans (level != 0 or is_covered), preserve both abutment entry tangents
+    # (vertices 1 and n-2 plus vertices within 12 m of either end) so deck skirts stay seated while sharp
+    # interior ramp bends still ease cleanly.
+    en_all = np.asarray(feats.en, np.float64)
+    skip_struct = np.zeros(n, dtype=bool)
+    elev_struct = np.zeros(n, dtype=bool)
     fl = feats.rules.get("flags")
     if fl is not None and len(fl.feature):
-        skip_struct = np.zeros(n, dtype=bool)
         for fj, fv in zip(fl.feature.tolist(), fl.value.tolist()):
             sv = str(fv)
-            if ("is_bridge" in sv or "is_tunnel" in sv) and 0 <= int(fj) < n:
-                skip_struct[int(fj)] = True
-        is_road &= ~skip_struct
+            fji = int(fj)
+            if 0 <= fji < n:
+                if "is_bridge" in sv or "is_tunnel" in sv:
+                    skip_struct[fji] = True
+                elif "is_covered" in sv:
+                    elev_struct[fji] = True
+    lv = feats.rules.get("level")
+    if lv is not None and len(lv.feature):
+        for fj, fv in zip(lv.feature.tolist(), lv.value.tolist()):
+            fji = int(fj)
+            if 0 <= fji < n and not skip_struct[fji]:
+                try:
+                    if float(fv) != 0.0:
+                        elev_struct[fji] = True
+                except (TypeError, ValueError):
+                    pass
+    is_road &= ~skip_struct
+    # Short (<= 4 vertex) elevated/covered ramps have no interior vertex outside abutment tangent segments
+    is_road &= ~(elev_struct & ((b_all - a_all) <= 4))
+    struct_end_pts = []
+    for fj in np.flatnonzero(skip_struct).tolist():
+        fa, fb = int(a_all[fj]), int(b_all[fj])
+        if fb > fa:
+            struct_end_pts.append(en_all[fa, :2])
+            if fb - 1 > fa:
+                struct_end_pts.append(en_all[fb - 1, :2])
+    struct_ends = np.asarray(struct_end_pts, np.float64) if struct_end_pts else np.zeros((0, 2), np.float64)
+    if len(struct_ends):
+        se_x0, se_y0 = float(struct_ends[:, 0].min()) - 12.0, float(struct_ends[:, 1].min()) - 12.0
+        se_x1, se_y1 = float(struct_ends[:, 0].max()) + 12.0, float(struct_ends[:, 1].max()) + 12.0
     cands = np.flatnonzero(line & is_road & ((b_all - a_all) >= 3))
     stats["n_checked"] = float(len(cands))
     if not len(cands):
@@ -981,7 +1013,6 @@ def ease_road_layer(feats, frame) -> dict[str, float]:
                 if fi in cand_set:
                     pin_map.setdefault(fi, []).append(frac)
 
-    en_all = np.asarray(feats.en, np.float64)
     changed = []
     for fi in cands.tolist():
         a, b = int(a_all[fi]), int(b_all[fi])
@@ -1000,26 +1031,59 @@ def ease_road_layer(feats, frame) -> dict[str, float]:
         if max_deg < CLOTHOID_TRIGGER_DEFLECT_DEG or max_deg > CLOTHOID_MAX_DEFLECT_DEG:
             continue
 
-        pins: list[int] = []
+        pins_set: set[int] = set()
         fracs = pin_map.get(fi)
-        if fracs:
+        s_c: np.ndarray | None = None
+        if fracs or elev_struct[fi]:
             s_c = np.empty(len(xy), np.float64)
             s_c[0] = 0.0
             np.cumsum(ds, out=s_c[1:])
+        if fracs and s_c is not None:
             L_f = float(s_c[-1])
             if L_f > 1e-6:
                 for fr in fracs:
                     target_s = fr * L_f
                     j = int(np.searchsorted(s_c, target_s))
                     if 0 < j < len(xy) - 1 and abs(float(s_c[j]) - target_s) <= 1.0:
-                        pins.append(j)
+                        pins_set.add(j)
                     else:
                         if 0 < j - 1 < len(xy) - 1:
-                            pins.append(j - 1)
+                            pins_set.add(j - 1)
                         if 0 < j < len(xy) - 1:
-                            pins.append(j)
+                            pins_set.add(j)
+        if elev_struct[fi] and s_c is not None:
+            # Pin both abutment tangent vertices (1, n-2) and any vertex within 12 m of either end
+            pins_set.add(1)
+            pins_set.add(len(xy) - 2)
+            L_e = float(s_c[-1])
+            for j in range(1, len(xy) - 1):
+                if float(s_c[j]) <= 12.0 or (L_e - float(s_c[j])) <= 12.0:
+                    pins_set.add(j)
+        if len(struct_ends):
+            x0_f, x1_f = float(xy[:, 0].min()), float(xy[:, 0].max())
+            y0_f, y1_f = float(xy[:, 1].min()), float(xy[:, 1].max())
+            if x1_f >= se_x0 and x0_f <= se_x1 and y1_f >= se_y0 and y0_f <= se_y1:
+                near_se = struct_ends[
+                    (struct_ends[:, 0] >= x0_f - 12.0)
+                    & (struct_ends[:, 0] <= x1_f + 12.0)
+                    & (struct_ends[:, 1] >= y0_f - 12.0)
+                    & (struct_ends[:, 1] <= y1_f + 12.0)
+                ]
+                if len(near_se):
+                    dx_s = xy[:, 0:1] - near_se[None, :, 0]
+                    dy_s = xy[:, 1:2] - near_se[None, :, 1]
+                    d2_min = (dx_s * dx_s + dy_s * dy_s).min(axis=1)
+                    if float(d2_min[0]) <= 2.25:
+                        pins_set.add(1)
+                    if float(d2_min[-1]) <= 2.25:
+                        pins_set.add(len(xy) - 2)
+                    for j in np.flatnonzero(d2_min <= 144.0).tolist():
+                        if 0 < j < len(xy) - 1:
+                            pins_set.add(j)
 
-        xy_new, old_s, new_s, est = ease_lateral_clothoid(xy, pin_indices=pins)
+        if len(pins_set) >= len(xy) - 2:
+            continue
+        xy_new, old_s, new_s, est = ease_lateral_clothoid(xy, pin_indices=sorted(pins_set))
         if est["changed"] > 0.0:
             changed.append((fi, xy_new, old_s, new_s))
 

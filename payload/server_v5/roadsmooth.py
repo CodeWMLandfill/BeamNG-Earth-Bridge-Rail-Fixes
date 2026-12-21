@@ -119,7 +119,10 @@ def pinned_vertices(xy, ends):
     ends (m, 2: the ends of the other rail lines) lies within SWITCH_PIN_M of, but for those at the line's own ends. Pure."""
     xy = np.asarray(xy, np.float64)
     ends = np.asarray(ends, np.float64).reshape(-1, 2)
-    if len(xy) < 3 or not len(ends):
+    if len(xy) < 3 or not len(ends) or not np.isfinite(xy).all():
+        return []
+    ends = ends[np.isfinite(ends).all(axis=1)]
+    if not len(ends):
         return []
     a, b = xy[:-1], xy[1:]
     ab = b - a
@@ -138,7 +141,10 @@ def pinned_vertices(xy, ends):
 def smooth_pinned(xy, radius, pins):
     """smooth_line of xy with the vertices at pins (interior indices) kept: each piece between them (and the ends)
     rounded alone, its ends staying where they are. Same result as smooth_line; None when nothing changes."""
-    cuts = [0] + list(pins) + [len(xy) - 1]
+    xy = np.asarray(xy, np.float64).reshape(-1, 2)
+    if len(xy) < 3 or not np.isfinite(xy).all() or not np.isfinite(float(radius)):
+        return None
+    cuts = [0] + sorted({int(p) for p in (pins or ()) if 0 < int(p) < len(xy) - 1}) + [len(xy) - 1]
     pts, old_s, new_s = [], [], []
     o_off = n_off = 0.0
     any_change = False
@@ -181,7 +187,7 @@ def _connector_runs(con, feats_of):
 
 def _runs(start, length):
     """The indices start[j] .. start[j] + length[j] - 1 of every run j, one after another."""
-    length = np.asarray(length, np.int64)
+    length = np.maximum(np.asarray(length, np.int64), 0)
     total = int(length.sum())
     if not total:
         return np.zeros(0, np.int64)

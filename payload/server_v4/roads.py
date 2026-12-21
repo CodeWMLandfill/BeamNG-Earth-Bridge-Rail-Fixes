@@ -3172,12 +3172,15 @@ def dual_carriageways(feats, specs, left_hand=False):
 
 
 def _cap_nameless_parallel_oneways(feats, specs):
-    """Cap overlapping parallel nameless oneway dual carriageways (e.g. nameless motorways) without setting median."""
+    """Cap overlapping parallel nameless oneway dual carriageways without setting median,
+    and cap named dual carriageways whose cell-wide median width exceeds a sustained local pinch."""
     if not specs:
         return specs
     cand = [i for i, sp in enumerate(specs)
             if sp is not None and sp.oneway and sp.median is None and sp.cls in DUAL_CLASSES and sp.width > DUAL_MIN_W + 1e-6]
-    if len(cand) < 2:
+    cand_pinch = [i for i, sp in enumerate(specs)
+                  if sp is not None and sp.oneway and sp.median is not None and sp.cls in DUAL_CLASSES and sp.width > DUAL_MIN_W + 1e-6]
+    if len(cand) < 2 and len(cand_pinch) < 2:
         return specs
     ll = np.asarray(feats.lonlat, np.float64)
     if not len(ll):
@@ -3189,7 +3192,7 @@ def _cap_nameless_parallel_oneways(feats, specs):
     kx = 111319.49 * max(dmath.cos(dmath.radians(lat0)), 1e-4)
     ky = 111319.49
     geoms = {}
-    for i in cand:
+    for i in (cand if len(cand) >= 2 else ()):
         a, b = int(co[ro[po[i]]]), int(co[ro[po[i + 1]]])
         if b - a < 2:
             continue
@@ -3206,75 +3209,168 @@ def _cap_nameless_parallel_oneways(feats, specs):
             continue
         u = seg[keep_s] / sl[keep_s, None]
         geoms[i] = (xy, xy[:-1][keep_s], seg[keep_s], (sl[keep_s] ** 2), u, s_cum, xy_box)
-    if len(geoms) < 2:
-        return specs
     out = list(specs)
-    keys_g = sorted(geoms)
-    by_cls = {}
-    for idx_k in keys_g:
-        by_cls.setdefault(specs[idx_k].cls, []).append(idx_k)
-    ts = np.array([0.2, 0.35, 0.5, 0.65, 0.8], np.float64)
-    rows_q = np.arange(len(ts))
-    for _cls_name, grp in by_cls.items():
-        if len(grp) < 2:
-            continue
-        boxes = np.array([geoms[idx_k][6] for idx_k in grp], np.float64)
-        bx0, by0, bx1, by1 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-        for pos_i, i in enumerate(grp):
-            xy_i, _, _, _, _, s_i, box_i = geoms[i]
-            sp_i = out[i]
-            pad_i = sp_i.width + 20.0
-            cand_pos = np.flatnonzero(
-                (bx0 <= box_i[2] + pad_i) & (bx1 >= box_i[0] - pad_i)
-                & (by0 <= box_i[3] + pad_i) & (by1 >= box_i[1] - pad_i)
-            )
-            if len(cand_pos) <= 1:
+    if len(geoms) >= 2:
+        keys_g = sorted(geoms)
+        by_cls = {}
+        for idx_k in keys_g:
+            by_cls.setdefault(specs[idx_k].cls, []).append(idx_k)
+        ts = np.array([0.2, 0.35, 0.5, 0.65, 0.8], np.float64)
+        rows_q = np.arange(len(ts))
+        for _cls_name, grp in by_cls.items():
+            if len(grp) < 2:
                 continue
-            samp_s = ts * float(s_i[-1])
-            qx = np.interp(samp_s, s_i, xy_i[:, 0])
-            qy = np.interp(samp_s, s_i, xy_i[:, 1])
-            # Tangent vectors of sample points along i
-            dx_i = np.interp(np.minimum(samp_s + 0.5, s_i[-1]), s_i, xy_i[:, 0]) - np.interp(np.maximum(samp_s - 0.5, 0.0), s_i, xy_i[:, 0])
-            dy_i = np.interp(np.minimum(samp_s + 0.5, s_i[-1]), s_i, xy_i[:, 1]) - np.interp(np.maximum(samp_s - 0.5, 0.0), s_i, xy_i[:, 1])
-            dl_i = np.maximum(np.hypot(dx_i, dy_i), 1e-9)
-            uxi, uyi = dx_i / dl_i, dy_i / dl_i
-            best_w = sp_i.width
-            for pos_j in cand_pos.tolist():
-                if pos_j == pos_i:
-                    continue
-                j = grp[pos_j]
-                sp_j = specs[j]
-                xy_j, pax_j, pseg_j, pl2_j, uj, _, _box_j = geoms[j]
-                # Reject segments connected at shared endpoints unless they overlap side-by-side along their interior
-                end_d2 = min(
-                    float((xy_i[0, 0] - xy_j[0, 0]) ** 2 + (xy_i[0, 1] - xy_j[0, 1]) ** 2),
-                    float((xy_i[0, 0] - xy_j[-1, 0]) ** 2 + (xy_i[0, 1] - xy_j[-1, 1]) ** 2),
-                    float((xy_i[-1, 0] - xy_j[0, 0]) ** 2 + (xy_i[-1, 1] - xy_j[0, 1]) ** 2),
-                    float((xy_i[-1, 0] - xy_j[-1, 0]) ** 2 + (xy_i[-1, 1] - xy_j[-1, 1]) ** 2),
+            boxes = np.array([geoms[idx_k][6] for idx_k in grp], np.float64)
+            bx0, by0, bx1, by1 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+            for pos_i, i in enumerate(grp):
+                xy_i, _, _, _, _, s_i, box_i = geoms[i]
+                sp_i = out[i]
+                pad_i = sp_i.width + 20.0
+                cand_pos = np.flatnonzero(
+                    (bx0 <= box_i[2] + pad_i) & (bx1 >= box_i[0] - pad_i)
+                    & (by0 <= box_i[3] + pad_i) & (by1 >= box_i[1] - pad_i)
                 )
-                t_q = ((qx[:, None] - pax_j[None, :, 0]) * pseg_j[None, :, 0]
-                       + (qy[:, None] - pax_j[None, :, 1]) * pseg_j[None, :, 1]) / pl2_j[None, :]
-                t_c = np.clip(t_q, 0.0, 1.0)
-                d2_q = (qx[:, None] - (pax_j[None, :, 0] + t_c * pseg_j[None, :, 0])) ** 2 + \
-                    (qy[:, None] - (pax_j[None, :, 1] + t_c * pseg_j[None, :, 1])) ** 2
-                jj = np.argmin(d2_q, axis=1)
-                ds = np.sqrt(d2_q[rows_q, jj])
-                dots = np.abs(uxi * uj[jj, 0] + uyi * uj[jj, 1])
-                if end_d2 <= 4.0:
-                    t_sel = t_q[rows_q, jj]
-                    in_j = ((jj > 0) | (t_sel > 0.02)) & ((jj < len(pseg_j) - 1) | (t_sel < 0.98))
-                    if int((in_j & (dots >= 0.88)).sum()) < 3 or float(np.median(ds)) < 2.0:
+                if len(cand_pos) <= 1:
+                    continue
+                samp_s = ts * float(s_i[-1])
+                qx = np.interp(samp_s, s_i, xy_i[:, 0])
+                qy = np.interp(samp_s, s_i, xy_i[:, 1])
+                # Tangent vectors of sample points along i
+                dx_i = np.interp(np.minimum(samp_s + 0.5, s_i[-1]), s_i, xy_i[:, 0]) - np.interp(np.maximum(samp_s - 0.5, 0.0), s_i, xy_i[:, 0])
+                dy_i = np.interp(np.minimum(samp_s + 0.5, s_i[-1]), s_i, xy_i[:, 1]) - np.interp(np.maximum(samp_s - 0.5, 0.0), s_i, xy_i[:, 1])
+                dl_i = np.maximum(np.hypot(dx_i, dy_i), 1e-9)
+                uxi, uyi = dx_i / dl_i, dy_i / dl_i
+                best_w = sp_i.width
+                for pos_j in cand_pos.tolist():
+                    if pos_j == pos_i:
                         continue
-                elif int((dots >= 0.70).sum()) < 3:
+                    j = grp[pos_j]
+                    sp_j = specs[j]
+                    xy_j, pax_j, pseg_j, pl2_j, uj, _, _box_j = geoms[j]
+                    # Reject segments connected at shared endpoints unless they overlap side-by-side along their interior
+                    end_d2 = min(
+                        float((xy_i[0, 0] - xy_j[0, 0]) ** 2 + (xy_i[0, 1] - xy_j[0, 1]) ** 2),
+                        float((xy_i[0, 0] - xy_j[-1, 0]) ** 2 + (xy_i[0, 1] - xy_j[-1, 1]) ** 2),
+                        float((xy_i[-1, 0] - xy_j[0, 0]) ** 2 + (xy_i[-1, 1] - xy_j[0, 1]) ** 2),
+                        float((xy_i[-1, 0] - xy_j[-1, 0]) ** 2 + (xy_i[-1, 1] - xy_j[-1, 1]) ** 2),
+                    )
+                    t_q = ((qx[:, None] - pax_j[None, :, 0]) * pseg_j[None, :, 0]
+                           + (qy[:, None] - pax_j[None, :, 1]) * pseg_j[None, :, 1]) / pl2_j[None, :]
+                    t_c = np.clip(t_q, 0.0, 1.0)
+                    d2_q = (qx[:, None] - (pax_j[None, :, 0] + t_c * pseg_j[None, :, 0])) ** 2 + \
+                        (qy[:, None] - (pax_j[None, :, 1] + t_c * pseg_j[None, :, 1])) ** 2
+                    jj = np.argmin(d2_q, axis=1)
+                    ds = np.sqrt(d2_q[rows_q, jj])
+                    dots = np.abs(uxi * uj[jj, 0] + uyi * uj[jj, 1])
+                    if end_d2 <= 4.0:
+                        t_sel = t_q[rows_q, jj]
+                        in_j = ((jj > 0) | (t_sel > 0.02)) & ((jj < len(pseg_j) - 1) | (t_sel < 0.98))
+                        if int((in_j & (dots >= 0.88)).sum()) < 3 or float(np.median(ds)) < 2.0:
+                            continue
+                    elif int((dots >= 0.70).sum()) < 3:
+                        continue
+                    gap = float(np.median(ds))
+                    if gap < 1.0 or gap >= (sp_i.width + sp_j.width) * 0.5 + DUAL_MIN_MEDIAN_M:
+                        continue
+                    w_cap = float(dual_cap(gap, best_w, sp_i.lanes, sp_j.lanes))
+                    if w_cap < best_w - 1e-6:
+                        best_w = w_cap
+                if best_w < sp_i.width - 1e-6:
+                    out[i] = sp_i._replace(width=best_w)
+    if len(cand_pinch) >= 2:
+        pgeoms = {}
+        for i in cand_pinch:
+            a, b = int(co[ro[po[i]]]), int(co[ro[po[i + 1]]])
+            if b - a < 2:
+                continue
+            pts = ll[a:b]
+            xy = np.column_stack(((pts[:, 0] - float(ll[0, 0])) * kx, (pts[:, 1] - float(ll[0, 1])) * ky))
+            seg = np.diff(xy, axis=0)
+            sl = np.hypot(seg[:, 0], seg[:, 1])
+            keep_s = sl > 1e-6
+            if not keep_s.any():
+                continue
+            s_cum = np.r_[0.0, np.cumsum(sl)]
+            if s_cum[-1] < 20.0:
+                continue
+            xy_box = (float(xy[:, 0].min()), float(xy[:, 1].min()), float(xy[:, 0].max()), float(xy[:, 1].max()))
+            u = seg[keep_s] / sl[keep_s, None]
+            pgeoms[i] = (xy, xy[:-1][keep_s], seg[keep_s], (sl[keep_s] ** 2), u, s_cum, xy_box)
+        if len(pgeoms) >= 2:
+            raw_layers = getattr(feats, "attrs", {}).get("layer")
+            def _layer_i(idx_l):
+                if raw_layers is None or idx_l >= len(raw_layers) or raw_layers[idx_l] is None:
+                    return 0
+                try:
+                    v_l = float(raw_layers[idx_l])
+                    return int(round(v_l)) if math.isfinite(v_l) else 0
+                except (TypeError, ValueError):
+                    return 0
+            pby_cls = {}
+            for idx_k in sorted(pgeoms):
+                pby_cls.setdefault((out[idx_k].cls, _layer_i(idx_k)), []).append(idx_k)
+            for _ck, grp in pby_cls.items():
+                if len(grp) < 2:
                     continue
-                gap = float(np.median(ds))
-                if gap < 1.0 or gap >= (sp_i.width + sp_j.width) * 0.5 + DUAL_MIN_MEDIAN_M:
-                    continue
-                w_cap = float(dual_cap(gap, best_w, sp_i.lanes, sp_j.lanes))
-                if w_cap < best_w - 1e-6:
-                    best_w = w_cap
-            if best_w < sp_i.width - 1e-6:
-                out[i] = sp_i._replace(width=best_w)
+                boxes = np.array([pgeoms[idx_k][6] for idx_k in grp], np.float64)
+                bx0, by0, bx1, by1 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+                for pos_i, i in enumerate(grp):
+                    xy_i, _, _, _, _, s_i, box_i = pgeoms[i]
+                    sp_i = out[i]
+                    pad_i = sp_i.width + 20.0
+                    cand_pos = np.flatnonzero(
+                        (bx0 <= box_i[2] + pad_i) & (bx1 >= box_i[0] - pad_i)
+                        & (by0 <= box_i[3] + pad_i) & (by1 >= box_i[1] - pad_i)
+                    )
+                    if len(cand_pos) <= 1:
+                        continue
+                    L_i = float(s_i[-1])
+                    n_samp = min(200, max(5, int(math.ceil(L_i / 15.0))))
+                    margin = min(5.0, 0.1 * L_i)
+                    samp_s = np.linspace(margin, L_i - margin, n_samp)
+                    qx = np.interp(samp_s, s_i, xy_i[:, 0])
+                    qy = np.interp(samp_s, s_i, xy_i[:, 1])
+                    dx_i = np.interp(np.minimum(samp_s + 0.5, L_i), s_i, xy_i[:, 0]) - np.interp(np.maximum(samp_s - 0.5, 0.0), s_i, xy_i[:, 0])
+                    dy_i = np.interp(np.minimum(samp_s + 0.5, L_i), s_i, xy_i[:, 1]) - np.interp(np.maximum(samp_s - 0.5, 0.0), s_i, xy_i[:, 1])
+                    dl_i = np.maximum(np.hypot(dx_i, dy_i), 1e-9)
+                    uxi, uyi = dx_i / dl_i, dy_i / dl_i
+                    rows_p = np.arange(len(samp_s))
+                    best_w = sp_i.width
+                    best_med = float(sp_i.median)
+                    for pos_j in cand_pos.tolist():
+                        if pos_j == pos_i:
+                            continue
+                        j = grp[pos_j]
+                        sp_j = specs[j]
+                        xy_j, pax_j, pseg_j, pl2_j, uj, _, _box_j = pgeoms[j]
+                        end_d2 = min(
+                            float((xy_i[0, 0] - xy_j[0, 0]) ** 2 + (xy_i[0, 1] - xy_j[0, 1]) ** 2),
+                            float((xy_i[0, 0] - xy_j[-1, 0]) ** 2 + (xy_i[0, 1] - xy_j[-1, 1]) ** 2),
+                            float((xy_i[-1, 0] - xy_j[0, 0]) ** 2 + (xy_i[-1, 1] - xy_j[0, 1]) ** 2),
+                            float((xy_i[-1, 0] - xy_j[-1, 0]) ** 2 + (xy_i[-1, 1] - xy_j[-1, 1]) ** 2),
+                        )
+                        if end_d2 <= 4.0:
+                            continue
+                        t_q = ((qx[:, None] - pax_j[None, :, 0]) * pseg_j[None, :, 0]
+                               + (qy[:, None] - pax_j[None, :, 1]) * pseg_j[None, :, 1]) / pl2_j[None, :]
+                        t_c = np.clip(t_q, 0.0, 1.0)
+                        d2_q = (qx[:, None] - (pax_j[None, :, 0] + t_c * pseg_j[None, :, 0])) ** 2 + \
+                            (qy[:, None] - (pax_j[None, :, 1] + t_c * pseg_j[None, :, 1])) ** 2
+                        jj = np.argmin(d2_q, axis=1)
+                        ds = np.sqrt(d2_q[rows_p, jj])
+                        dots = np.abs(uxi * uj[jj, 0] + uyi * uj[jj, 1])
+                        t_sel = t_q[rows_p, jj]
+                        in_j = ((jj > 0) | (t_sel > 0.02)) & ((jj < len(pseg_j) - 1) | (t_sel < 0.98))
+                        ov = in_j & (dots >= 0.90) & (ds >= 4.0) & (ds < 0.5 * (sp_i.width + sp_j.width) - 1.5)
+                        if int(ov.sum()) < 2:
+                            continue
+                        pinch_gap = float(np.min(ds[ov]))
+                        w_cap = float(dual_cap(pinch_gap, best_w, sp_i.lanes, sp_j.lanes))
+                        if w_cap < best_w - 0.5:
+                            best_w = w_cap
+                            best_med = min(best_med, pinch_gap)
+                    if best_w < sp_i.width - 0.5:
+                        out[i] = sp_i._replace(width=best_w, median=best_med)
     return out
 
 
@@ -3486,6 +3582,33 @@ def _sync_cross_cell_dual_specs(feats, got, fetch_local, *, require_named_home=F
 
     if all_dual and near:
         nb_names = sorted(near) if reached_cells is None else sorted(c for c in reached_cells if c in near)
+        extra_by_nb = {}
+        for cname in nb_names:
+            other = near[cname]
+            ohook = other.__dict__.get("_bnge_neighbours")
+            if ohook is None:
+                continue
+            _os, pos = _get_other(cname)
+            hit_js = [pos[feats.ids[i]] for i in all_dual if feats.ids[i] in pos]
+            if not hit_js:
+                continue
+            oboxes = _feature_boxes(other)[np.asarray(hit_js, np.int64)]
+            orc = _cells_reached(ohook, oboxes)
+            if orc:
+                want2 = (set(orc) - {me[0]}) - set(near)
+                if want2:
+                    extra_by_nb[cname] = (ohook, want2)
+        for ohook, want2 in extra_by_nb.values():
+            try:
+                for f2 in _near_layers(ohook, want2):
+                    if f2 is not None and f2.__dict__.get("_bnge_cell"):
+                        c2 = f2.__dict__["_bnge_cell"][0]
+                        if c2 != me[0] and c2 not in near:
+                            near[c2] = f2
+                            nb_names.append(c2)
+            except Exception as e:
+                log.debug("specs: 2-hop neighbours: %s: %s", type(e).__name__, e)
+        nb_names = sorted(set(nb_names))
         for i in all_dual:
             fid_i = feats.ids[i]
             for cname in nb_names:
@@ -3526,7 +3649,7 @@ def _road_specs_kept(feats, urban_fn=None, widths=None, left_hand=False, passage
     got = memo.get(k)
     if got is None:             # (the measured widths on the specs without them: those are asked for too, _bridge_reach)
         keep = True             # (specs made while a download failed are not remembered: asked again, PR #634)
-        extra = _specs_extra(feats, widths, left_hand) + ("home_v6",)
+        extra = _specs_extra(feats, widths, left_hand) + ("home_v8",)
         cid = _fact_cell(feats.__dict__)
         # (the land cover's too, by this process's urban_fn: its own Surface, the same all along; a city layer's
         # specs with its parking widths were ~0.37 s of each of its road tiles after every reload, 2026-11-02)
@@ -7586,6 +7709,36 @@ def _level_twins(lines, zs, ground_fn, widths, levels=None, specs=None, pins=Non
                         c[p] = float(np.clip(c[p], lo_p, hi_p)) if lo_p <= hi_p else float(lo_p)
                 cand = c
             cur[i] = cand
+    # Prevent twin leveling from inventing brand-new interior V-potholes below both neighbors
+    # (for example right beside an edge-ground-floored vertex) when z_orig was smooth/monotone.
+    for i in range(n):
+        ci = cur[i]
+        zi = z_orig[i]
+        if len(ci) < 3 or not np.isfinite(ci).all() or not np.isfinite(zi).all():
+            continue
+        ds = np.maximum(np.diff(arcs[i]), 1e-6)
+        step_lim = max_g_orig[i] * ds
+        hi_i = hi_cap[i]
+        for _ in range(4):
+            moved = False
+            for k in range(1, len(ci) - 1):
+                if float(zi[k]) < min(float(zi[k - 1]), float(zi[k + 1])) - 0.03:
+                    continue
+                nbr_lo = min(float(ci[k - 1]), float(ci[k + 1]))
+                if float(ci[k]) < nbr_lo - 0.06:
+                    cap_k = min(
+                        nbr_lo,
+                        float(zi[k]),
+                        float(hi_i[k]) if np.isfinite(hi_i[k]) else np.inf,
+                        float(ci[k - 1]) + float(step_lim[k - 1]),
+                        float(ci[k + 1]) + float(step_lim[k]),
+                    )
+                    if cap_k > float(ci[k]) + 1e-4:
+                        ci[k] = cap_k
+                        moved = True
+            if not moved:
+                break
+        cur[i] = ci
     return cur
 
 
@@ -7802,7 +7955,7 @@ def _clear_deck_edge_ground(lines, zs, ground_fn, widths, lift=None, max_ceiling
                 z_new[i] = max(fl[i], z_new[i + 1] + step_lim[i])
         z_new[0], z_new[-1] = z_arr[0], z_arr[-1]
         out[k] = z_new
-        edge_floors[k] = fl
+        edge_floors[k] = np.where(fl > z_arr + 1e-4, fl, -np.inf)
         any_changed = True
     return (out, edge_floors) if any_changed else (zs, None)
 
@@ -7837,7 +7990,7 @@ def _hard_underpass_floors(lines, zs, crossings, base_clear):
     return _twin_min_floors(lines, zs, hi_crs, base_clear) if hi_crs else None
 
 
-def _clamp_deck_dihedral_kinks(lines, zs, max_deg=9.8, hard_floors=None, ground_fn=None):
+def _clamp_deck_dihedral_kinks(lines, zs, max_deg=9.8, hard_floors=None, ground_fn=None, max_ceilings=None):
     """Relax sharp interior vertical crest/sag dihedral folds (> max_deg) toward local chords
     while preserving pinned endpoints, ground clearance, and any hard floors."""
     lim_rad = math.radians(float(max_deg))
@@ -7855,6 +8008,7 @@ def _clamp_deck_dihedral_kinks(lines, zs, max_deg=9.8, hard_floors=None, ground_
             out.append(z)
             continue
         fl = None if (hard_floors is None or idx >= len(hard_floors)) else np.asarray(hard_floors[idx], dtype=np.float64).copy()
+        mc = None if (max_ceilings is None or idx >= len(max_ceilings) or max_ceilings[idx] is None) else np.asarray(max_ceilings[idx], dtype=np.float64)
         if ground_fn is not None:
             gg = np.asarray(ground_fn(xy), dtype=np.float64)
             g_ok = np.isfinite(gg)
@@ -7884,9 +8038,45 @@ def _clamp_deck_dihedral_kinks(lines, zs, max_deg=9.8, hard_floors=None, ground_
                 new_z = float(w[k]) + hi_t * (z_ch - float(w[k]))
                 if fl is not None and k < len(fl) and np.isfinite(fl[k]):
                     new_z = max(new_z, float(fl[k]))
+                if mc is not None and k < len(mc) and np.isfinite(mc[k]):
+                    new_z = min(new_z, max(float(mc[k]), float(w[k])))
                 if abs(new_z - float(w[k])) > 1e-5:
                     w[k] = new_z
                     changed = True
+                # If a sharp crest is pinned from below by hard_floors/ground_fn, gently lift unpinned
+                # interior flanking vertices upward (respecting max_ceilings) so the crest fold <= max_deg.
+                g_l2 = (float(w[k]) - float(w[k - 1])) / float(ds[k - 1])
+                g_r2 = (float(w[k + 1]) - float(w[k])) / float(ds[k])
+                if math.atan(g_l2) - math.atan(g_r2) > lim_rad:
+                    can_l = (k - 1 > 0)
+                    can_r = (k + 1 < len(w) - 1)
+                    if can_l or can_r:
+                        wk = float(w[k])
+                        wl0, wr0 = float(w[k - 1]), float(w[k + 1])
+                        hi_l = float(mc[k - 1]) if (mc is not None and k - 1 < len(mc) and np.isfinite(mc[k - 1])) else np.inf
+                        hi_r = float(mc[k + 1]) if (mc is not None and k + 1 < len(mc) and np.isfinite(mc[k + 1])) else np.inf
+                        tgt_l = min(wk, max(wl0, hi_l)) if can_l else wl0
+                        tgt_r = min(wk, max(wr0, hi_r)) if can_r else wr0
+                        if (tgt_l > wl0 + 1e-5) or (tgt_r > wr0 + 1e-5):
+                            lo_f, hi_f = 0.0, 1.0
+                            for _b in range(10):
+                                mid_f = 0.5 * (lo_f + hi_f)
+                                wl_m = wl0 + mid_f * (tgt_l - wl0)
+                                wr_m = wr0 + mid_f * (tgt_r - wr0)
+                                gl_f = (wk - wl_m) / float(ds[k - 1])
+                                gr_f = (wr_m - wk) / float(ds[k])
+                                if math.atan(gl_f) - math.atan(gr_f) <= tgt_rad:
+                                    hi_f = mid_f
+                                else:
+                                    lo_f = mid_f
+                            wl_n = wl0 + hi_f * (tgt_l - wl0)
+                            wr_n = wr0 + hi_f * (tgt_r - wr0)
+                            if can_l and wl_n > wl0 + 1e-5:
+                                w[k - 1] = wl_n
+                                changed = True
+                            if can_r and wr_n > wr0 + 1e-5:
+                                w[k + 1] = wr_n
+                                changed = True
             if not changed:
                 break
         w[0], w[-1] = float(z[0]), float(z[-1])
@@ -8045,7 +8235,8 @@ def _deck_profile(lines, ground_fn, crossings, clear, grade, lift, levels, width
         zs = _level_twins(lines, zs, ground_fn, widths, levels=levels, specs=specs, pins=pins,
                           lift=DECK_CLEAR if lift is None else lift, min_floors=_merge_min_floors(min_f, ef),
                           exclude=stack_pairs, max_ceilings=max_c)
-        return _clamp_deck_dihedral_kinks(lines, zs, hard_floors=_merge_min_floors(min_f, ef), ground_fn=ground_fn)
+        return _clamp_deck_dihedral_kinks(lines, zs, hard_floors=_merge_min_floors(min_f, ef),
+                                          ground_fn=ground_fn, max_ceilings=max_c)
     zs = _clamp_deck_segment_cliffs(lines, zs, min_floors=None,
                                     max_grade=0.155, trigger_grade=0.175, ground_fn=ground_fn,
                                     pins=pins, levels=levels)
@@ -13818,16 +14009,24 @@ class BridgeProfiles:
         while True:
             if self.CANON_LOAD:
                 self._canon_load(pool, ground, loaded)
-                start = self._canon_key(start)
+                ck = self._canon_key(start)
+                if ck in pool:
+                    start = ck
             _dedupe_lanesections_pool(pool, ground, keep_fid=start[0])
+            if start not in pool:
+                return []
             nk, by_node, crossing = self._chain_edges_cached(pool, ground)
             comp, stack = {start}, [start]
             while stack:                        # joined at nodes, or crossing (solved together)
                 k = stack.pop()
-                xy = pool[k][1]
+                ent = pool.get(k)
+                if ent is None:
+                    comp.discard(k)
+                    continue
+                xy = ent[1]
                 nxt = [k2 for p in (xy[0], xy[-1]) for k2 in by_node.get(nk(p), ())]
                 for k2 in nxt + sorted(crossing.get(k, ())):
-                    if k2 not in comp:
+                    if k2 not in comp and k2 in pool:
                         comp.add(k2)
                         stack.append(k2)
             deg = {}
@@ -13855,10 +14054,16 @@ class BridgeProfiles:
                 # (and every cell the chain's parts lie in: the cells read are then the chain's own, the same from
                 # whichever of its parts the solve started; their keys' order. Resolve aliases first since _load
                 # in the ends loop above may replace a shorter duplicate copy in pool.)
+                comp_keys = set()
+                for k in comp:
+                    ck = self._canon_key(k)
+                    if ck in pool:
+                        comp_keys.add(ck)
+                    elif k in pool:
+                        comp_keys.add(k)
                 comp_xys = [
                     np.asarray(pool[kc][1], np.float64)[:, :2]
-                    for kc in sorted({self._canon_key(k) for k in comp})
-                    if kc in pool
+                    for kc in sorted(comp_keys)
                 ]
                 if comp_xys:
                     xy = np.concatenate(comp_xys)
@@ -15249,20 +15454,35 @@ class BridgeProfiles:
             xy2 = np.asarray(xy, np.float64)[:, :2]
             za = np.asarray(z, np.float64).reshape(-1)
             length = _length(xy2) if len(xy2) >= 2 else 0.0
-            rows.append((idx, base_fid, float(spec.width), xy2, za, length))
+            rows.append((idx, base_fid, str(getattr(spec, "cls", "")), float(spec.width), xy2, za, length))
+        non_motor = frozenset({
+            "footway", "path", "cycleway", "pedestrian", "steps", "bridleway",
+            "rail", "light_rail", "subway", "tram", "narrow_gauge", "monorail",
+        })
         drop = set()
-        for ia, fid_a, wa, xya, za, la in rows:
+        for ia, fid_a, cls_a, wa, xya, za, la in rows:
             if la <= 0.0 or la > 12.0 or len(xya) < 2 or len(za) != len(xya) or not np.isfinite(za).all():
                 continue
-            for ib, fid_b, wb, xyb, zb, lb in rows:
-                if ia == ib or fid_a == fid_b or wb < wa + 2.0 or lb < la:
+            for ib, fid_b, cls_b, wb, xyb, zb, lb in rows:
+                if ia == ib or fid_a == fid_b:
+                    continue
+                same_domain = (cls_a == cls_b) or (cls_a not in non_motor and cls_b not in non_motor)
+                same_stub = (
+                    la <= 6.0 and lb <= 6.0 and same_domain
+                    and (wb > wa + 1e-6 or (abs(wb - wa) <= 1e-6 and fid_a > fid_b))
+                )
+                if not same_stub and (wb < wa + 2.0 or lb < la):
                     continue
                 if len(xyb) < 2 or len(zb) != len(xyb) or not np.isfinite(zb).all():
                     continue
                 if min(float(dnp.hypot(*(xya[ea] - xyb[eb]))) for ea in (0, -1) for eb in (0, -1)) > 0.6:
                     continue
                 dists, zbp = _nearest_z_on_poly(xya, xyb, zb)
-                if float(np.max(dists)) + 0.5 * wa <= 0.5 * wb + 0.05 and float(np.max(np.abs(za - zbp))) <= 0.30:
+                max_d = float(np.max(dists))
+                if float(np.max(np.abs(za - zbp))) > 0.30:
+                    continue
+                if ((not same_stub and max_d + 0.5 * wa <= 0.5 * wb + 0.05)
+                        or (same_stub and max_d <= min(2.0, 0.5 * wb - 0.5))):
                     drop.add(ia)
                     break
         return [row for idx, row in enumerate(out) if idx not in drop]
@@ -15485,7 +15705,9 @@ class BridgeProfiles:
         try:
             comp = self._resolve(key, pool, ground, loaded)
             if key not in comp:         # (TunnelProfiles: the asked copy merged into another copy's key)
-                key = self._canon_key(key)
+                ck = self._canon_key(key)
+                if ck in comp or ck in pool:
+                    key = ck
         except _Capped:                 # (CANON_LOAD: a chain over CHAIN_CELLS cells: the asked piece's block's window)
             # (the block of the piece's middle as its window's copy has it: from the asker's copy first, then its
             # window's, until they agree; the same block whichever cell's copy asked)
@@ -15494,7 +15716,9 @@ class BridgeProfiles:
                 loaded = set(self._window(block))
                 self._canon_load(pool, ground, loaded, keep=False)
                 if self.CANON_LOAD:
-                    key = self._canon_key(key)
+                    ck = self._canon_key(key)
+                    if ck in pool:
+                        key = ck
                 _dedupe_lanesections_pool(pool, ground, keep_fid=key[0])
                 if key not in pool:
                     return None
@@ -17949,7 +18173,8 @@ class TunnelProfiles(BridgeProfiles):
                 if g_hit.any() or (ov.any() and not br_open.any()):
                     cov_idx = np.flatnonzero(ov & ~br_open)
                     if len(cov_idx):
-                        gi = np.flatnonzero(g_hit) if (g_hit.any() and self.ends is not None) else None
+                        g_cov = g_hit & ~br_open
+                        gi = np.flatnonzero(g_cov) if (g_cov.any() and self.ends is not None) else None
                         if gi is not None and len(gi):
                             ghit_pts.append(xy[gi])
                             sl_g = (ghit_off, ghit_off + len(gi))
@@ -17965,10 +18190,13 @@ class TunnelProfiles(BridgeProfiles):
                       if ghit_pts else np.zeros(0, np.float64))
             for cap, floor_b, kinds, low_h, g, cov_idx, gi, sl_g in pending_cov:
                 z_cross = g[cov_idx].copy()
-                if sl_g is not None:
+                if sl_g is not None and len(cov_idx):
                     ez = all_ez[sl_g[0]:sl_g[1]]
                     pos_in_cov = np.searchsorted(cov_idx, gi)
-                    z_cross[pos_in_cov] = np.minimum(z_cross[pos_in_cov], ez)
+                    in_cov = (pos_in_cov < len(cov_idx)) & (cov_idx[np.minimum(pos_in_cov, len(cov_idx) - 1)] == gi)
+                    if in_cov.any():
+                        p_ok = pos_in_cov[in_cov]
+                        z_cross[p_ok] = np.minimum(z_cross[p_ok], ez[in_cov])
                 for m_i, idx in enumerate(cov_idx):
                     th_need = roadmesh.TUNNEL_H if (kinds[idx] == 2 and not chain_pins) else low_h
                     zc = float(z_cross[m_i])
@@ -22579,11 +22807,17 @@ def _align_staggered_bridge_abutments(decks, ground_roads, ground_fn=None, max_e
                 ch_len = float(dnp.hypot(ch_xy[0], ch_xy[1]))
                 if ch_len < 1e-6 or float((ch_xy[0] * ua[0] + ch_xy[1] * ua[1]) / ch_len) < 0.94:
                     continue
+            gz_end = np.nan
             if ground_fn is not None:
                 try:
                     gz_new = float(ground_fn(p_new[:2][None, :])[0])
-                    if np.isfinite(gz_new) and abs(float(p_new[2]) - gz_new) > ABUT_GROUND_M:
-                        continue
+                    if np.isfinite(gz_new):
+                        if abs(float(p_new[2]) - gz_new) > ABUT_GROUND_M:
+                            continue
+                        # Snap the new abutment end onto centerline ground so coarse ground-road
+                        # chords across convex terrain cannot leave the abutment buried under ground.
+                        p_new[2] = gz_new
+                        gz_end = gz_new
                 except Exception:
                     pass
             if abs((float(p_new[2]) - pza) / max(ext_m, 1e-6)) > 0.12:
@@ -22610,7 +22844,10 @@ def _align_staggered_bridge_abutments(decks, ground_roads, ground_fn=None, max_e
                     lift_e = np.where(np.isfinite(gz_max), gz_max + 0.03 - ext_pts[:, 2], 0.0)
                     lift_e[0] = 0.0
                     # Keep the new abutment end close to centerline ground so approach aprons stay flush.
-                    lift_e[-1] = min(float(lift_e[-1]), 0.03)
+                    if np.isfinite(gz_end):
+                        lift_e[-1] = min(float(lift_e[-1]), max(0.0, float(gz_end) + 0.03 - float(ext_pts[-1, 2])))
+                    else:
+                        lift_e[-1] = min(float(lift_e[-1]), 0.03)
                     lift_e = np.clip(lift_e, 0.0, 0.25)
                     if float(lift_e.max()) > 1e-4:
                         ext_pts[:, 2] += lift_e
@@ -22668,8 +22905,24 @@ def _align_staggered_bridge_abutments(decks, ground_roads, ground_fn=None, max_e
             any_extended = True
             if eia == 0:
                 new_dpts = np.vstack([ext_pts[1:][::-1], dpts])
+                m_old = len(ext_pts) - 1
+                z0_a, zm_a, zin_a = float(new_dpts[0, 2]), float(new_dpts[m_old, 2]), float(new_dpts[m_old + 1, 2])
+                if zm_a < min(z0_a, zin_a) - 0.02:
+                    sub_xy = new_dpts[:m_old + 2, :2]
+                    sub_s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(sub_xy, axis=0).T))]
+                    if float(sub_s[-1]) > 1e-6:
+                        z_ch = z0_a + (sub_s / float(sub_s[-1])) * (zin_a - z0_a)
+                        new_dpts[1:m_old + 1, 2] = np.maximum(new_dpts[1:m_old + 1, 2], z_ch[1:m_old + 1])
             else:
                 new_dpts = np.vstack([dpts, ext_pts[1:]])
+                m_old = len(dpts) - 1
+                z0_a, zm_a, zin_a = float(new_dpts[-1, 2]), float(new_dpts[m_old, 2]), float(new_dpts[m_old - 1, 2])
+                if zm_a < min(z0_a, zin_a) - 0.02:
+                    sub_xy = new_dpts[m_old - 1:, :2]
+                    sub_s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(sub_xy, axis=0).T))]
+                    if float(sub_s[-1]) > 1e-6:
+                        z_ch = zin_a + (sub_s / float(sub_s[-1])) * (z0_a - zin_a)
+                        new_dpts[m_old:-1, 2] = np.maximum(new_dpts[m_old:-1, 2], z_ch[1:-1])
             out_decks[dia] = (out_decks[dia][0], sp_d, new_dpts, out_decks[dia][3])
 
             rem_pts = np.vstack([p_new[None, :], gfwd[sg > ext_m + 1e-6]])

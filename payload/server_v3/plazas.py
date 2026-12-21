@@ -87,6 +87,8 @@ BRICK_SAT_MIN = 0.18
 def is_brick_red(rgb):
     """Is this sRGB colour (0..1) brick red: hue under BRICK_HUE_MAX (or over 345), saturation over BRICK_SAT_MIN?"""
     r, g, b = (float(v) for v in rgb[:3])
+    if not (np.isfinite(r) and np.isfinite(g) and np.isfinite(b)):
+        return False
     mx, mn = max(r, g, b), min(r, g, b)
     if mx <= 0 or (mx - mn) / mx < BRICK_SAT_MIN or mx != r:
         return False
@@ -213,11 +215,16 @@ def mesh(frame, box, rings, elev, origin, cover=None, photo=None):
     areas = []                          # (area, xy, holes, look) of the areas in the tile, the smallest first
     for item in rings:
         ring, holes, sv = (item, [], "bricks") if isinstance(item, np.ndarray) else item
+        ring = np.asarray(ring, np.float64)
+        if len(ring) < 3 or not np.isfinite(ring).all():
+            continue
         look = paving(sv, float(np.mean(ring[:, 1])), float(np.mean(ring[:, 0])))
         if look is None:
             continue
         e, n, _ = frame.geodetic_to_enu(ring[:, 1], ring[:, 0], 0.0)
         xy = np.stack([np.asarray(e), np.asarray(n)], 1)
+        if not np.isfinite(xy).all():
+            continue
         if dnp.hypot(*(xy[0] - xy[-1])) < 1e-6:
             xy = xy[:-1]
         if (xy[:, 0].max() < x0 or xy[:, 0].min() > x1 or xy[:, 1].max() < y0 or xy[:, 1].min() > y1
@@ -244,9 +251,12 @@ def mesh(frame, box, rings, elev, origin, cover=None, photo=None):
         c = P[T].mean(1)
         keep = (c[:, 0] >= x0) & (c[:, 0] < x1) & (c[:, 1] >= y0) & (c[:, 1] < y1)
         for h in holes:                 # (a fountain, a lawn, a building in it: its triangles out, to STEP_M)
-            if keep.any() and len(h) >= 3:
-                he, hn, _ = frame.geodetic_to_enu(h[:, 1], h[:, 0], 0.0)
+            h_arr = np.asarray(h, np.float64)
+            if keep.any() and len(h_arr) >= 3 and np.isfinite(h_arr).all():
+                he, hn, _ = frame.geodetic_to_enu(h_arr[:, 1], h_arr[:, 0], 0.0)
                 hxy = np.stack([np.asarray(he), np.asarray(hn)], 1)
+                if not np.isfinite(hxy).all():
+                    continue
                 if (hxy[:, 0].max() < c[keep, 0].min() or hxy[:, 0].min() > c[keep, 0].max()
                         or hxy[:, 1].max() < c[keep, 1].min() or hxy[:, 1].min() > c[keep, 1].max()):
                     continue
@@ -290,9 +300,11 @@ def mesh(frame, box, rings, elev, origin, cover=None, photo=None):
     V = np.c_[P, np.asarray(z) + LIFT_M] - np.asarray(origin, np.float64)
     # (the elevation's humps where buildings stand, the 9/11 museum pavilion's pyramid, and the pools' walls carried the
     # paving up and down them, its top-down tiling smeared into streaks: the user, 2026-11-11 at the WTC)
-    e = V[T]
+    v_fin = np.isfinite(V).all(axis=1)
+    t_fin = v_fin[T].all(axis=1)
+    e = np.where(t_fin[:, None, None], V[T], 0.0)
     n = np.cross(e[:, 1] - e[:, 0], e[:, 2] - e[:, 0])
-    slope_ok = dnp.hypot(n[:, 0], n[:, 1]) <= MAX_SLOPE * np.abs(n[:, 2])
+    slope_ok = t_fin & (dnp.hypot(n[:, 0], n[:, 1]) <= MAX_SLOPE * np.abs(n[:, 2]))
     level = slope_ok.copy()
     if level.any():
         lv_i = np.flatnonzero(level)

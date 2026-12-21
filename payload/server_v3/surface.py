@@ -186,9 +186,15 @@ def grid_affine_coef(lat, lon):
     step = max(1, min(h, w) // 16)
     rr, cc = np.mgrid[0:h:step, 0:w:step]
     la, lo = lat[rr, cc].ravel(), lon[rr, cc].ravel()
+    cv, rv = cc.ravel().astype(np.float64), rr.ravel().astype(np.float64)
+    fin = np.isfinite(la) & np.isfinite(lo)
+    if not fin.all():
+        if int(fin.sum()) < 3:
+            return np.zeros((3, 2), np.float64), 0.0, 0.0
+        la, lo, cv, rv = la[fin], lo[fin], cv[fin], rv[fin]
     lo0, la0 = float(lo.mean()), float(la.mean())
     A = np.stack([lo - lo0, la - la0, np.ones_like(lo)], axis=1)
-    coef, *_ = dnp.lstsq(A, np.stack([cc.ravel(), rr.ravel()], axis=1).astype(np.float64), rcond=None)
+    coef, *_ = dnp.lstsq(A, np.stack([cv, rv], axis=1), rcond=None)
     return coef, lo0, la0
 
 
@@ -680,6 +686,14 @@ ISLAND_MIN_GREEN = 0.05
 
 def _outset_poly(xy, metres):
     """xy (k, 2) scaled out from its centroid by metres along each radius (a roundabout footprint)."""
+    xy = np.asarray(xy, np.float64).reshape(-1, 2)
+    if not len(xy):
+        return xy
+    fin = np.isfinite(xy).all(axis=1)
+    if not fin.all():
+        xy = xy[fin]
+        if not len(xy):
+            return xy
     c = xy.mean(0)
     d = xy - c
     r = np.maximum(dnp.hypot(d[:, 0], d[:, 1]), 1e-3)

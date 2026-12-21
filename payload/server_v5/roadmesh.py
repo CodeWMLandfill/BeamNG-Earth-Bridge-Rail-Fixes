@@ -2584,7 +2584,7 @@ def _subdivide_marks_on_deck_kinks(P, UV, T, M, RI, fixed, mats, cell=2.0):
     return P_out, UV_out, T, M, RI, fixed
 
 
-def _relaxed_deck_skin_edges(c, left, right, v, fz, bk=None, already_trimmed=False):
+def _relaxed_deck_skin_edges(c, left, right, v, fz, bk=None, already_trimmed=False, median=None, other_decks=()):
     """Apply the same _relax_pinched_edge_z as deck() to a non-tunnel base deck ribbon, returning (zl, zr, relaxed)."""
     k = len(left)
     z_d = np.asarray(fz, np.float64)
@@ -2627,23 +2627,47 @@ def _relaxed_deck_skin_edges(c, left, right, v, fz, bk=None, already_trimmed=Fal
                     seg_c = np.diff(mid_c, axis=0)
                     seg_l = dnp.hypot(seg_c[:, 0], seg_c[:, 1])
                     s_cur_raw = np.r_[0.0, np.cumsum(seg_l)]
-                    if len(seg_c) >= 1:
+                    s0_map = s0
+                    if len(seg_c) >= 1 and float(s0[-1]) > 1e-6:
                         seg_l2 = np.maximum((seg_c * seg_c).sum(1), 1e-12)
-                        t_seg = np.clip(((mid0[m_idx] - mid_c[:-1]) * seg_c).sum(1) / seg_l2, 0.0, 1.0)
-                        proj_c = mid_c[:-1] + t_seg[:, None] * seg_c
-                        d_seg = dnp.hypot(proj_c[:, 0] - mid0[m_idx, 0], proj_c[:, 1] - mid0[m_idx, 1])
-                        j_seg = int(np.argmin(d_seg))
-                    else:
-                        d_seg = None
-                    if d_seg is not None and float(d_seg[j_seg]) < 0.5:
-                        s_proj = float(s_cur_raw[j_seg]) + float(t_seg[j_seg]) * float(seg_l[j_seg])
-                        s_cur = s_cur_raw - (s_proj - float(s0[m_idx]))
-                        l0_use = np.column_stack((dnp.interp(s0, s_cur, left[:, 0]), dnp.interp(s0, s_cur, left[:, 1])))
-                        r0_use = np.column_stack((dnp.interp(s0, s_cur, right[:, 0]), dnp.interp(s0, s_cur, right[:, 1])))
+                        def _proj_s(pt2):
+                            ts = np.clip(((pt2 - mid_c[:-1]) * seg_c).sum(1) / seg_l2, 0.0, 1.0)
+                            pr = mid_c[:-1] + ts[:, None] * seg_c
+                            ds_p = dnp.hypot(pr[:, 0] - pt2[0], pr[:, 1] - pt2[1])
+                            jj = int(np.argmin(ds_p))
+                            return float(s_cur_raw[jj]) + float(ts[jj]) * float(seg_l[jj]), float(ds_p[jj])
+                        sa_p, da_p = _proj_s(mid0[0])
+                        sb_p, db_p = _proj_s(mid0[-1])
+                        if da_p < 2.5 and db_p < 2.5 and sb_p > sa_p + 1e-3:
+                            s_cur = s_cur_raw
+                            s0_map = sa_p + (s0 / float(s0[-1])) * (sb_p - sa_p)
+                            l0_use = np.column_stack((dnp.interp(s0_map, s_cur, left[:, 0]), dnp.interp(s0_map, s_cur, left[:, 1])))
+                            r0_use = np.column_stack((dnp.interp(s0_map, s_cur, right[:, 0]), dnp.interp(s0_map, s_cur, right[:, 1])))
+                        else:
+                            sm_p, dm_p = _proj_s(mid0[m_idx])
+                            if dm_p < 0.5:
+                                s_cur = s_cur_raw - (sm_p - float(s0[m_idx]))
+                                l0_use = np.column_stack((dnp.interp(s0, s_cur, left[:, 0]), dnp.interp(s0, s_cur, left[:, 1])))
+                                r0_use = np.column_stack((dnp.interp(s0, s_cur, right[:, 0]), dnp.interp(s0, s_cur, right[:, 1])))
+                            else:
+                                s_cur = s_cur_raw - float(c.get("_rp_reach0", 0.0))
+                                l0_use, r0_use = l0, r0_xy
                     else:
                         s_cur = s_cur_raw - float(c.get("_rp_reach0", 0.0))
                         l0_use, r0_use = l0, r0_xy
-                zl0, zr0, rel0 = _relaxed_deck_skin_edges(rp_orig, l0_use, r0_use, v0, fz0, bk=bk0, already_trimmed=already_trimmed)
+                med0 = (
+                    _median_gaps(
+                        [((l0_use, r0_use, v0, c.get("m", DECK_TOP), "base", fz0), rp_orig)],
+                        other_decks,
+                        skip=({0} if rp_orig.get("rch") else ()),
+                    )[0]
+                    if other_decks
+                    else None
+                )
+                zl0, zr0, rel0 = _relaxed_deck_skin_edges(
+                    rp_orig, l0_use, r0_use, v0, fz0, bk=bk0, already_trimmed=already_trimmed,
+                    median=med0, other_decks=other_decks,
+                )
                 if not rel0:
                     return zl_r, zr_r, False
                 zl0_raw = tilted(l0_use, r0_use, np.asarray(fz0, np.float64), bk0, l0_use) if bk0 is not None else np.asarray(fz0, np.float64)
@@ -2654,14 +2678,26 @@ def _relaxed_deck_skin_edges(c, left, right, v, fz, bk=None, already_trimmed=Fal
                     dzl[i0 : i0 + k0] = zl0 - zl0_raw
                     dzr[i0 : i0 + k0] = zr0 - zr0_raw
                 else:
-                    dzl = dnp.interp(s_cur, s0, zl0 - zl0_raw, left=0.0, right=0.0)
-                    dzr = dnp.interp(s_cur, s0, zr0 - zr0_raw, left=0.0, right=0.0)
+                    dzl = dnp.interp(s_cur, s0_map, zl0 - zl0_raw, left=0.0, right=0.0)
+                    dzr = dnp.interp(s_cur, s0_map, zr0 - zr0_raw, left=0.0, right=0.0)
                 return zl_r + dzl, zr_r + dzr, True
         elif ds_orig is not None:
             l0, r0_xy, v0, fz0, c0 = ds_orig
             if len(l0) >= 3:
                 bk0 = _bank_rows(c0, len(l0))
-                zl0, zr0, rel0 = _relaxed_deck_skin_edges(c0, l0, r0_xy, v0, fz0, bk=bk0, already_trimmed=already_trimmed)
+                med0 = (
+                    _median_gaps(
+                        [((l0, r0_xy, v0, c0.get("m", DECK_TOP), "base", fz0), c0)],
+                        other_decks,
+                        skip=({0} if c0.get("rch") else ()),
+                    )[0]
+                    if other_decks
+                    else None
+                )
+                zl0, zr0, rel0 = _relaxed_deck_skin_edges(
+                    c0, l0, r0_xy, v0, fz0, bk=bk0, already_trimmed=already_trimmed,
+                    median=med0, other_decks=other_decks,
+                )
                 if not rel0:
                     return zl_r, zr_r, False
                 zl0_raw = tilted(l0, r0_xy, np.asarray(fz0, np.float64), bk0, l0) if bk0 is not None else np.asarray(fz0, np.float64)
@@ -2674,13 +2710,43 @@ def _relaxed_deck_skin_edges(c, left, right, v, fz, bk=None, already_trimmed=Fal
     lat_d = left - right
     u_d = lat_d / np.maximum(dnp.hypot(lat_d[:, 0], lat_d[:, 1]), 1e-9)[:, None]
     sl_d, sr_d = _sheet_reach(c, left, right)
-    rl_d, rr_d, cl_d, cr_d, _nl_d, _nr_d = _slab_reach(c, v, None, sl_d, sr_d, PARAPET_W, left, right)
+    rl_d, rr_d, cl_d, cr_d, _nl_d, _nr_d = _slab_reach(c, v, median, sl_d, sr_d, PARAPET_W, left, right)
     rl_d, rr_d, _cl_d, _cr_d = _cop_reach(c, rl_d, rr_d, cl_d, cr_d)
     if already_trimmed:
+        if c.get("n") is not None and c.get("w"):
+            cn_raw = np.asarray(c["n"], np.float64)[:, :2]
+            seg_c = np.diff(cn_raw, axis=0) if len(cn_raw) >= 2 else np.zeros((0, 2))
+            kc = np.r_[True, dnp.hypot(seg_c[:, 0], seg_c[:, 1]) > 1e-6] if len(cn_raw) >= 2 else np.zeros(0, bool)
+            cn_xy = cn_raw[kc] if len(cn_raw) >= 2 else cn_raw
+            if len(cn_xy) >= 2:
+                a_c, b_c = cn_xy[:-1], cn_xy[1:]
+                ab_c = b_c - a_c
+                l2_c = np.maximum((ab_c * ab_c).sum(1), 1e-12)
+                t_l = np.clip(((left[:, None, :] - a_c[None, :, :]) * ab_c[None, :, :]).sum(2) / l2_c[None, :], 0.0, 1.0)
+                t_r = np.clip(((right[:, None, :] - a_c[None, :, :]) * ab_c[None, :, :]).sum(2) / l2_c[None, :], 0.0, 1.0)
+                dl_raw = dnp.hypot(*(left[:, None, :] - (a_c[None, :, :] + t_l[..., None] * ab_c[None, :, :])).transpose(2, 0, 1)).min(1)
+                dr_raw = dnp.hypot(*(right[:, None, :] - (a_c[None, :, :] + t_r[..., None] * ab_c[None, :, :])).transpose(2, 0, 1)).min(1)
+                ws_c = c.get("ws")
+                if ws_c is not None and len(ws_c) == len(cn_raw):
+                    hw_raw = 0.5 * np.median(np.asarray(ws_c, np.float64))
+                else:
+                    hw_raw = 0.5 * float(c["w"])
+                trim_l_e = dl_raw < (hw_raw - 0.08)
+                trim_r_e = dr_raw < (hw_raw - 0.08)
+                if trim_l_e.any():
+                    rl_d = np.where(trim_l_e, np.minimum(rl_d, 0.0), rl_d)
+                    sl_d = np.where(trim_l_e, np.minimum(sl_d, 0.0), sl_d)
+                if trim_r_e.any():
+                    rr_d = np.where(trim_r_e, np.minimum(rr_d, 0.0), rr_d)
+                    sr_d = np.where(trim_r_e, np.minimum(sr_d, 0.0), sr_d)
         rl_d = np.maximum(0.0, rl_d)
         rr_d = np.maximum(0.0, rr_d)
     el_d = left + u_d * _sheet_max(rl_d, sl_d)[:, None]
     er_d = right - u_d * _sheet_max(rr_d, sr_d)[:, None]
+    if other_decks:
+        el_d, er_d = _clamp_deck_reach_over_lower_decks(
+            left, right, el_d, er_d, z_d, other_decks, dd=c.get("dd"), self_fid=c.get("fid")
+        )
     el_d, er_d = _smooth_trimmed_abut_notch(el_d, er_d)
     zl_e0 = tilted(left, right, z_d, bk, el_d) if bk is not None else z_d
     zr_e0 = tilted(left, right, z_d, bk, er_d) if bk is not None else z_d
@@ -3823,7 +3889,140 @@ def _inner_edge_ratio(p_clean, w_cand):
     return float(np.min(ratios))
 
 
-def _smooth_profile_1d(s_orig, z_orig, max_slope=0.278, max_kink_deg=9.6, allow_raise_low_end=False, target_slope=0.292):
+def _relax_sparse_kinks_local(s_k, z_k, max_kink_deg, z_floor=None, iters=48):
+    """Locally ease interior vertical grade breaks exceeding max_kink_deg keeping endpoints pinned and
+    respecting per-knot lower elevation floor z_floor (never collapsing a bridge arch toward its chord)."""
+    n = len(s_k)
+    if n < 3:
+        return z_k
+    ds = np.diff(s_k)
+    if float(ds.min()) <= 1e-5:
+        return z_k
+    z_out = np.asarray(z_k, np.float64).copy()
+    z0, z1 = float(z_out[0]), float(z_out[-1])
+    fl = np.asarray(z_floor, np.float64) if z_floor is not None else None
+    kink_rad = math.radians(max_kink_deg)
+    for _ in range(iters):
+        ang = dnp.arctan2(np.diff(z_out), ds)
+        if float(np.max(np.abs(np.diff(ang)))) <= kink_rad:
+            break
+        z_next = z_out.copy()
+        changed = False
+        for i in range(1, n - 1):
+            d0, d1 = float(ds[i - 1]), float(ds[i])
+            g0 = (float(z_out[i]) - float(z_out[i - 1])) / d0
+            g1 = (float(z_out[i + 1]) - float(z_out[i])) / d1
+            if abs(dmath.atan(g1) - dmath.atan(g0)) <= kink_rad:
+                continue
+            z_lin = float(z_out[i - 1]) + (d0 / (d0 + d1)) * (float(z_out[i + 1]) - float(z_out[i - 1]))
+            cand = 0.50 * float(z_out[i]) + 0.50 * z_lin
+            if fl is not None and np.isfinite(fl[i]) and cand < float(fl[i]):
+                # Crest is floor-pinned: ease kink by lifting unpinned interior flanks upward instead of dropping crest.
+                cand = float(fl[i])
+                if cand > float(z_out[i]) + 1e-6 or cand < float(z_out[i]) - 1e-6:
+                    z_next[i] = max(float(z_next[i]), cand)
+                    changed = True
+                if i - 1 > 0 and z_lin < float(z_out[i]):
+                    g_mid = 0.5 * (g0 + g1)
+                    z_prev_want = float(z_out[i]) - g_mid * d0
+                    if z_prev_want > float(z_out[i - 1]) + 1e-5:
+                        z_next[i - 1] = max(float(z_next[i - 1]), 0.5 * float(z_out[i - 1]) + 0.5 * z_prev_want)
+                        changed = True
+                if i + 1 < n - 1 and z_lin < float(z_out[i]):
+                    g_mid = 0.5 * (g0 + g1)
+                    z_nxt_want = float(z_out[i]) + g_mid * d1
+                    if z_nxt_want > float(z_out[i + 1]) + 1e-5:
+                        z_next[i + 1] = max(float(z_next[i + 1]), 0.5 * float(z_out[i + 1]) + 0.5 * z_nxt_want)
+                        changed = True
+            else:
+                if abs(cand - float(z_out[i])) > 1e-6:
+                    z_next[i] = cand
+                    changed = True
+        if fl is not None:
+            fin = np.isfinite(fl)
+            if fin.any():
+                z_next[fin] = np.maximum(z_next[fin], fl[fin])
+        z_next[0], z_next[-1] = z0, z1
+        z_out = z_next
+        if not changed:
+            break
+    return z_out
+
+
+def _collect_smooth_lower_refs(chunks, context, ground):
+    """Collect (fid, xy, z, hw, min_clear, lo_xy, hi_xy) for lower decks and ground carriageways."""
+    refs = []
+    for c in list(context) + list(chunks):
+        n_c = c.get("n")
+        if n_c is None or len(n_c) < 2 or c.get("tunnel") or c.get("surface_ref"):
+            continue
+        p = np.asarray(n_c, np.float64)
+        if p.ndim != 2 or p.shape[1] < 3:
+            continue
+        is_dk = bool(c.get("deck") and c.get("fixed"))
+        is_gr = bool(not c.get("deck") and layer_of(c) == "base")
+        if not (is_dk or is_gr):
+            continue
+        hw = 0.5 * float(c.get("w") or 6.0)
+        mc = 5.5 if is_dk else 6.0
+        fid = c.get("fid") if is_dk else None
+        xy = p[:, :2]
+        refs.append((fid, xy, p[:, 2], hw, mc, xy.min(0), xy.max(0)))
+    for g in (ground or ()):
+        if not isinstance(g, dict):
+            continue
+        n_g = g.get("n")
+        if n_g is None or len(n_g) < 2:
+            continue
+        p = np.asarray(n_g, np.float64)
+        if p.ndim != 2 or p.shape[1] < 3:
+            continue
+        hw = 0.5 * float(g.get("w") or 6.0)
+        xy = p[:, :2]
+        refs.append((None, xy, p[:, 2], hw, 6.0, xy.min(0), xy.max(0)))
+    return refs
+
+
+def _deck_soffit_floor(p_xy, z_orig, w_deck, dd_deck, self_fid, lower_refs):
+    """Compute per-knot minimum elevation floor protecting clearance over lower decks and ground carriageways."""
+    z_orig = np.asarray(z_orig, np.float64)
+    fl = np.full(len(z_orig), -np.inf, np.float64)
+    if not lower_refs or not len(p_xy):
+        return fl
+    hw_d = 0.5 * float(w_deck or 6.0)
+    dd = float(dd_deck or (DECK_DEPTH + GIRDER_D))
+    p_lo = p_xy.min(0)
+    p_hi = p_xy.max(0)
+    p_ends = (p_xy[0], p_xy[-1])
+    z_ends = (float(z_orig[0]), float(z_orig[-1]))
+    for ofid, o_xy, o_z, o_hw, min_clear, o_lo, o_hi in lower_refs:
+        if ofid is not None and ofid == self_fid:
+            continue
+        reach = hw_d + o_hw + 1.5
+        if p_hi[0] < o_lo[0] - reach or p_lo[0] > o_hi[0] + reach or p_hi[1] < o_lo[1] - reach or p_lo[1] > o_hi[1] + reach:
+            continue
+        # Skip end-connected continuation decks (meeting at a shared joint) so V-valley easing is not self-blocked.
+        if ofid is not None and len(o_xy) >= 2:
+            connected = False
+            for pe, ze in zip(p_ends, z_ends):
+                for oe, oze in ((o_xy[0], float(o_z[0])), (o_xy[-1], float(o_z[-1]))):
+                    if float(dnp.hypot(pe[0] - oe[0], pe[1] - oe[1])) <= 1.0 and abs(ze - oze) <= 1.0:
+                        connected = True
+                        break
+                if connected:
+                    break
+            if connected:
+                continue
+        d_xy, z_lo = _seg_nearest_z(p_xy, o_xy, o_z)
+        over = (d_xy <= reach) & (z_lo < z_orig - 2.0)
+        if over.any():
+            # Never allow smoothing to push the bridge below required headroom or below its solved z_orig.
+            need = np.minimum(z_orig[over], z_lo[over] + dd + min_clear)
+            fl[over] = np.maximum(fl[over], need)
+    return fl
+
+
+def _smooth_profile_1d(s_orig, z_orig, max_slope=0.278, max_kink_deg=9.6, allow_raise_low_end=False, target_slope=0.292, z_floor=None):
     """Smooth longitudinal steep spikes (> max_slope) and sharp grade breaks (> max_kink_deg) on dense stations,
     returning (s_eval, z_eval) or None when the profile already satisfies both bounds."""
     if len(s_orig) < 2:
@@ -3878,7 +4077,24 @@ def _smooth_profile_1d(s_orig, z_orig, max_slope=0.278, max_kink_deg=9.6, allow_
         eff_slope = max(min(0.252, cap_lim), min(cap_lim, avg_slope + 0.008))
     lo_cone = np.maximum(z0 - eff_slope * s_eval, z1 - eff_slope * (tot - s_eval))
     hi_cone = np.minimum(z0 + eff_slope * s_eval, z1 + eff_slope * (tot - s_eval))
-    z_w = np.clip(z_w, lo_cone, hi_cone)
+    fl_ev = None
+    if z_floor is not None and len(z_floor) == len(s_orig):
+        fl_arr = np.asarray(z_floor, np.float64)
+        if np.isfinite(fl_arr).any():
+            # Interpolate finite floor envelope conservatively across dense stations.
+            fl_s = np.where(np.isfinite(fl_arr), fl_arr, -1e9)
+            fl_ev = dnp.interp(s_eval, s_orig, fl_s)
+            fl_ev = np.where(fl_ev > -1e8, np.minimum(fl_ev, hi_cone), -np.inf)
+    if cur_slope <= slope_lim:
+        # Kink-only smoothing (no over-steep cliff): never lower interior deck elevations below z_eval,
+        # preserving terrain soffit and underpass clearance solved upstream.
+        arch_fl = np.minimum(z_eval, hi_cone)
+        fl_ev = arch_fl if fl_ev is None else np.maximum(fl_ev, arch_fl)
+    if fl_ev is not None:
+        lo_eff = np.maximum(lo_cone, np.where(np.isfinite(fl_ev), fl_ev, lo_cone))
+    else:
+        lo_eff = lo_cone
+    z_w = np.clip(z_w, lo_eff, hi_cone)
     z_w[0], z_w[-1] = z0, z1
     for _ in range(48):
         zf = z_w.copy()
@@ -3889,7 +4105,7 @@ def _smooth_profile_1d(s_orig, z_orig, max_slope=0.278, max_kink_deg=9.6, allow_
         for i in range(n - 2, 0, -1):
             lim = eff_slope * float(ds[i])
             zb[i] = min(max(float(zb[i]), float(zb[i + 1]) - lim), float(zb[i + 1]) + lim)
-        z_w = np.clip(0.5 * (zf + zb), lo_cone, hi_cone)
+        z_w = np.clip(0.5 * (zf + zb), lo_eff, hi_cone)
         z_w[0], z_w[-1] = z0, z1
     kink_rad = math.radians(min(2.6, max_kink_deg - 2.0))
     if n >= 3:
@@ -3903,7 +4119,7 @@ def _smooth_profile_1d(s_orig, z_orig, max_slope=0.278, max_kink_deg=9.6, allow_
                 if abs(dmath.atan(g1) - dmath.atan(g0)) > kink_rad or abs(g0) > eff_slope + 1e-3 or abs(g1) > eff_slope + 1e-3:
                     z_lin = float(z_w[i - 1]) + (d0 / (d0 + d1)) * (float(z_w[i + 1]) - float(z_w[i - 1]))
                     cand = 0.50 * float(z_w[i]) + 0.50 * z_lin
-                    cand = min(max(cand, float(lo_cone[i])), float(hi_cone[i]))
+                    cand = min(max(cand, float(lo_eff[i])), float(hi_cone[i]))
                     z_next[i] = cand
                     changed = True
             z_w = z_next
@@ -3919,26 +4135,27 @@ def _smooth_profile_1d(s_orig, z_orig, max_slope=0.278, max_kink_deg=9.6, allow_
             for i in range(n - 2, 0, -1):
                 lim = (eff_slope + 0.003) * float(ds[i])
                 zb[i] = min(max(float(zb[i]), float(zb[i + 1]) - lim), float(zb[i + 1]) + lim)
-            z_w = np.clip(0.5 * (zf + zb), lo_cone, hi_cone)
+            z_w = np.clip(0.5 * (zf + zb), lo_eff, hi_cone)
             z_w[0], z_w[-1] = z0, z1
-    # Ensure original sparse knots also satisfy max_kink_deg without needing to add new XY vertices.
+    # Ensure original sparse knots also satisfy max_kink_deg via local floor-respecting kink relaxation
+    # rather than global chord blending (which collapses bridge arches over terrain/underpasses).
     if len(s_orig) >= 3:
         ds_orig = np.diff(s_orig)
         if float(ds_orig.min()) > 1e-5:
-            z_chord = z0 + (z1 - z0) * (s_eval / tot)
-            for _ in range(16):
-                zk = dnp.interp(s_orig, s_eval, z_w)
-                ak = dnp.arctan2(np.diff(zk), ds_orig)
-                if math.degrees(float(np.max(np.abs(np.diff(ak))))) <= max_kink_deg - 1.0:
-                    break
-                z_w = 0.75 * z_w + 0.25 * z_chord
+            zk0 = dnp.interp(s_orig, s_eval, z_w)
+            ak0 = dnp.arctan2(np.diff(zk0), ds_orig)
+            if math.degrees(float(np.max(np.abs(np.diff(ak0))))) > max_kink_deg - 1.0:
+                fl_k = dnp.interp(s_orig, s_eval, lo_eff)
+                zk1 = _relax_sparse_kinks_local(s_orig, zk0, max_kink_deg - 1.0, z_floor=fl_k)
+                z_w = np.clip(z_w + dnp.interp(s_eval, s_orig, zk1 - zk0), lo_eff, hi_cone)
                 z_w[0], z_w[-1] = z0, z1
     return s_eval, z_w
 
 
-def _smooth_steep_kinked_deck_chunks(chunks, context=(), junction_fids=()):
+def _smooth_steep_kinked_deck_chunks(chunks, context=(), junction_fids=(), ground=()):
     """Smooth steep (>0.278 slope) or kinked (>9.6 deg) fixed deck polylines at existing XY knots across chunks/context."""
     jfids = set(junction_fids or ())
+    lower_refs = _collect_smooth_lower_refs(chunks, context, ground)
     all_in = list(context) + list(chunks)
     deck_pts_by_fid = {}
     cands_by_fid = {}
@@ -3986,12 +4203,12 @@ def _smooth_steep_kinked_deck_chunks(chunks, context=(), junction_fids=()):
         if pkey in seen_part:
             continue
         seen_part.add(pkey)
-        cands_by_fid.setdefault(fid, []).append((tot, pkey, p_clean, s, w_cand))
+        cands_by_fid.setdefault(fid, []).append((tot, pkey, p_clean, s, w_cand, c.get("dd")))
     smooth_by_fid = {}
     for fid, items in cands_by_fid.items():
         items.sort(key=lambda it: (-it[0], it[1]))
         kept_refs = []
-        for tot, _pkey, p_clean, s, w_cand in items:
+        for tot, _pkey, p_clean, s, w_cand, dd_cand in items:
             if any(
                 float(_seg_nearest_z(np.vstack([p_clean[0, :2], p_clean[-1, :2]]), r_xy, r_s)[0].max()) <= 0.08
                 for _rtot, r_xy, r_s, _rz in kept_refs
@@ -4031,7 +4248,10 @@ def _smooth_steep_kinked_deck_chunks(chunks, context=(), junction_fids=()):
                     if touches_other:
                         break
                 allow_raise = not touches_other
-            got = _smooth_profile_1d(s, p_clean[:, 2], allow_raise_low_end=allow_raise, target_slope=target_slope)
+            z_fl = _deck_soffit_floor(p_clean[:, :2], p_clean[:, 2], w_cand, dd_cand, fid, lower_refs)
+            got = _smooth_profile_1d(
+                s, p_clean[:, 2], allow_raise_low_end=allow_raise, target_slope=target_slope, z_floor=z_fl,
+            )
             if got is not None:
                 s_ev, z_ev = got
                 xy_ev = np.c_[dnp.interp(s_ev, s, p_clean[:, 0]), dnp.interp(s_ev, s, p_clean[:, 1])]
@@ -4090,21 +4310,16 @@ def _smooth_steep_kinked_deck_chunks(chunks, context=(), junction_fids=()):
             z_new = dnp.interp(s_on_ref, r_s, r_z)
             p_out = p.copy()
             p_out[:, 2] = z_new
-            # If sparse chunk knots still fold > 8.0 deg (e.g. n has fewer knots than jn), blend toward chord keeping
-            # exact endpoints and exact vertex count so per-vertex metadata (ws/bk/st) stays length-matched.
+            # If sparse chunk knots still fold > 8.0 deg (e.g. n has fewer knots than jn), apply local
+            # floor-respecting kink relaxation keeping exact endpoints and vertex count (never collapsing arches).
             if len(p_out) >= 3:
                 ds_o = dnp.hypot(*np.diff(p_out[:, :2], axis=0).T)
                 if float(ds_o.min()) > 1e-5:
                     s_o = np.r_[0.0, np.cumsum(ds_o)]
-                    tot_o = float(s_o[-1])
-                    if tot_o > 0.5:
-                        z_co = float(p_out[0, 2]) + (float(p_out[-1, 2]) - float(p_out[0, 2])) * (s_o / tot_o)
-                        for _ in range(16):
-                            ang_o = dnp.arctan2(np.diff(p_out[:, 2]), ds_o)
-                            if math.degrees(float(np.max(np.abs(np.diff(ang_o))))) <= 8.0:
-                                break
-                            p_out[:, 2] = 0.75 * p_out[:, 2] + 0.25 * z_co
-                            p_out[0, 2], p_out[-1, 2] = z_co[0], z_co[-1]
+                    if float(s_o[-1]) > 0.5:
+                        fl_o = _deck_soffit_floor(p_out[:, :2], p[:, 2], c.get("w"), c.get("dd"), fid, lower_refs)
+                        fl_o = np.maximum(fl_o, np.minimum(p[:, 2], p_out[:, 2]))
+                        p_out[:, 2] = _relax_sparse_kinks_local(s_o, p_out[:, 2], 8.0, z_floor=fl_o)
             nc = dict(c)
             nc["n"] = p_out.tolist()
             if p_jn is not None and p_jn.ndim == 2 and p_jn.shape[1] >= 3:
@@ -4116,11 +4331,12 @@ def _smooth_steep_kinked_deck_chunks(chunks, context=(), junction_fids=()):
         return out
 
     out_ch, out_ctx = _apply_list(chunks), _apply_list(context)
-    return _smooth_cross_fid_deck_joints(out_ch, out_ctx, jfids)
+    return _smooth_cross_fid_deck_joints(out_ch, out_ctx, jfids, lower_refs=lower_refs)
 
 
-def _ease_joint_side_z(s_side, z_side, g_target, max_shift=0.75, max_int_kink_deg=8.0):
-    """Ease interior knots near s_side[0]=0 toward tangent slope g_target keeping both endpoints pinned."""
+def _ease_joint_side_z(s_side, z_side, g_target, max_shift=0.75, max_int_kink_deg=8.0, z_floor=None):
+    """Ease interior knots near s_side[0]=0 toward tangent slope g_target keeping both endpoints pinned
+    and respecting optional per-knot lower elevation floor z_floor."""
     n = len(s_side)
     if n < 3:
         return None
@@ -4129,6 +4345,7 @@ def _ease_joint_side_z(s_side, z_side, g_target, max_shift=0.75, max_int_kink_de
         return None
     z0 = float(z_side[0])
     z_out = z_side.copy()
+    fl = np.asarray(z_floor, np.float64) if (z_floor is not None and len(z_floor) == n) else None
     L_ease = min(28.0, max(float(s_side[1]) * 2.2, 0.55 * float(s_side[-1])))
     # Target shift at knot 1 to meet g_target, propagated smoothly with falloff to interior knots within L_ease.
     z1_want = z0 + float(g_target) * float(ds[0])
@@ -4142,6 +4359,11 @@ def _ease_joint_side_z(s_side, z_side, g_target, max_shift=0.75, max_int_kink_de
         if float(s_side[i]) < L_ease:
             t = max(0.0, 1.0 - (float(s_side[i]) - float(s_side[1])) / max(L_ease - float(s_side[1]), 1e-6))
             z_out[i] = float(z_side[i]) + dz1 * (t ** 1.6)
+    if fl is not None:
+        fin = np.isfinite(fl)
+        if fin.any():
+            z_out[fin] = np.maximum(z_out[fin], fl[fin])
+        z_out[0], z_out[-1] = float(z_side[0]), float(z_side[-1])
     # Relax interior knots >= 1 so easing does not introduce a sharp secondary kink.
     kink_rad = math.radians(max_int_kink_deg)
     for _ in range(32):
@@ -4154,17 +4376,22 @@ def _ease_joint_side_z(s_side, z_side, g_target, max_shift=0.75, max_int_kink_de
             if abs(dmath.atan(g1) - dmath.atan(g0)) > kink_rad:
                 z_lin = float(z_out[i - 1]) + (d0 / (d0 + d1)) * (float(z_out[i + 1]) - float(z_out[i - 1]))
                 cand = 0.60 * float(z_out[i]) + 0.40 * z_lin
-                if abs(cand - float(z_side[i])) <= max_shift:
+                if fl is not None and np.isfinite(fl[i]):
+                    cand = max(cand, float(fl[i]))
+                if abs(cand - float(z_side[i])) <= max_shift and abs(cand - float(z_out[i])) > 1e-7:
                     z_next[i] = cand
                     changed = True
         z_out = z_next
         z_out[0], z_out[-1] = float(z_side[0]), float(z_side[-1])
         if not changed:
             break
-    return z_out - z_side
+    dz_res = z_out - z_side
+    if float(np.max(np.abs(dz_res))) < 1e-5:
+        return None
+    return dz_res
 
 
-def _smooth_cross_fid_deck_joints(chunks, context, jfids):
+def _smooth_cross_fid_deck_joints(chunks, context, jfids, lower_refs=()):
     """Ease sharp (>9.6 deg) degree-2 collinear vertical sag/crest joints between distinct fixed bridge deck fids,
     pinning the shared joint elevation and propagating the exact vertical shift to sibling markings/sidewalks."""
     all_in = list(context) + list(chunks)
@@ -4188,17 +4415,17 @@ def _smooth_cross_fid_deck_joints(chunks, context, jfids):
         tot = float(seg.sum())
         prev = rep_by_fid.get(fid)
         if prev is None or tot > prev[0]:
-            rep_by_fid[fid] = (tot, p, float(c.get("w") or 0.0))
+            rep_by_fid[fid] = (tot, p, float(c.get("w") or 0.0), c.get("dd"))
     if len(rep_by_fid) < 2:
         return chunks, context
     fids = sorted(rep_by_fid.keys())
     dz_by_fid = {}
     for ia in range(len(fids)):
         fa = fids[ia]
-        _ta, pa, wa = rep_by_fid[fa]
+        _ta, pa, wa, dda = rep_by_fid[fa]
         for ib in range(ia + 1, len(fids)):
             fb = fids[ib]
-            _tb, pb, wb = rep_by_fid[fb]
+            _tb, pb, wb, ddb = rep_by_fid[fb]
             for ea in (0, -1):
                 qa = pa[ea]
                 for eb in (0, -1):
@@ -4254,8 +4481,10 @@ def _smooth_cross_fid_deck_joints(chunks, context, jfids):
                     pa_rev = pa_in[::-1]
                     sa = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(pa_rev[:, :2], axis=0).T))]
                     sb = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(pb_out[:, :2], axis=0).T))]
-                    dza = _ease_joint_side_z(sa, pa_rev[:, 2], g_a_back_tgt)
-                    dzb = _ease_joint_side_z(sb, pb_out[:, 2], g_b_fwd_tgt)
+                    fla = _deck_soffit_floor(pa_rev[:, :2], pa_rev[:, 2], wa, dda, fa, lower_refs)
+                    flb = _deck_soffit_floor(pb_out[:, :2], pb_out[:, 2], wb, ddb, fb, lower_refs)
+                    dza = _ease_joint_side_z(sa, pa_rev[:, 2], g_a_back_tgt, z_floor=fla)
+                    dzb = _ease_joint_side_z(sb, pb_out[:, 2], g_b_fwd_tgt, z_floor=flb)
                     if dza is not None:
                         dz_by_fid.setdefault(fa, []).append((pa_rev[:, :2], sa, dza))
                     if dzb is not None:
@@ -5320,6 +5549,20 @@ def _post_clean_mark_tris(P, T, M, RI, mats):
     line_mis = {i for i, m in enumerate(mats) if _is_audit_line_mat(m)}
     if not line_mis:
         return T, M, RI
+    # Drop zero-area degenerate line-marking slivers before component hook cleanup.
+    m_all = np.array([i for i in range(len(T)) if int(M[i]) in line_mis], dtype=np.int64)
+    if len(m_all):
+        tv_a = P[T[m_all]]
+        ln_a = dnp.norm(np.cross(tv_a[:, 1] - tv_a[:, 0], tv_a[:, 2] - tv_a[:, 0]), axis=1)
+        deg_m = ln_a <= 1e-9
+        if deg_m.any():
+            keep_deg = np.ones(len(T), dtype=bool)
+            keep_deg[m_all[deg_m]] = False
+            T = T[keep_deg]
+            M = np.asarray(M)[keep_deg]
+            RI = RI[keep_deg]
+            if not len(T):
+                return T, M, RI
     for _pass in range(3):
         m_idxs = np.array([i for i in range(len(T)) if int(M[i]) in line_mis], dtype=np.int64)
         if len(m_idxs) < 3:
@@ -5366,16 +5609,19 @@ def _post_clean_mark_tris(P, T, M, RI, mats):
             if len(loc) < 3 or float(areas[loc].sum()) < 0.25:
                 continue
             pts2 = mtv[loc].reshape(-1, 3)[:, :2]
-            cen = pts2.mean(axis=0)
-            rel = pts2 - cen
-            _vals, vecs = dnp.eigh(dnp.matmul(rel.T, rel))
+            u_pts2 = np.unique(np.round(pts2, 3), axis=0)
+            p_pca = u_pts2 if len(u_pts2) >= 3 else pts2
+            cen = p_pca.mean(axis=0)
+            rel_p = p_pca - cen
+            _vals, vecs = dnp.eigh(dnp.matmul(rel_p.T, rel_p))
             u = vecs[:, -1]
             nu = float(dnp.hypot(u[0], u[1]))
             u = np.array([1.0, 0.0]) if nu < 1e-9 else (u / nu)
             v_ax = np.array([-u[1], u[0]])
+            rel = pts2 - cen
             pu = dnp.matmul(rel, u)
             pv = dnp.matmul(rel, v_ax)
-            if float(pu.max() - pu.min()) < 1.5 or float(pv.max() - pv.min()) <= 0.95:
+            if float(pu.max() - pu.min()) < 1.5 or float(pv.max() - pv.min()) <= 0.85:
                 continue
             dirs = []
             dir_locs = []
@@ -5818,7 +6064,9 @@ def _fill_post_clean_abutment_mark_voids(P, UV, T, M, RI, mats, grid_pack, lift=
                         if grid_pack is None:
                             return False
                         g_arr, gi0, gj0 = grid_pack
-                        zf_q = _grid_surface_floor(q4, g_arr, gi0, gj0, np.full(4, ez))
+                        zf_q = _grid_surface_floor(q4, g_arr, gi0, gj0, np.full(4, np.nan))
+                        if not np.all(np.isfinite(zf_q)):
+                            return False
                         zq = zf_q + LIFT["mark"] + float(lift) + (0.002 if not lift else 0.0)
                         if float(np.max(np.abs(zq - dz_med))) > 2.48:
                             return False
@@ -6320,6 +6568,7 @@ def _ramp_to_open_abuts(fP, open_abuts, z_floor=None, lift=0.0, z_lat=None, tape
     best_up = np.zeros(len(fP), np.float64)
     best_dn = np.zeros(len(fP), np.float64)
     in_dn_collar = np.zeros(len(fP), dtype=bool)
+    in_seam_lip = np.zeros(len(fP), dtype=bool)
     own_owner = np.full(len(fP), -1, dtype=np.int64)
     own_score = np.full(len(fP), np.inf, dtype=np.float64)
     for ab_i, (pa, ua, _za, wa) in enumerate(open_abuts):
@@ -6386,14 +6635,22 @@ def _ramp_to_open_abuts(fP, open_abuts, z_floor=None, lift=0.0, z_lat=None, tape
                     z_ref = np.where(tight, z_lat[hit_d], z_floor[hit_d])
                 else:
                     z_ref = z_floor[hit_d]
-                z_safe = np.maximum(z_tgt_scalar, z_ref)
+                seam_lip = (
+                    (s_out[ok_dn] <= 1.8)
+                    & (lat_d[ok_dn] <= half_own)
+                    & ((z_ref - z_tgt_scalar) > 0.005)
+                    & ((z_ref - z_tgt_scalar) <= 0.28)
+                )
+                z_safe = np.where(seam_lip, z_tgt_scalar, np.maximum(z_tgt_scalar, z_ref))
                 avail_dn = np.maximum(0.0, z_base[hit_d] - z_safe)
-                t0 = np.clip(1.0 - np.maximum(s_out[ok_dn], 0.0) / ABUT_DOWN_M, 0.0, 1.0)
+                t_span = np.where(seam_lip, 1.8, ABUT_DOWN_M)
+                t0 = np.clip(1.0 - np.maximum(s_out[ok_dn], 0.0) / t_span, 0.0, 1.0)
                 t_s = t0 * t0 * (3.0 - 2.0 * t0)
                 lat_t = np.clip(1.0 - np.maximum(lat_d[ok_dn] - (0.5 * float(wa) + 0.5), 0.0) / 1.5, 0.0, 1.0)
                 step_dn = avail_dn * t_s * lat_t
                 best_dn[hit_d] = np.maximum(best_dn[hit_d], step_dn)
                 in_dn_collar[hit_d[tight & (step_dn > 0.0)]] = True
+                in_seam_lip[hit_d[seam_lip & (step_dn > 0.0)]] = True
     up_m = best_up > 0.0
     if up_m.any():
         fP[up_m, 2] = z_base[up_m] + best_up[up_m]
@@ -6403,9 +6660,11 @@ def _ramp_to_open_abuts(fP, open_abuts, z_floor=None, lift=0.0, z_lat=None, tape
     if z_floor is not None:
         if z_lat is not None and in_dn_collar.any():
             eff_fl = np.where(in_dn_collar & ((z_floor - z_lat) > 0.25), z_lat, z_floor)
-            fP[:, 2] = np.maximum(fP[:, 2], eff_fl)
         else:
-            fP[:, 2] = np.maximum(fP[:, 2], z_floor)
+            eff_fl = z_floor
+        if in_seam_lip.any():
+            eff_fl = np.where(in_seam_lip, np.minimum(eff_fl, fP[:, 2]), eff_fl)
+        fP[:, 2] = np.maximum(fP[:, 2], eff_fl)
 
 
 def _collect_overpass_decks(rbc, ctx):
@@ -6583,8 +6842,8 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
         chunks = [c for c in chunks if not c.get("rs_hide") and not c.get("rs_slab")]
     context = _shown(context)
     slab_chunks = chunks      # deck() uses these ends, before the skin extends past the tile for clipping
-    junctions = _junction_surfaces(chunks, context)
-    chunks, context = _smooth_steep_kinked_deck_chunks(chunks, context, junction_fids=junctions)
+    junctions = _junction_surfaces(chunks, context, ground=ground)
+    chunks, context = _smooth_steep_kinked_deck_chunks(chunks, context, junction_fids=junctions, ground=ground)
     if clip is not None or clip_poly is not None:
         chunks = [_reach_past(c, clip, clip_poly) for c in chunks]
     rbc = ribbon_pairs([c for c in chunks if not c.get("surface_ref")])                  # deck surfaces too: their asphalt over deck()'s concrete
@@ -6831,6 +7090,26 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
     # (the ground ribbons' lengths along and end distances to the deck ends, one call each as above)
     runs = _ground_runs([r for r, _c in rbc if r[5] is None and len(r[0]) >= 2], ab_pts) if len(deck_abuts) else None
     follow_active = bool(follow and frame is not None and (drawn is not None or elev is not None))
+    skin_dk_idxs = [
+        i for i, (r_b, c_b) in enumerate(rbc)
+        if r_b[5] is not None and r_b[4] == "base" and c_b.get("deck") and not c_b.get("tunnel") and not c_b.get("surface_ref") and len(r_b[0]) >= 2
+    ]
+    skin_dk_meds = {}
+    skin_dk_all = []
+    if skin_dk_idxs:
+        rb_dk_s = [rbc[i] for i in skin_dk_idxs]
+        rb_all_s = [
+            (r_b, c_b) for r_b, c_b in rbc
+            if r_b[5] is not None and r_b[4] == "base" and not c_b.get("surface_ref") and len(r_b[0]) >= 2
+        ]
+        ctx_dk_s = [
+            (r_c, c_c) for r_c, c_c in ctx_raw
+            if r_c[5] is not None and r_c[4] == "base" and not c_c.get("surface_ref") and len(r_c[0]) >= 2
+        ]
+        skin_dk_all = rb_all_s + ctx_dk_s
+        meds_s = _median_gaps(rb_dk_s, skin_dk_all, skip={n for n, (_r, c_b) in enumerate(rb_dk_s) if c_b.get("rch")})
+        for n_s, i_s in enumerate(skin_dk_idxs):
+            skin_dk_meds[i_s] = meds_s[n_s]
     for rb_idx, ((left, right, v, m, layer, fz), c) in enumerate(rbc):
         k = len(left)
         if fz is None:
@@ -6898,7 +7177,8 @@ def build(frame, chunks, elev, origin, lift=0.0, clip=None, follow=False, q=None
             skin_relaxed = False
             if jf is None and c.get("deck") and not c.get("tunnel") and layer == "base" and k >= 3:
                 zl_r, zr_r, skin_relaxed = _relaxed_deck_skin_edges(
-                    c, left, right, v, fz_use, bk=bk, already_trimmed=True
+                    c, left, right, v, fz_use, bk=bk, already_trimmed=True,
+                    median=skin_dk_meds.get(rb_idx), other_decks=skin_dk_all,
                 )
             elif bk is not None:                # (roadshape: a banked shaped deck, tilted across)
                 zl_r = tilted(left, right, fz_use, bk, left)
@@ -8796,7 +9076,7 @@ def deck(chunks, origin, piers=(), context=(), beams=(), ground=(), parapets=Non
     raw_edges = [c for c in _shown(chunks) + _shown(context) if layer_of(c) == "edge"]
     chunks, context = _slab_chunks(_shown(chunks)), _slab_chunks(_shown(context))
     junctions = _junction_surfaces(chunks, context, ground=ground)
-    chunks, context = _smooth_steep_kinked_deck_chunks(chunks, context, junction_fids=junctions)
+    chunks, context = _smooth_steep_kinked_deck_chunks(chunks, context, junction_fids=junctions, ground=ground)
     dch = [c for c in chunks if c.get("deck")]
     cr_all = [(r, c) for r, c in ribbon_pairs(list(context)) if r[5] is not None]
     rb_in = _weld_collinear_deck_ribbons([(r, c) for r, c in ribbon_pairs(dch) if r[5] is not None], junctions)
@@ -10848,7 +11128,7 @@ def parapet_runs(chunks, context=(), _rb=None, ground=(), pads=(), extra_edges=(
     chunks, context = _slab_chunks(_shown(chunks)), _slab_chunks(_shown(context))
     junctions = _junction_surfaces(chunks, context, ground=ground)
     if _rb is None:
-        chunks, context = _smooth_steep_kinked_deck_chunks(chunks, context, junction_fids=junctions)
+        chunks, context = _smooth_steep_kinked_deck_chunks(chunks, context, junction_fids=junctions, ground=ground)
     cr_all = [(r, c) for r, c in ribbon_pairs(list(context)) if r[5] is not None]
     if _rb is None:
         dch = [c for c in chunks if c.get("deck")]
@@ -11167,7 +11447,8 @@ def _tunnel_section(hw, th=TUNNEL_H, low=False, box=False):
     if box:
         hn_lim = 0.20 if th < 3.85 else BOX_HAUNCH_M
         hn = min(hn_lim, 0.25 * th, 0.25 * hw)
-        vault = [(hw, th - hn), (hw - hn, th), (-hw + hn, th), (-hw, th - hn)]
+        top_xs = np.linspace(hw - hn, -hw + hn, 5)
+        vault = [(hw, th - hn)] + [(float(tx), th) for tx in top_xs] + [(-hw, th - hn)]
     elif low:
         wall = th * (1.0 - LOW_RISE)
         if th < 4.95:
@@ -11637,20 +11918,28 @@ def _cull_exterior_bore_tris(P, T, M, start_t_idx, bore_envs, owner_idx=None, mo
                                         bad_flat[pi] = True
                         elif owner_idx is None:
                             pr_e = env.get("portal") or (False, False)
-                            at_b0 = (kk == 0 and tu < 0.0 and not pr_e[0])
-                            at_b1 = (kk == len(env["p0"]) - 1 and tu > 1.0 and not pr_e[1])
-                            if at_b0 or at_b1:
-                                out_d = (-tu * float(env["seg_len"][0])) if at_b0 else ((tu - 1.0) * float(env["seg_len"][-1]))
-                                hl_0 = float(env["hl"][0] if at_b0 else env["hl"][-1])
-                                hr_0 = float(env["hr"][0] if at_b0 else env["hr"][-1])
-                                if out_d <= max(3.5, 0.75 * max(hl_0, hr_0)):
+                            at_e0 = (kk == 0 and tu < 0.0)
+                            at_e1 = (kk == len(env["p0"]) - 1 and tu > 1.0)
+                            if at_e0 or at_e1:
+                                is_port_end = bool(pr_e[0] if at_e0 else pr_e[1])
+                                out_d = (-tu * float(env["seg_len"][0])) if at_e0 else ((tu - 1.0) * float(env["seg_len"][-1]))
+                                hl_0 = float(env["hl"][0] if at_e0 else env["hl"][-1])
+                                hr_0 = float(env["hr"][0] if at_e0 else env["hr"][-1])
+                                max_out = 2.5 if is_port_end else max(3.5, 0.75 * max(hl_0, hr_0))
+                                if out_d <= max_out:
                                     ax_x = float(env["p0"][kk, 0] + tu * env["ab"][kk, 0])
                                     ax_y = float(env["p0"][kk, 1] + tu * env["ab"][kk, 1])
                                     ux_0, uy_0 = float(env["u"][kk, 0]), float(env["u"][kk, 1])
                                     lat_0 = (float(flat[pi, 0]) - ax_x) * ux_0 + (float(flat[pi, 1]) - ax_y) * uy_0
-                                    z_m0 = float(env["z"][0] if at_b0 else env["z"][-1])
+                                    z_m0 = float(env["z"][0] if at_e0 else env["z"][-1])
                                     zv0 = float(flat[pi, 2])
-                                    if ((-hr_0 + 0.15) < lat_0 < (hl_0 - 0.15)) and (z_m0 + 0.15 <= zv0 <= z_m0 + env["th"] + 0.25):
+                                    if is_port_end:
+                                        lim_l = max(0.35, hl_0 - TUNNEL_SHOULDER + 0.35)
+                                        lim_r = max(0.35, hr_0 - TUNNEL_SHOULDER + 0.35)
+                                    else:
+                                        lim_l = hl_0 - 0.15
+                                        lim_r = hr_0 - 0.15
+                                    if (-lim_r < lat_0 < lim_l) and (z_m0 + 0.15 <= zv0 <= z_m0 + env["th"] + 0.25):
                                         bad_flat[pi] = True
                         continue
                     s_m = float(env["s"][kk] + tcl * env["seg_len"][kk])

@@ -385,8 +385,10 @@ def pending_fault(pending):
     revisit.fault(here=True)
     try:
         import jobtrace
-        if getattr(jobtrace, "ON", False) and hasattr(jobtrace, "picnic_pending"):
-            jobtrace.picnic_pending(pending)
+        if getattr(jobtrace, "ON", False):
+            jt_fn = getattr(jobtrace, "picnic_pending", None)
+            if jt_fn is not None:
+                jt_fn(pending)
     except ImportError:
         pass
     return 1

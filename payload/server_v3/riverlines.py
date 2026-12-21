@@ -68,7 +68,8 @@ class RoadClearance:
     bucketed on a CLEAR_GRID_M grid."""
 
     def __init__(self, segs):
-        self.segs = np.asarray(segs, np.float64).reshape(-1, 5)
+        arr = np.asarray(segs, np.float64).reshape(-1, 5)
+        self.segs = arr[np.isfinite(arr).all(axis=1)] if len(arr) else arr
         self.grid = {}
         g = CLEAR_GRID_M
         for k, (x0, y0, x1, y1, hw) in enumerate(self.segs):
@@ -105,6 +106,8 @@ class RoadClearance:
         g = CLEAR_GRID_M
         r = int(math.ceil(search_m / g))
         for k, (px, py) in enumerate(pts):
+            if not (math.isfinite(float(px)) and math.isfinite(float(py))):
+                continue
             gx, gy = int(math.floor(px / g)), int(math.floor(py / g))
             cand = set()
             for dx in range(-r, r + 1):
@@ -202,11 +205,15 @@ def chains(ways):
 
 
 def _resample(xy, step):
+    xy = np.asarray(xy, np.float64).reshape(-1, 2)
+    xy = xy[np.isfinite(xy).all(axis=1)]
+    if len(xy) < 2:
+        return xy, np.zeros(len(xy), np.float64)
     seg = dnp.hypot(*np.diff(xy, axis=0).T)
     s = np.r_[0.0, np.cumsum(seg)]
-    if s[-1] <= 0:
+    if not (math.isfinite(float(s[-1])) and s[-1] > 0):
         return xy[:1], s[:1]
-    n = max(2, int(math.ceil(s[-1] / step)) + 1)
+    n = max(2, int(math.ceil(s[-1] / max(float(step), 1e-3))) + 1)
     t = np.linspace(0.0, s[-1], n)
     return np.stack([dnp.interp(t, s, xy[:, 0]), dnp.interp(t, s, xy[:, 1])], -1), t
 
@@ -301,7 +308,13 @@ def _nodes(frame, ids, kind, pts, water_at, dem_at, outline_at, level_at=None, r
     ex = np.concatenate([pts[:, 0] + a for a, _ in off])
     ny = np.concatenate([pts[:, 1] + b for _, b in off])
     pla, plo, _ = frame.enu_to_geodetic(ex, ny, np.zeros(len(ex)))
-    dem = np.asarray(dem_at(np.asarray(pla), np.asarray(plo)), np.float64).reshape(len(off), -1).min(axis=0)
+    dem_probes = np.asarray(dem_at(np.asarray(pla), np.asarray(plo)), np.float64).reshape(len(off), -1)
+    fin_p = np.isfinite(dem_probes)
+    any_p = fin_p.any(axis=0)
+    dem = np.where(any_p, np.min(np.where(fin_p, dem_probes, np.inf), axis=0), np.nan)
+    if not any_p.all() and any_p.any():
+        idx_d = np.arange(len(dem), dtype=np.float64)
+        dem = np.interp(idx_d, idx_d[any_p], dem[any_p])
     level = np.minimum.accumulate(_running_median(dem, MEDIAN_N)) + SURFACE_ABOVE_M
     width, centre = _widths(frame, kind, pts, outline_at)
     if level_at is not None:            # the carved bed's level: the water's surface, just above
@@ -327,13 +340,15 @@ def _pieces(rv, x, y, r):
     ids, kind, pts, centre, z, width, depth = (rv[k] for k in ("ids", "kind", "pts", "centre", "z", "width",
                                                                "depth"))
     near = dnp.hypot(pts[:, 0] - x, pts[:, 1] - y) <= r + PIECE_M / 2
+    valid = (np.isfinite(z) & np.isfinite(width) & np.isfinite(depth)
+             & np.isfinite(centre).all(axis=1))
     gone = rv["wet"] | rv["into"]       # a lake, the sea or a wider river carries the water there
-    keep = ~gone & near
+    keep = ~gone & near & valid
     # one node on into the water it flows into (and out of), so they meet without a gap
     ext = keep.copy()
-    ext[1:] |= keep[:-1] & gone[1:] & near[1:]
-    ext[:-1] |= keep[1:] & gone[:-1] & near[:-1]
-    keep = ext
+    ext[1:] |= keep[:-1] & gone[1:] & near[1:] & valid[1:]
+    ext[:-1] |= keep[1:] & gone[:-1] & near[:-1] & valid[:-1]
+    keep = ext & valid
     # Keep each contiguous river run as a single River spline (splitting on a fixed grid around the player's
     # anchor origin cut curved rivers like Chicago River Wolf Point right across the frame, exposing V-wedges
     # and overlapping end caps). Only split extraordinarily long runs (> MAX_PIECE_NODES), picking a straight

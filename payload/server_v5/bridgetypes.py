@@ -823,7 +823,10 @@ def _span_axis(groups):
     """(origin (2,), unit axis (2,), x0, x1): the line all of a structure's truss runs lie along (their stations'
     principal direction) and their extent on it, so their spans fall in one place: the runs of the decks side by side
     each took their own (three lenses over the Smithfield Street Bridge's two spans, 2026-10-27)."""
-    c = np.array([(L + R) / 2 for run in groups for L, R, *_ in run])
+    c = np.array([(L + R) / 2 for run in groups for L, R, *_ in run], np.float64).reshape(-1, 2)
+    c = c[np.isfinite(c).all(axis=1)]
+    if not len(c):
+        return np.zeros(2), np.array([1.0, 0.0]), 0.0, 0.0
     o = c.mean(0)
     d = c - o
     ax = dnp.eigh(dnp.matmul(d.T, d))[1][:, -1]         # the principal direction (deterministic: no LAPACK SVD)
@@ -837,17 +840,21 @@ def _spans_of(run, span, axis):
     on it; the stations past them are approaches (no truss). The Smithfield Street Bridge's 305 m of river holds 2 of
     its 110 m spans (in life, 2 lenses and approach spans): BeamMaps' hand-made one had 3, a fixed 78 m span."""
     o, ax, lo, hi = axis
-    c = np.array([(L + R) / 2 for L, R, *_ in run])
+    c = np.array([(L + R) / 2 for L, R, *_ in run], np.float64).reshape(-1, 2)
+    if not len(c):
+        return np.zeros(0, int), np.zeros(0, np.float64), np.zeros(0, bool)
     a = dnp.matmul(c - o, ax) - lo
-    length = hi - lo
-    span = max(float(span), 1.0)
+    length = float(hi - lo)
+    span = max(float(span), 1.0) if math.isfinite(float(span)) else 1.0
+    if not (math.isfinite(length) and length > 1e-6):
+        return np.zeros(len(c), int), np.zeros(len(c), np.float64), np.ones(len(c), bool)
     # (the run reaches SHAPED_ARM of a span past the water each side: the spans that fit over the water itself)
     n = max(1, int(math.floor(max(length - 2 * SHAPED_ARM * span, 0.0) / span + 0.05)))
-    sl = min(span, length / n)
+    sl = max(min(span, length / n), 1e-6)
     x0 = (length - n * sl) / 2
     u = (a - x0) / sl
-    keep = (u >= -0.02) & (u <= n + 0.02)
-    u = np.clip(u, 0.0, n)
+    keep = np.isfinite(u) & (u >= -0.02) & (u <= n + 0.02)
+    u = np.clip(np.where(np.isfinite(u), u, 0.0), 0.0, n)
     k = np.minimum(np.floor(u), n - 1)
     return k.astype(int), u - k, keep
 
@@ -1154,17 +1161,24 @@ def main_span(P, arcs, info, ground_fn, wet_fn=None):
             i, j = max(runs, key=lambda r: s[r[1]] - s[r[0]])
             run = (s[i], s[j])
     if run is None and ins is not None:
-        i, j = max(_runs(inside, s, 0.0), key=lambda r: s[r[1]] - s[r[0]])
+        in_runs = _runs(inside, s, 0.0)
+        if not in_runs:
+            return None
+        i, j = max(in_runs, key=lambda r: s[r[1]] - s[r[0]])
         run = (s[i], s[j])
     if run is None:
         h = z - np.asarray(ground_fn(xy), np.float64)
-        m = int(np.argmax(h))
-        if h[m] < 8.0:
+        fin_h = np.isfinite(h)
+        if not fin_h.any():
+            return None
+        h_eff = np.where(fin_h, h, -np.inf)
+        m = int(np.argmax(h_eff))
+        if h_eff[m] < 8.0:
             return None
         i = j = m                                   # the run around the highest point over half its height
-        while i > 0 and h[i - 1] >= 0.5 * h[m]:
+        while i > 0 and h_eff[i - 1] >= 0.5 * h_eff[m]:
             i -= 1
-        while j < len(h) - 1 and h[j + 1] >= 0.5 * h[m]:
+        while j < len(h_eff) - 1 and h_eff[j + 1] >= 0.5 * h_eff[m]:
             j += 1
         run = (s[i], s[j])
     c = (run[0] + run[1]) / 2

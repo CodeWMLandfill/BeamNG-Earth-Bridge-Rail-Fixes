@@ -59,17 +59,19 @@ def _ground_2m_env(frame, elev, xy):
         np.c_[xy[:, 0], xy[:, 1] + 1.0],
     ])
     zn = np.asarray(bm.ground(frame, elev, off), np.float64).reshape(4, len(xy))
-    z_avg = 0.25 * (zn[0] + zn[1] + zn[2] + zn[3])
-    return np.where(np.isfinite(z_avg) & ((z_avg - z0) > 1e-6), z_avg, z0)
+    fin_n = np.isfinite(zn)
+    cnt_n = fin_n.sum(axis=0)
+    z_avg = np.where(cnt_n > 0, np.where(fin_n, zn, 0.0).sum(axis=0) / np.maximum(cnt_n, 1), np.nan)
+    return np.where(np.isfinite(z_avg) & ((~np.isfinite(z0)) | ((z_avg - z0) > 1e-6)), z_avg, z0)
 
 
 def add(mesh, frame, elev, st, link, collide=False):
     """The level crossings of the link (kind "level") into mesh."""
     path = np.asarray(link.xy, float)
-    s = rb._arc(path)
     arcs = sorted(a for _k, a in link.crosses)
-    if not arcs or len(path) < 2:
+    if not arcs or len(path) < 2 or not np.isfinite(path).all():
         return
+    s = rb._arc(path)
     w = width_of(link)
     hw = 0.5 * w
     for a0, a1 in _runs(arcs):
@@ -80,21 +82,30 @@ def add(mesh, frame, elev, st, link, collide=False):
         line = np.c_[dnp.interp(ts, s, path[:, 0]), dnp.interp(ts, s, path[:, 1])]
         t, n = rb._normals(line)
         g = _ground_2m_env(frame, elev, line)
+        gp = _ground_2m_env(frame, elev, line + n * hw)
+        gm = _ground_2m_env(frame, elev, line - n * hw)
         g_lat = np.maximum(
-            g,
+            np.where(np.isfinite(g), g, -np.inf),
             np.maximum(
-                _ground_2m_env(frame, elev, line + n * hw),
-                _ground_2m_env(frame, elev, line - n * hw),
+                np.where(np.isfinite(gp), gp, -np.inf),
+                np.where(np.isfinite(gm), gm, -np.inf),
             ),
         )
         # the slab's level: the rail head - proud, from the first rail to the last; sloping to the ground past them
-        z_c = float(np.median(bm.ground(frame, elev, np.c_[
-            dnp.interp([a0, a1], s, path[:, 0]), dnp.interp([a0, a1], s, path[:, 1])]))) + RAIL_TOP_M - CROSS_PROUD_M
+        g_ends = np.asarray(bm.ground(frame, elev, np.c_[
+            dnp.interp([a0, a1], s, path[:, 0]), dnp.interp([a0, a1], s, path[:, 1])]), np.float64)
+        g_ends_fin = g_ends[np.isfinite(g_ends)]
+        if not len(g_ends_fin):
+            g_ends_fin = g[np.isfinite(g)]
+        if not len(g_ends_fin):
+            continue
+        z_c = float(np.median(g_ends_fin)) + RAIL_TOP_M - CROSS_PROUD_M
+        g_safe = np.where(np.isfinite(g), g, z_c)
         d_in = np.minimum(np.abs(ts - a0), np.abs(ts - a1))
         inside = (ts >= a0 - REACH_M) & (ts <= a1 + REACH_M)
         up = np.clip(1.0 - np.maximum(0.0, np.where(ts < a0, a0 - REACH_M - ts, ts - a1 - REACH_M)) / RAMP_M, 0.0, 1.0)
-        z = np.where(inside, z_c, g + (z_c - g) * up)
-        z = np.maximum(z, g_lat + 0.02)
+        z = np.where(inside, z_c, g_safe + (z_c - g_safe) * up)
+        z = np.where(np.isfinite(g_lat), np.maximum(z, g_lat + 0.02), z)
         rb._strip(mesh, line, z, w, THICK_M, CONCRETE, bm.KERB)
         if not collide:
             m = len(line)

@@ -428,11 +428,16 @@ def french_panel(cls, tags, region, fid):
 def _panels(line, spacing=PANEL_M):
     """Centre, axis and length, fitting each segment without extending past its ends."""
     import roads
+    line = np.asarray(line, np.float64).reshape(-1, 2)
+    line = line[np.isfinite(line).all(axis=1)]
+    if len(line) < 2:
+        return
+    spacing = max(float(spacing), 1e-3)
     line = roads.simplify(np.c_[line, np.zeros(len(line))], .08)[:, :2]
     for a, b in zip(line[:-1], line[1:]):
         d = b - a
         length = float(dnp.norm(d))
-        if length < .66:
+        if not (math.isfinite(length) and length >= .66):
             continue
         count = math.ceil(length / spacing)
         for i in range(count):
@@ -464,8 +469,14 @@ def _forest_rows(pending, z):
             yaw += seed % 360
         return round(yaw, 1) % 360.
 
-    return [[group, round(x, 2), round(y, 2), round(float(zz) + lift, 2), drawn_yaw(group, x, y, yaw), 1., height, 0.]
-            for (group, x, y, yaw, height, lift), zz in zip(pending, z)]
+    out = []
+    for (group, x, y, yaw, height, lift), zz in zip(pending, z):
+        zf = float(zz)
+        if not (math.isfinite(float(x)) and math.isfinite(float(y)) and math.isfinite(zf)
+                and math.isfinite(float(yaw)) and math.isfinite(float(height)) and math.isfinite(float(lift))):
+            continue
+        out.append([group, round(x, 2), round(y, 2), round(zf + lift, 2), drawn_yaw(group, x, y, yaw), 1., height, 0.])
+    return out
 
 
 def _clear_hedges(rows, carriageways):
@@ -1164,22 +1175,32 @@ def stone_height(feats, i):
 
 def _resample(line, step):
     """Points every ~step m along a polyline, its own end points kept."""
+    line = np.asarray(line, np.float64).reshape(-1, 2)
+    line = line[np.isfinite(line).all(axis=1)]
+    if len(line) < 2:
+        return line
     seg = dnp.hypot(*np.diff(line, axis=0).T)
     arc = np.concatenate(([0.0], np.cumsum(seg)))
-    if arc[-1] < 1e-6:
+    if not (math.isfinite(float(arc[-1])) and arc[-1] >= 1e-6):
         return line[:1]
-    n = max(int(math.ceil(arc[-1] / step)), 1)
+    n = max(int(math.ceil(arc[-1] / max(float(step), 1e-3))), 1)
     s = np.linspace(0.0, arc[-1], n + 1)
     return np.column_stack((dnp.interp(s, arc, line[:, 0]), dnp.interp(s, arc, line[:, 1])))
 
 
 def _near_road(xy, roads):
     """(n,) bool: the points within a ground road's half width + STONE_ROAD_GAP_M of its centre line."""
+    xy = np.asarray(xy, np.float64).reshape(-1, 2)
     hit = np.zeros(len(xy), bool)
-    lo, hi = xy.min(0), xy.max(0)
+    if not len(xy):
+        return hit
+    fin_xy = xy[np.isfinite(xy).all(axis=1)]
+    if not len(fin_xy):
+        return hit
+    lo, hi = fin_xy.min(0), fin_xy.max(0)
     for _fid, spec, pts, *_r in roads:
         line = np.asarray(pts, np.float64)[:, :2]
-        if len(line) < 2:
+        if len(line) < 2 or not np.isfinite(line).all():
             continue
         reach = float(getattr(spec, "width", 0.0) or 0.0) / 2 + STONE_ROAD_GAP_M
         if (line.min(0) > hi + reach).any() or (line.max(0) < lo - reach).any():

@@ -13,6 +13,8 @@ squares (1 m: the cut is by the engine's squares) that the structure itself does
 
 Pure given the ground function: the same on every tile, process and peer.
 """
+import math
+
 import numpy as np
 import dnp
 
@@ -45,9 +47,18 @@ def width_of(link):
 def levels(frame, elev, st, link):
     """(floor z, lid top z): the lid's top SINK_M under the lowest bed the link crosses, the floor CEIL_D + CLEAR_M under that."""
     path = np.asarray(link.xy, float)
+    if len(path) < 2 or not np.isfinite(path).all():
+        return float("nan"), float("nan")
     s = rb._arc(path)
     pts = [[dnp.interp(a, s, path[:, 0]), dnp.interp(a, s, path[:, 1])] for _k, a in link.crosses] or [path[len(path) // 2]]
-    g = float(bm.ground(frame, elev, np.asarray(pts)).min())
+    gs = np.asarray(bm.ground(frame, elev, np.asarray(pts)), np.float64)
+    fin = gs[np.isfinite(gs)]
+    if not len(fin):
+        gs2 = np.asarray(bm.ground(frame, elev, path), np.float64)
+        fin = gs2[np.isfinite(gs2)]
+    if not len(fin):
+        return float("nan"), float("nan")
+    g = float(fin.min())
     lid = g - SINK_M
     return lid - CEIL_D - CLEAR_M, lid
 
@@ -108,14 +119,34 @@ def _ground_2m_env(frame, elev, xy):
         np.c_[xy[:, 0], xy[:, 1] + 1.0],
     ])
     zn = np.asarray(bm.ground(frame, elev, off), np.float64).reshape(4, len(xy))
-    z_avg = 0.25 * (zn[0] + zn[1] + zn[2] + zn[3])
-    return np.where(np.isfinite(z_avg) & ((z_avg - z0) > 1e-6), z_avg, z0)
+    fin_n = np.isfinite(zn)
+    cnt_n = fin_n.sum(axis=0)
+    z_avg = np.where(cnt_n > 0, np.where(fin_n, zn, 0.0).sum(axis=0) / np.maximum(cnt_n, 1), np.nan)
+    return np.where(np.isfinite(z_avg) & ((~np.isfinite(z0)) | ((z_avg - z0) > 1e-6)), z_avg, z0)
+
+
+def _max_finite(val, floor):
+    """Elementwise max(val, floor), falling back to floor wherever val is non-finite."""
+    arr = np.asarray(val, np.float64)
+    return np.where(np.isfinite(arr), np.maximum(arr, floor), floor)
 
 
 def _stair_exit(frame, elev, fl, zf):
     """Iteratively extend a short stair stub on a hillside so exit ground g_end matches the actual extended top."""
     pts = np.asarray(fl, np.float64)
+    if not len(pts) or not np.isfinite(pts).all() or not math.isfinite(float(zf)):
+        return pts, float("nan")
     g_end = float(bm.ground(frame, elev, pts[-1:])[0])
+    if not math.isfinite(g_end):
+        g_env = float(_ground_2m_env(frame, elev, pts[-1:])[0])
+        if math.isfinite(g_env):
+            g_end = g_env
+        else:
+            gs = np.asarray(bm.ground(frame, elev, pts), np.float64)
+            fin = gs[np.isfinite(gs)]
+            if not len(fin):
+                return pts, float("nan")
+            g_end = float(fin[-1])
     if len(pts) < 2:
         return pts, g_end
     for _ in range(3):
@@ -124,6 +155,8 @@ def _stair_exit(frame, elev, fl, zf):
             break
         pts = ext
         g_new = float(bm.ground(frame, elev, pts[-1:])[0])
+        if not math.isfinite(g_new):
+            break
         if abs(g_new - g_end) < 0.25:
             break
         g_end = g_new
@@ -133,6 +166,8 @@ def _stair_exit(frame, elev, fl, zf):
 def _pit(mesh, frame, elev, fl, zf, w, collide):
     """A flight from the passage's end at zf up to the ground, between retaining walls, with the rim and the handrail."""
     fl_ext, g_end = _stair_exit(frame, elev, fl, zf)
+    if not (math.isfinite(float(zf)) and math.isfinite(float(g_end))):
+        return
     got = rb._stair(mesh, frame, elev, fl_ext[0], fl_ext, zf, w, collide, z_end=g_end, fill_to=zf - 0.3)
     if got is None:
         return
@@ -140,12 +175,12 @@ def _pit(mesh, frame, elev, fl, zf, w, collide):
     s = rb._arc(line)
     t, n = rb._normals(line)
     zt = zf + (g_end - zf) * s / max(1e-6, s[-1])                   # the flight's slope (the treads' mean)
-    zg = np.maximum(_ground_2m_env(frame, elev, line), zt)
+    zg = _max_finite(_ground_2m_env(frame, elev, line), zt)
     for side in (1.0, -1.0):
         e = line + n * side * (w / 2.0)
         b = e + n * side * RIM_M
-        zg_e = np.maximum(zg, _ground_2m_env(frame, elev, e))
-        zg_b = np.maximum(zg_e, _ground_2m_env(frame, elev, b))
+        zg_e = _max_finite(_ground_2m_env(frame, elev, e), zg)
+        zg_b = _max_finite(_ground_2m_env(frame, elev, b), zg_e)
         z0, z1 = zt - 0.3, zg_e
         for i in range(len(line) - 1):
             j = i + 1
@@ -166,7 +201,7 @@ def _pit(mesh, frame, elev, fl, zf, w, collide):
     p = line[-1]
     q0, q1 = p - nn * (w / 2 + RIM_M), p + nn * (w / 2 + RIM_M)
     far = np.array([q0, q0 + u * RIM_M, q1 + u * RIM_M, q1])
-    zf_far = np.maximum(float(zg[-1]), _ground_2m_env(frame, elev, far)) + RIM_LIFT_M
+    zf_far = _max_finite(_ground_2m_env(frame, elev, far), float(zg[-1])) + RIM_LIFT_M
     rep = CONCRETE[1]
     fuv = [(0.0, 0.0), (0.0, RIM_M / rep), ((w + 2 * RIM_M) / rep, RIM_M / rep), ((w + 2 * RIM_M) / rep, 0.0)]
     rb._quad(mesh, CONCRETE[0], [(*far[k], float(zf_far[k])) for k in range(4)], fuv)
@@ -177,9 +212,11 @@ def _pit(mesh, frame, elev, fl, zf, w, collide):
 def add(mesh, frame, elev, st, link, collide=False):
     """The underpass link (kind "under") into mesh: the passage, its lid, lights, and the two pits."""
     path = rb.resample(link.xy)
-    if len(path) < 2:
+    if len(path) < 2 or not np.isfinite(path).all():
         return
     zf, zlid = levels(frame, elev, st, link)
+    if not (math.isfinite(zf) and math.isfinite(zlid)):
+        return
     w = width_of(link)
     _ceiling_and_floor(mesh, path, zf, zlid, w)
     if not collide:
@@ -190,9 +227,8 @@ def add(mesh, frame, elev, st, link, collide=False):
 
 def _stair_path(fl, zf, g_end):
     """Extend a short stair flight polyline along its last leg to match railbridges._stair's full step run."""
-    import math
     pts = np.asarray(fl, float)
-    if len(pts) < 2:
+    if len(pts) < 2 or not (math.isfinite(float(zf)) and math.isfinite(float(g_end))):
         return pts
     H = abs(float(zf) - float(g_end))
     if H < rb.STAIR_MIN_H_M:
@@ -211,20 +247,25 @@ def _stair_path(fl, zf, g_end):
 def hole_parts(frame, elev, st, link):
     """[(xy (k, 2), floor z (k,), half width)] the footprint of the passage and of its pits, for the terrain's holes."""
     path = rb.resample(link.xy)
-    if len(path) < 2:
+    if len(path) < 2 or not np.isfinite(path).all():
         return []
-    zf, _lid = levels(frame, elev, st, link)
+    zf, zlid = levels(frame, elev, st, link)
+    if not (math.isfinite(zf) and math.isfinite(zlid)):
+        return []
     w = width_of(link)
     hw = w / 2.0 + WALL_T + HOLE_SIDE_M
     out = [(path, np.full(len(path), zf), hw)]
     for _e, fl in flights(link, path).items():
         ext, g_end = _stair_exit(frame, elev, fl, zf)
-        if len(ext) >= 2:
-            d_end = ext[-1] - ext[-2]
-            dl_end = float(dnp.hypot(*d_end))
-            if dl_end > 1e-6:
-                ext = np.vstack((ext, ext[-1] + d_end / dl_end * 0.5))
+        if not (math.isfinite(float(g_end)) and len(ext) >= 2 and np.isfinite(ext).all()):
+            continue
+        d_end = ext[-1] - ext[-2]
+        dl_end = float(dnp.hypot(*d_end))
+        if dl_end > 1e-6:
+            ext = np.vstack((ext, ext[-1] + d_end / dl_end * 0.5))
         line = rb.resample(ext, 1.0)
+        if len(line) < 2:
+            continue
         s = rb._arc(line)
         out.append((line, zf + (g_end - zf) * s / max(1e-6, s[-1]), hw))
     return out
@@ -240,6 +281,9 @@ def _reaches(link, box, square):
         return False
     import roads as roadsmod
     pts = np.vstack([path] + list(flights(link, path).values()))
+    pts = pts[np.isfinite(pts).all(axis=1)]
+    if not len(pts):
+        return False
     pad = width_of(link) / 2.0 + WALL_T + HOLE_SIDE_M + roadsmod.TUNNEL_HOLE_MARGIN + 3.0 * square + rb.STAIR_MAX * rb.RUN_M
     lo, hi = pts.min(axis=0) - pad, pts.max(axis=0) + pad
     return not (hi[0] < box[0] or lo[0] > box[2] or hi[1] < box[1] or lo[1] > box[3])
@@ -257,8 +301,15 @@ def hole_mask(parts, u, cx, cy, square):
     fast.require(88, "tunnel_holes")
     u = np.ascontiguousarray(u, np.float64)
     for xy, z, hw in parts:
-        fast._ef.tunnel_holes(mask, u, float(cx - half), float(cy - half), float(square), np.ascontiguousarray(xy, np.float64),
-                              np.ascontiguousarray(z, np.float64), float(hw), float(HOLE_TH_M), False, True, True,
+        xy_a = np.ascontiguousarray(xy, np.float64)
+        z_a = np.ascontiguousarray(z, np.float64)
+        hw_f = float(hw)
+        if len(xy_a) < 2 or len(z_a) != len(xy_a) or not (
+            np.isfinite(xy_a).all() and np.isfinite(z_a).all() and math.isfinite(hw_f) and hw_f > 0.0
+        ):
+            continue
+        fast._ef.tunnel_holes(mask, u, float(cx - half), float(cy - half), float(square), xy_a,
+                              z_a, hw_f, float(HOLE_TH_M), False, True, True,
                               float(roadsmod.TUNNEL_HOLE_MARGIN), 0.0, 0.0, True)
     return mask
 

@@ -173,6 +173,8 @@ def simplify(pts, tol=LEAN_TOL_M):
         a, b = stack.pop()
         if b - a < 2:
             continue
+        if not (np.isfinite(pts[a]).all() and np.isfinite(pts[b]).all()):
+            continue
         seg = pts[b] - pts[a]
         rel = pts[a + 1:b] - pts[a]
         L2 = float(dnp.matmul(seg, seg))
@@ -182,8 +184,9 @@ def simplify(pts, tol=LEAN_TOL_M):
         else:
             d = rel
         d2 = (d * d).sum(1)
-        i = int(np.argmax(d2))
-        if d2[i] > tol * tol:
+        d2_eff = np.where(np.isfinite(d2), d2, -1.0)
+        i = int(np.argmax(d2_eff))
+        if d2_eff[i] > tol * tol:
             m = a + 1 + i
             keep[m] = True
             stack.append((a, m))
@@ -551,18 +554,22 @@ class Builder:
             kind, curb, _d, outer = p[:4]
             c = np.asarray(curb, np.float64)
             if len(c) >= 2:
-                segs_a.append(c[:-1, :2])
-                segs_b.append(c[1:, :2])
-                za.append(c[:-1, 2])
-                zb.append(c[1:, 2])
-                is_corner_seg.append(np.full(len(c) - 1, kind == 1, bool))
+                ok_c = np.isfinite(c[:-1]).all(axis=1) & np.isfinite(c[1:]).all(axis=1)
+                if ok_c.any():
+                    segs_a.append(c[:-1][ok_c, :2])
+                    segs_b.append(c[1:][ok_c, :2])
+                    za.append(c[:-1][ok_c, 2])
+                    zb.append(c[1:][ok_c, 2])
+                    is_corner_seg.append(np.full(int(ok_c.sum()), kind == 1, bool))
             if kind == 1 and outer is not None and len(outer) >= 2:
                 o = np.asarray(outer, np.float64)
-                segs_a.append(o[:-1, :2])
-                segs_b.append(o[1:, :2])
-                za.append(o[:-1, 2])
-                zb.append(o[1:, 2])
-                is_corner_seg.append(np.ones(len(o) - 1, bool))
+                ok_o = np.isfinite(o[:-1]).all(axis=1) & np.isfinite(o[1:]).all(axis=1)
+                if ok_o.any():
+                    segs_a.append(o[:-1][ok_o, :2])
+                    segs_b.append(o[1:][ok_o, :2])
+                    za.append(o[:-1][ok_o, 2])
+                    zb.append(o[1:][ok_o, 2])
+                    is_corner_seg.append(np.ones(int(ok_o.sum()), bool))
         if not segs_a:
             return drawn, collision
         A = np.concatenate(segs_a)

@@ -1,5 +1,5 @@
 {
-  "version": "0.7.1",
+  "version": "0.7.2",
   "options": [
     {
       "key": "applyBridgeRailFixes",
@@ -38,12 +38,11 @@
       "help": "Default category used when pressing Ctrl+Shift+B (takes effect right away without restarting)."
     },
     {
-      "key": "serverAction",
-      "label": "Setup action",
-      "type": "choice",
-      "default": "Apply fixes",
-      "choices": ["Apply fixes", "Restore original app"],
-      "help": "Choose Restore original app, click Save, click Start, and restart BeamNG.Earth to uninstall."
+      "key": "restoreOriginalApp",
+      "label": "Uninstall (restore original app)",
+      "type": "bool",
+      "default": false,
+      "help": "Turn On, click Save, click Start, and restart BeamNG.Earth to restore original app files."
     }
   ],
   "run": {"args": []}

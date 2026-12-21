@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import heapq
 import math
 import os
 import time
@@ -1026,5 +1027,502 @@ def solve_difference_constraints_atomic(
         "max_violation_m": round(max(0.0, rem_def), 8),
         "conflicts_resolved": len(conflict_history),
         "relaxed_soft_constraints": relaxed_soft,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 4),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Forge gen-023/global-p03: Fast-Marching Eikonal Clearance Fields
+# ---------------------------------------------------------------------------
+
+EIKONAL_SAFE_GRADE = 0.125      # m/m propagation slope (strictly below 14% AMG cap)
+EIKONAL_MAX_DIP_M = 4.80        # m max smooth Eikonal underpass dip budget
+EIKONAL_SEAM_TOL_M = 2.50       # m endpoint snap tolerance for inline road-split seams
+EIKONAL_SEAM_DZ_M = 0.35        # m max elevation gap to couple inline split road ends
+EIKONAL_SEAM_COS_MIN = 0.70     # min |cos(theta)| for collinear inline seam coupling
+
+
+def propagate_eikonal_clearance_field(
+    xys: list[np.ndarray],
+    zs: list[np.ndarray],
+    abuts: list[tuple[bool, bool]],
+    tunnels: list[bool],
+    sources: list[tuple[int, int, float, bool]],
+    s_getter,
+    *,
+    safe_grade: float = EIKONAL_SAFE_GRADE,
+    max_dip_m: float = EIKONAL_MAX_DIP_M,
+    seam_tol_m: float = EIKONAL_SEAM_TOL_M,
+    seam_dz_m: float = EIKONAL_SEAM_DZ_M,
+    portal_mouths: list[tuple[np.ndarray, float, float]] | None = None,
+) -> tuple[dict[tuple[int, int], float], dict[str, float]]:
+    """Propagate clearance ceilings along connected road chains via Fast-Marching Eikonal.
+
+    Translates promoted Research-Forge ``beamearth-solver gen-023/global-p03``
+    (Elo ``1032.0``, ``fast_marching_eikonal_clearance_fields``):
+    1. Builds a compact road-chain graph around ``sources``, coupling consecutive
+       polyline vertices and collinear non-abutment road-split seams across cell/way
+       boundaries without iterative projection passes.
+    2. Runs multi-source Fast-Marching Eikonal (Dijkstra wavefront) from pinned
+       boundaries (free ends, T-junctions, abutments, portal mouths) to compute
+       exact geodesic pin distance ``d_pin(v)`` and safe dip budget
+       ``min(max_dip_m, safe_grade * d_pin(v))``.
+    3. Propagates ``u_eik(v) = min_s (z_src_clamped(s) + safe_grade * d_eik(s, v))``
+       outward across the road chain and any inline seam-coupled continuation
+       polylines so cell-boundary/split height seams stay C0-continuous.
+    """
+    t0 = time.perf_counter()
+    stats = {
+        "eik_elapsed_ms": 0.0,
+        "eik_sources": float(len(sources)),
+        "eik_seam_links": 0.0,
+        "eik_updated": 0.0,
+    }
+    if not sources:
+        return {}, stats
+
+    np_valid = len(xys)
+    g_safe = max(0.02, float(safe_grade))
+    dip_cap = max(0.5, float(max_dip_m))
+
+    # 1. Discover inline non-abutment road-split seam continuations reachable from source plans
+    src_pks = sorted({pk for pk, _loc, _zt, _ie in sources})
+    active_set: set[int] = set(src_pks)
+    seam_links: list[tuple[int, int, int, int]] = []  # (pk_a, loc_a, pk_b, loc_b)
+    seam_ends: set[tuple[int, int]] = set()
+    tol2 = float(seam_tol_m) ** 2
+
+    # Pre-index non-abutment endpoints of eligible non-tunnel plans
+    cand_ends: list[tuple[int, int, float, float, float, float, float]] = []
+    for pk in range(np_valid):
+        if tunnels[pk] or len(xys[pk]) < 2:
+            continue
+        xy_k = xys[pk]
+        z_k = zs[pk]
+        # Start endpoint (outward tangent points from vertex 1 -> 0)
+        if not abuts[pk][0]:
+            dx0 = float(xy_k[0, 0] - xy_k[1, 0])
+            dy0 = float(xy_k[0, 1] - xy_k[1, 1])
+            l0 = math.hypot(dx0, dy0)
+            if l0 > 1e-6:
+                cand_ends.append((pk, 0, float(xy_k[0, 0]), float(xy_k[0, 1]), float(z_k[0]), dx0 / l0, dy0 / l0))
+        # End endpoint (outward tangent points from vertex -2 -> -1)
+        if not abuts[pk][1]:
+            lv = len(xy_k)
+            dx1 = float(xy_k[-1, 0] - xy_k[-2, 0])
+            dy1 = float(xy_k[-1, 1] - xy_k[-2, 1])
+            l1 = math.hypot(dx1, dy1)
+            if l1 > 1e-6:
+                cand_ends.append((pk, lv - 1, float(xy_k[-1, 0]), float(xy_k[-1, 1]), float(z_k[-1]), dx1 / l1, dy1 / l1))
+
+    # One-hop inline seam expansion from source plans (prevents runaway cell-wide coupling)
+    frontier = set(src_pks)
+    for pk_a in sorted(frontier):
+        if tunnels[pk_a] or len(xys[pk_a]) < 2:
+            continue
+        xy_a = xys[pk_a]
+        z_a = zs[pk_a]
+        lv_a = len(xy_a)
+        end_cands = []
+        if not abuts[pk_a][0]:
+            end_cands.append((0, xy_a[0], xy_a[1]))
+        if not abuts[pk_a][1]:
+            end_cands.append((lv_a - 1, xy_a[-1], xy_a[-2]))
+        for loc_a, p_a, p_prev in end_cands:
+            dx_a = float(p_a[0] - p_prev[0])
+            dy_a = float(p_a[1] - p_prev[1])
+            la = math.hypot(dx_a, dy_a)
+            if la <= 1e-6:
+                continue
+            tx_a, ty_a = dx_a / la, dy_a / la
+            ax, ay, az = float(p_a[0]), float(p_a[1]), float(z_a[loc_a])
+            matches: list[tuple[float, int, int]] = []
+            for pk_b, loc_b, bx, by, bz, tx_b, ty_b in cand_ends:
+                if pk_b == pk_a:
+                    continue
+                d2 = (bx - ax) ** 2 + (by - ay) ** 2
+                if d2 > tol2 or abs(bz - az) > float(seam_dz_m):
+                    continue
+                # Collinear continuation: outward tangents oppose each other (dot <= -EIKONAL_SEAM_COS_MIN)
+                if (tx_a * tx_b + ty_a * ty_b) <= -EIKONAL_SEAM_COS_MIN:
+                    matches.append((d2, pk_b, loc_b))
+            # Only couple clean 1-to-1 inline splits (never T-junctions or 3-way forks)
+            if len(matches) == 1:
+                _, pk_b, loc_b = matches[0]
+                if (pk_a, loc_a) not in seam_ends and (pk_b, loc_b) not in seam_ends:
+                    seam_links.append((pk_a, loc_a, pk_b, loc_b))
+                    seam_ends.add((pk_a, loc_a))
+                    seam_ends.add((pk_b, loc_b))
+                    active_set.add(pk_b)
+
+    # 2. Build compact graph over active_set
+    act_pks = sorted(active_set)
+    node_off: dict[int, int] = {}
+    cur = 0
+    for pk in act_pks:
+        node_off[pk] = cur
+        cur += len(xys[pk])
+    n_tot = cur
+    adj: list[list[tuple[int, float]]] = [[] for _ in range(n_tot)]
+    z0_g = np.empty(n_tot, dtype=np.float64)
+    pinned = np.zeros(n_tot, dtype=bool)
+
+    for pk in act_pks:
+        o = node_off[pk]
+        lv = len(xys[pk])
+        z0_g[o:o + lv] = zs[pk]
+        sl, sc_k = s_getter(pk)
+        for i in range(lv - 1):
+            w = max(float(sl[i]), 0.25)
+            adj[o + i].append((o + i + 1, w))
+            adj[o + i + 1].append((o + i, w))
+        if (pk, 0) not in seam_ends:
+            pinned[o] = True
+        if (pk, lv - 1) not in seam_ends:
+            pinned[o + lv - 1] = True
+        if abuts[pk][0] and len(sc_k) == lv:
+            pinned[o:o + lv] |= sc_k <= 10.0
+        if abuts[pk][1] and len(sc_k) == lv:
+            L_k = float(sc_k[-1]) if len(sc_k) else 0.0
+            pinned[o:o + lv] |= (L_k - sc_k) <= 10.0
+        if portal_mouths:
+            xy_k = xys[pk]
+            for m_xy, _mz, _mr in portal_mouths:
+                d2_m = (xy_k[:, 0] - float(m_xy[0])) ** 2 + (xy_k[:, 1] - float(m_xy[1])) ** 2
+                pm = d2_m <= 100.0
+                if pm.any():
+                    pinned[o:o + lv] |= pm
+
+    for pk_a, loc_a, pk_b, loc_b in seam_links:
+        ua = node_off[pk_a] + loc_a
+        ub = node_off[pk_b] + loc_b
+        adj[ua].append((ub, 0.0))
+        adj[ub].append((ua, 0.0))
+
+    # 3. Fast-Marching Pass 1: exact geodesic distance d_pin from all pinned boundaries
+    d_pin = np.full(n_tot, np.inf, dtype=np.float64)
+    hq: list[tuple[float, int]] = []
+    for u in np.flatnonzero(pinned).tolist():
+        d_pin[u] = 0.0
+        heapq.heappush(hq, (0.0, u))
+    while hq:
+        du, u = heapq.heappop(hq)
+        if du > d_pin[u] + 1e-12:
+            continue
+        for v, w in adj[u]:
+            nd = du + w
+            if nd < d_pin[v] - 1e-12:
+                d_pin[v] = nd
+                heapq.heappush(hq, (nd, v))
+
+    # 4. Fast-Marching Pass 2: propagate height sources u_eik(v) = min_s (z_s + g_safe * d(s, v))
+    u_eik = np.full(n_tot, np.inf, dtype=np.float64)
+    hq2: list[tuple[float, int]] = []
+    for pk, loc, z_req, is_end in sources:
+        if pk not in node_off:
+            continue
+        u = node_off[pk] + loc
+        if is_end:
+            lim_dip = 1.20
+        else:
+            dp_u = float(d_pin[u])
+            if not math.isfinite(dp_u) or dp_u <= 1e-6:
+                continue
+            lim_dip = min(dip_cap, g_safe * dp_u)
+        z_src = max(float(z_req), float(z0_g[u]) - lim_dip)
+        if z_src < u_eik[u] - 1e-9:
+            u_eik[u] = z_src
+            heapq.heappush(hq2, (z_src, u))
+
+    while hq2:
+        zu, u = heapq.heappop(hq2)
+        if zu > u_eik[u] + 1e-12:
+            continue
+        for v, w in adj[u]:
+            if pinned[v]:
+                continue
+            cand = zu + g_safe * w
+            if cand < z0_g[v] - 1e-3 and cand < u_eik[v] - 1e-9:
+                u_eik[v] = cand
+                heapq.heappush(hq2, (cand, v))
+
+    out_ub: dict[tuple[int, int], float] = {}
+    for pk in act_pks:
+        o = node_off[pk]
+        lv = len(xys[pk])
+        seg_u = u_eik[o:o + lv]
+        hit = np.isfinite(seg_u) & (seg_u < z0_g[o:o + lv] - 1e-3)
+        if hit.any():
+            for loc in np.flatnonzero(hit).tolist():
+                out_ub[(pk, loc)] = float(seg_u[loc])
+
+    stats["eik_seam_links"] = float(len(seam_links))
+    stats["eik_updated"] = float(len(out_ub))
+    stats["eik_elapsed_ms"] = (time.perf_counter() - t0) * 1e3
+    return out_ub, stats
+
+
+def fast_sweep_eikonal_ceiling_2d(
+    obs_mask: np.ndarray,
+    ceil_grid: np.ndarray,
+    *,
+    dx: float = 2.0,
+    slope: float = 0.35,
+    max_radius_m: float = 12.0,
+    n_sweeps: int = 2,
+) -> np.ndarray:
+    """Pure-NumPy 4-direction Gauss-Seidel Fast-Sweeping Eikonal clearance field.
+
+    Solves ``|grad u| = slope`` outside ``obs_mask`` with Dirichlet sources
+    ``u = ceil_grid`` on ``obs_mask`` via exact 2D Godunov upwind updates,
+    yielding a smooth slope-bounded clearance envelope without iterative
+    global projection.
+    """
+    obs = np.asarray(obs_mask, dtype=bool)
+    c0 = np.asarray(ceil_grid, dtype=np.float64)
+    ny, nx = obs.shape
+    if ny == 0 or nx == 0 or not obs.any():
+        return np.full((ny, nx), np.inf, dtype=np.float64)
+    step = max(float(slope) * max(float(dx), 1e-6), 1e-9)
+    step2 = step * step
+    u = np.where(obs, c0, np.inf)
+    # Four alternating lexicographic sweeps converge in 1-2 passes for piecewise-linear fronts
+    for _ in range(max(1, int(n_sweeps))):
+        for y_rev in (False, True):
+            ys = range(ny - 1, -1, -1) if y_rev else range(ny)
+            for x_rev in (False, True):
+                xs = range(nx - 1, -1, -1) if x_rev else range(nx)
+                for y in ys:
+                    ym = y - 1 if y > 0 else y
+                    yp = y + 1 if y + 1 < ny else y
+                    for x in xs:
+                        if obs[y, x]:
+                            continue
+                        xm = x - 1 if x > 0 else x
+                        xp = x + 1 if x + 1 < nx else x
+                        ux = u[y, xm] if u[y, xm] < u[y, xp] else u[y, xp]
+                        uy = u[ym, x] if u[ym, x] < u[yp, x] else u[yp, x]
+                        a = ux if ux < uy else uy
+                        b = uy if ux < uy else ux
+                        if not math.isfinite(a):
+                            continue
+                        if (not math.isfinite(b)) or (b - a >= step):
+                            cand = a + step
+                        else:
+                            disc = max(0.0, 2.0 * step2 - (a - b) * (a - b))
+                            cand = 0.5 * (a + b + math.sqrt(disc))
+                        if cand < u[y, x]:
+                            u[y, x] = cand
+    if math.isfinite(max_radius_m) and max_radius_m > 0.0:
+        cap = float(np.min(c0[obs])) + float(slope) * float(max_radius_m)
+        u = np.where(u <= cap + 1e-9, u, np.inf)
+    return u
+
+
+# ---------------------------------------------------------------------------
+# Forge gen-024/global-p01: Discrete Hodge-Helmholtz Spectral Cuts
+# ---------------------------------------------------------------------------
+
+HODGE_ANCHOR_REG = 0.08         # soft tether weight to z_init on free nodes
+HODGE_PIN_WEIGHT = 1e5          # strong Dirichlet penalty on pinned boundary nodes
+HODGE_CLEAR_WEIGHT = 12.0       # vertical clearance edge stiffness vs unit grade edges
+HODGE_CURL_TOL_M = 0.05         # m curl-residual threshold triggering Fiedler spectral cut
+
+
+def solve_hodge_helmholtz_clearance_cut(
+    z_init: np.ndarray,
+    clearance_edges: Iterable[tuple[int, int, float]],
+    *,
+    grade_edges: Optional[Iterable[tuple[int, int, float]]] = None,
+    lower_bounds: Optional[np.ndarray] = None,
+    upper_bounds: Optional[np.ndarray] = None,
+    clear_weight: float = HODGE_CLEAR_WEIGHT,
+    anchor_weight: float = HODGE_ANCHOR_REG,
+) -> dict[str, Any]:
+    """Jointly regularize clearance graphs via Discrete Hodge-Helmholtz decomposition & Fiedler cut.
+
+    Translates promoted Research-Forge ``beamearth-solver gen-024/global-p01``
+    (Elo ``990.6``, ``discrete_hodge_helmholtz_spectral_cuts``):
+    1. Builds the discrete coboundary / incidence operator ``B`` and weighted Hodge
+       0-Laplacian ``L_0 = B^T W B`` over road grade edges and vertical clearance edges.
+    2. Solves the exact curl-free Hodge-Helmholtz potential ``z_hodge`` in one linear
+       solve, decomposing the target 1-cochain ``g`` into orthogonal gradient
+       ``B z_hodge`` and harmonic/curl residual ``g_curl = g - B z_hodge``.
+    3. When cycle-inconsistent clearance curl exceeds ``HODGE_CURL_TOL_M``, computes
+       the Fiedler spectral cut (second smallest eigenvector of the normalized
+       Laplacian) to partition conflicted strata into decoupled upper/lower tiers
+       and projects smoothly into ``[lb, ub]`` without iterative re-enforcement.
+    Pure Python + NumPy (zero ``scipy``).
+    """
+    t0 = time.perf_counter()
+    z0 = np.asarray(z_init, dtype=np.float64).copy()
+    n = int(z0.size)
+    if n == 0:
+        return {
+            "ok": True,
+            "z": z0,
+            "curl_norm_before": 0.0,
+            "curl_norm_after": 0.0,
+            "fiedler_lambda2": 0.0,
+            "n_cut_edges": 0,
+            "strata_labels": np.zeros(0, dtype=np.int8),
+            "elapsed_ms": 0.0,
+        }
+
+    lb = (
+        np.full(n, -np.inf, dtype=np.float64)
+        if lower_bounds is None
+        else np.asarray(lower_bounds, dtype=np.float64)
+    )
+    ub = (
+        np.full(n, np.inf, dtype=np.float64)
+        if upper_bounds is None
+        else np.asarray(upper_bounds, dtype=np.float64)
+    )
+    c_edges = [(int(u), int(v), float(sep)) for u, v, sep in clearance_edges]
+    g_edges = [] if grade_edges is None else [(int(u), int(v), abs(float(mdz))) for u, v, mdz in grade_edges]
+    if not c_edges:
+        z_cl = np.clip(z0, lb, ub)
+        return {
+            "ok": True,
+            "z": z_cl,
+            "curl_norm_before": 0.0,
+            "curl_norm_after": 0.0,
+            "fiedler_lambda2": 0.0,
+            "n_cut_edges": 0,
+            "strata_labels": np.ones(n, dtype=np.int8),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 4),
+        }
+
+    # Assemble weighted Hodge 0-Laplacian L0 = B^T W B + anchor/pin diagonal
+    pinned = (ub - lb) <= 1e-9
+    L0 = np.zeros((n, n), dtype=np.float64)
+    rhs = np.zeros(n, dtype=np.float64)
+    w_anc = max(1e-4, float(anchor_weight))
+    w_clr = max(0.5, float(clear_weight))
+
+    for i in range(n):
+        wi = HODGE_PIN_WEIGHT if pinned[i] else w_anc
+        L0[i, i] += wi
+        rhs[i] += wi * float(z0[i])
+
+    # Grade edges preserve original road slope 1-cochain g_ij = z0[i] - z0[j]
+    for u, v, mdz in g_edges:
+        if not (0 <= u < n and 0 <= v < n) or u == v:
+            continue
+        wg = 1.0 / max(mdz, 0.25)
+        g_uv = float(np.clip(z0[u] - z0[v], -mdz, mdz))
+        L0[u, u] += wg
+        L0[v, v] += wg
+        L0[u, v] -= wg
+        L0[v, u] -= wg
+        rhs[u] += wg * g_uv
+        rhs[v] -= wg * g_uv
+
+    # Clearance edges enforce target 1-cochain g_uv = max(req_sep, z0[u] - z0[v])
+    curl_before = 0.0
+    for u, v, sep in c_edges:
+        if not (0 <= u < n and 0 <= v < n) or u == v:
+            continue
+        cur_sep = float(z0[u] - z0[v])
+        curl_before = max(curl_before, max(0.0, sep - cur_sep))
+        tgt_sep = max(sep, cur_sep)
+        L0[u, u] += w_clr
+        L0[v, v] += w_clr
+        L0[u, v] -= w_clr
+        L0[v, u] -= w_clr
+        rhs[u] += w_clr * tgt_sep
+        rhs[v] -= w_clr * tgt_sep
+
+    try:
+        z_hodge = np.linalg.solve(L0, rhs)
+    except np.linalg.LinAlgError:
+        z_hodge = np.linalg.lstsq(L0, rhs, rcond=None)[0]
+    np.clip(z_hodge, lb, ub, out=z_hodge)
+
+    # Measure curl residual on clearance edges after single-shot Hodge gradient projection
+    def _max_clear_curl(zv: np.ndarray) -> float:
+        m = 0.0
+        for u, v, sep in c_edges:
+            if 0 <= u < n and 0 <= v < n:
+                d = sep - float(zv[u] - zv[v])
+                if d > m:
+                    m = d
+        return m
+
+    curl_after = _max_clear_curl(z_hodge)
+    fiedler_l2 = 0.0
+    strata = np.ones(n, dtype=np.int8)
+    n_cut = 0
+
+    # Fiedler spectral cut on the clearance-affinity graph when cycle curl persists
+    if curl_after > HODGE_CURL_TOL_M and n >= 2:
+        # Build symmetric positive-weight road-cohesion graph (strong along grade edges,
+        # weak across conflicted clearance edges so the Fiedler cut cleanly separates tiers)
+        W_adj = np.zeros((n, n), dtype=np.float64)
+        for u, v, mdz in g_edges:
+            if 0 <= u < n and 0 <= v < n and u != v:
+                w = 2.0 / max(mdz, 0.25)
+                W_adj[u, v] += w
+                W_adj[v, u] += w
+        for u, v, _sep in c_edges:
+            if 0 <= u < n and 0 <= v < n and u != v:
+                W_adj[u, v] += 0.05
+                W_adj[v, u] += 0.05
+        deg = W_adj.sum(axis=1)
+        inv_sqrt = np.where(deg > 1e-12, 1.0 / np.sqrt(np.maximum(deg, 1e-12)), 0.0)
+        L_sym = np.eye(n, dtype=np.float64) - (W_adj * inv_sqrt[:, None]) * inv_sqrt[None, :]
+        L_sym = 0.5 * (L_sym + L_sym.T)
+        evals, evecs = np.linalg.eigh(L_sym)
+        if len(evals) >= 2:
+            # First eigenvector with eigenvalue > 1e-9 (or index 1 on disconnected strata)
+            k_f = 1
+            fiedler_l2 = float(max(0.0, evals[k_f]))
+            v2 = evecs[:, k_f] * inv_sqrt
+            med_v = float(np.median(v2))
+            strata = np.where(v2 >= med_v, np.int8(1), np.int8(-1))
+            # Orient +1 stratum to match higher mean upper endpoints of clearance edges
+            orient_sum = 0.0
+            for u, v, _sep in c_edges:
+                if 0 <= u < n and 0 <= v < n:
+                    orient_sum += float(strata[u] - strata[v])
+            if orient_sum < 0.0:
+                strata = -strata
+            for u, v, _sep in c_edges:
+                if 0 <= u < n and 0 <= v < n and strata[u] != strata[v]:
+                    n_cut += 1
+
+            # Re-solve Hodge potential with strengthened separation on spectral-cut edges
+            if n_cut > 0:
+                L1 = L0.copy()
+                rhs1 = rhs.copy()
+                boost = 3.0 * w_clr
+                for u, v, sep in c_edges:
+                    if 0 <= u < n and 0 <= v < n and strata[u] != strata[v]:
+                        tgt = max(sep, float(z0[u] - z0[v]))
+                        L1[u, u] += boost
+                        L1[v, v] += boost
+                        L1[u, v] -= boost
+                        L1[v, u] -= boost
+                        rhs1[u] += boost * tgt
+                        rhs1[v] -= boost * tgt
+                try:
+                    z_cut = np.linalg.solve(L1, rhs1)
+                except np.linalg.LinAlgError:
+                    z_cut = z_hodge
+                np.clip(z_cut, lb, ub, out=z_cut)
+                c_cut = _max_clear_curl(z_cut)
+                if c_cut < curl_after - 1e-6:
+                    z_hodge = z_cut
+                    curl_after = c_cut
+
+    return {
+        "ok": curl_after <= max(HODGE_CURL_TOL_M, 0.25 * curl_before + 1e-4),
+        "z": z_hodge,
+        "curl_norm_before": round(curl_before, 6),
+        "curl_norm_after": round(curl_after, 6),
+        "fiedler_lambda2": round(fiedler_l2, 6),
+        "n_cut_edges": int(n_cut),
+        "strata_labels": strata,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 4),
     }

@@ -30,8 +30,8 @@ import uuid
 import zipfile
 import zlib
 
-VERSION = "0.7.1"
-MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_7_1"
+VERSION = "0.7.2"
+MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_7_2"
 MARKER_PREFIX = "EARTH_BRIDGE_RAIL_FIXES_"
 TAG = "earthBridgeRailFixes"
 MAX_SOLVER_FAST_VERSION = 305
@@ -103,13 +103,14 @@ V3_FULL_OVERLAY_MODULES = (
     "powerlines", "radars", "railbridges", "railcrossings",
     "railprofile", "rails", "railstationmesh", "railstationprops",
     "railstationsign", "railunderpass", "railways", "railxing",
-    "regionalmarkers", "regionaltraffic", "riverlines", "roadmesh",
-    "roadphones", "roads", "roadsigns", "roadsurf3",
-    "roadsurf3_decks", "runwaygeom", "seatiles", "sebusstops",
+    "regionalmarkers", "regionaltraffic", "riverlines", "roadcorners",
+    "roadlanes", "roadmesh", "roadphones", "roads",
+    "roadsigns", "roadsmooth", "roadsurf3", "roadsurf3_decks",
+    "roundabouts", "runwaygeom", "seatiles", "sebusstops",
     "sesigns", "shelters", "sidewalks", "signplacement",
-    "signstream", "surface", "terrainpatch", "throughsigns",
-    "townentry", "townsigns", "tunnellids", "tunnelrec",
-    "vegetation", "windturbines", "worldprops",
+    "signstream", "streetfront", "surface", "terrainpatch",
+    "throughsigns", "townentry", "townsigns", "tunnellids",
+    "tunnelrec", "vegetation", "windturbines", "worldprops",
 )
 V4_FULL_OVERLAY_MODULES = (
     "airportgrade", "areaprops", "blockworker", "bridgetypes",
@@ -127,13 +128,14 @@ V4_FULL_OVERLAY_MODULES = (
     "powerlines", "radars", "railbridges", "railcrossings",
     "railprofile", "rails", "railstationmesh", "railstationprops",
     "railstationsign", "railunderpass", "railways", "railxing",
-    "regionalmarkers", "regionaltraffic", "riverlines", "roadmesh",
-    "roadphones", "roads", "roadsigns", "roadsurf3",
-    "roadsurf3_decks", "runwaygeom", "seatiles", "sebusstops",
+    "regionalmarkers", "regionaltraffic", "riverlines", "roadcorners",
+    "roadlanes", "roadmesh", "roadphones", "roads",
+    "roadsigns", "roadsmooth", "roadsurf3", "roadsurf3_decks",
+    "roundabouts", "runwaygeom", "seatiles", "sebusstops",
     "sesigns", "shelters", "sidewalks", "signplacement",
-    "signstream", "surface", "terrainpatch", "throughsigns",
-    "townentry", "townsigns", "tunnellids", "vegetation",
-    "windturbines", "worldprops",
+    "signstream", "streetfront", "surface", "terrainpatch",
+    "throughsigns", "townentry", "townsigns", "tunnellids",
+    "vegetation", "windturbines", "worldprops",
 )
 V5_FULL_OVERLAY_MODULES = (
     "airportgrade", "amg_esdf", "areaprops", "blockworker",
@@ -153,11 +155,12 @@ V5_FULL_OVERLAY_MODULES = (
     "radars", "railbridges", "railcrossings", "railprofile",
     "rails", "railstationmesh", "railstationprops", "railstationsign",
     "railunderpass", "railways", "railxing", "regionalmarkers",
-    "regionaltraffic", "riverlines", "roadmesh", "roadphones",
-    "roads", "roadsigns", "roadsmooth", "roadsurf3",
-    "roadsurf3_decks", "runwaygeom", "seatiles", "sebusstops",
-    "sesigns", "shelters", "sidewalks", "signplacement",
-    "signstream", "spectral_cert", "surface", "terrainpatch",
+    "regionaltraffic", "riverlines", "roadcorners", "roadlanes",
+    "roadmesh", "roadphones", "roads", "roadsigns",
+    "roadsmooth", "roadsurf3", "roadsurf3_decks", "roundabouts",
+    "runwaygeom", "seatiles", "sebusstops", "sesigns",
+    "shelters", "sidewalks", "signplacement", "signstream",
+    "spectral_cert", "streetfront", "surface", "terrainpatch",
     "throughsigns", "townentry", "townsigns", "tunnellids",
     "vegetation", "winding_bore", "windturbines", "worldprops",
 )
@@ -810,9 +813,10 @@ def patch_roads_lua_bytes(raw_bytes, fallback_bytes=None):
             "    end\n",
             "update_defer_deck_col",
         )
+    nw_start = "local walkEntryKey\n" if "local walkEntryKey\n" in norm else "function M.nextWalk("
     norm = _patch_lua_section(
         norm,
-        "function M.nextWalk(",
+        nw_start,
         "function M.reset(",
         (
             "if viewAt and viewAt.x and viewAt.y and (e.renderOnly or e.what == 'wire' or not dir) then",
@@ -930,6 +934,22 @@ def unpatch_roads_lua_bytes(raw_bytes):
     norm = norm.replace(
         "        if not isRoad and q.what ~= 'deck' then t.cq = t.cq or {}; t.cq[q.what] = q end\n",
         "        if not isRoad then t.cq = t.cq or {}; t.cq[q.what] = q end\n",
+        1,
+    )
+    norm = norm.replace(
+        "    local deferDeckCol = false\n"
+        "    if t and q.what ~= 'road' and not q.renderOnly and not staged and playerIn(t.colliders[q.what], q.what, t) then\n"
+        "      if t.geo and q.what == 'deck' and not q.colDeferred then\n"
+        "        deferDeckCol = true\n"
+        "      else\n"
+        "        held[#held + 1] = q           -- the car is on it: made once the car is clear (playerIn)\n"
+        "        t = nil\n"
+        "      end\n"
+        "    end\n",
+        "    if t and q.what ~= 'road' and not q.renderOnly and not staged and playerIn(t.colliders[q.what], q.what, t) then\n"
+        "      held[#held + 1] = q           -- the car is on it: made once the car is clear (playerIn)\n"
+        "      t = nil\n"
+        "    end\n",
         1,
     )
     norm = norm.replace(

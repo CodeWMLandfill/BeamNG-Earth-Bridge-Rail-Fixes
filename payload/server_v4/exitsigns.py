@@ -566,7 +566,7 @@ def lettering():
 
 def _text(value):
     glyphs = lettering()['glyphs']
-    replacements = {chr(0x2019): "'", chr(0x2018): "'", chr(0x2013): '-', chr(0x2014): '-', chr(0x2026): '...'}
+    replacements = {'\u2019': "'", '\u2018': "'", '\u2013': '-', '\u2014': '-', '\u2026': '...'}
     return ''.join(c if c in glyphs else replacements.get(c, ''.join(
         p for p in unicodedata.normalize('NFKD', c) if p in glyphs) or '?') for c in str(value))
 

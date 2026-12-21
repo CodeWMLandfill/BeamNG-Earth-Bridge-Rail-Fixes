@@ -80,12 +80,18 @@ def limits(cls):
 def sample(parts, chain, step=STEP_M):
     """The chain's samples: (xy (m, 2), s (m,), part index (m,), bridge (m,) bool, from_end (m,): m to the nearest
     bridge end along it). parts [(key, line, is_bridge, cls)], chain [(index, reversed)]. Pure."""
+    step = max(float(step), 1e-3)
     xs, pi, br = [], [], []
     for i, rev in chain:
         ln = np.asarray(parts[i][1], np.float64)[:, :2]
+        ln = ln[np.isfinite(ln).all(axis=1)]
+        if len(ln) < 2:
+            continue
         if rev:
             ln = ln[::-1]
         s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(ln, axis=0).T))]
+        if not math.isfinite(float(s[-1])):
+            continue
         m = max(2, int(math.ceil(s[-1] / step)) + 1)
         a = np.linspace(0.0, s[-1], m)
         pts = np.stack([dnp.interp(a, s, ln[:, 0]), dnp.interp(a, s, ln[:, 1])], axis=1)
@@ -94,6 +100,9 @@ def sample(parts, chain, step=STEP_M):
         xs.append(pts)
         pi += [i] * len(pts)
         br += [bool(parts[i][2])] * len(pts)
+    if not xs:
+        return (np.zeros((0, 2), np.float64), np.zeros(0, np.float64),
+                np.zeros(0, np.int64), np.zeros(0, bool), np.zeros(0, np.float64))
     xy = np.concatenate(xs)
     s = np.r_[0.0, np.cumsum(dnp.hypot(*np.diff(xy, axis=0).T))]
     pi, br = np.array(pi), np.array(br)
@@ -167,23 +176,38 @@ def branch_ties(xys, brs, tol=COUPLE_M):
     own ground). The tie is geometric only: an abutment sample is not "all bridge" in the three-sample window, so a
     deck of another layer can land here. The caller decides whether the two samples share a height or keep a
     clearance. Pure."""
-    boxes = [(q.min(0) - tol, q.max(0) + tol) for q in xys]
+    boxes = []
+    for q in xys:
+        if len(q) and np.isfinite(q).all():
+            boxes.append((q.min(0) - tol, q.max(0) + tol))
+        elif len(q):
+            fq = q[np.isfinite(q).all(axis=1)]
+            boxes.append((fq.min(0) - tol, fq.max(0) + tol) if len(fq) else None)
+        else:
+            boxes.append(None)
     out = []
     for na, xy in enumerate(xys):
+        if len(xy) < 2:
+            continue
         for ia in (0, len(xy) - 1):
             p = xy[ia]
+            if not np.isfinite(p).all():
+                continue
             best = None
             for nb, q in enumerate(xys):
-                if nb == na or len(q) < 3 or (p < boxes[nb][0]).any() or (p > boxes[nb][1]).any():
+                if nb == na or len(q) < 3 or boxes[nb] is None or (p < boxes[nb][0]).any() or (p > boxes[nb][1]).any():
                     continue
-                if float(np.min(dnp.hypot(*(q[[0, -1]] - p).T))) <= tol:
+                end_d = dnp.hypot(*(q[[0, -1]] - p).T)
+                fin_end = end_d[np.isfinite(end_d)]
+                if len(fin_end) and float(fin_end.min()) <= tol:
                     continue                    # (an end meeting an end: a branch point, coupled as such)
                 d = dnp.hypot(*(q[1:-1] - p).T)
-                j = int(np.argmin(d)) + 1
-                if d[j - 1] > tol or (brs[nb][j - 1] and brs[nb][j] and brs[nb][j + 1]):
+                d_eff = np.where(np.isfinite(d), d, np.inf)
+                j = int(np.argmin(d_eff)) + 1
+                if d_eff[j - 1] > tol or (brs[nb][j - 1] and brs[nb][j] and brs[nb][j + 1]):
                     continue                    # (too far, or on a deck: a road under a bridge is no branch of it)
-                if best is None or d[j - 1] < best[0]:
-                    best = (float(d[j - 1]), nb, j)
+                if best is None or d_eff[j - 1] < best[0]:
+                    best = (float(d_eff[j - 1]), nb, j)
             if best is not None:
                 out.append((na, ia, best[1], best[2]))
     return out
@@ -191,7 +215,8 @@ def branch_ties(xys, brs, tol=COUPLE_M):
 
 def weights(br, from_end, trust=TRUST_M):
     """0 on a bridge, rising (smoothstep) to 1 trust m from a bridge's end on the ground. Pure."""
-    u = np.clip(from_end / trust, 0.0, 1.0)
+    trust_eff = max(float(trust), 1e-9)
+    u = np.clip(np.asarray(from_end, np.float64) / trust_eff, 0.0, 1.0)
     w = u * u * (3.0 - 2.0 * u)
     return np.where(br, 0.0, w)
 

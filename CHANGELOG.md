@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.7.2
+
+### Upstream `v1.11.4-beta` & `v1.11.5-beta.dev.765` Compatibility + Wave 13-24 Archetype Fixes
+- **Upstream `v1.11.4-beta` & `v1.11.5-beta.dev.765` `roads.lua` compatibility (`resources/patch_server.py`):** Updates `nextWalk_viewAt` section detection for the hoisted `local walkEntryKey` layout above `M.nextWalk`, and adds `update_defer_deck_col` unpatch support for byte-exact restore roundtrips.
+- **Wave 13-24 bridge, tunnel, railway & solver fixes (`v3=92 / v4=91 / v5=100` modules):**
+  - *Bridges, Decks & Seams (`roads.py`, `roadmesh.py`):* Adds 2-hop cross-cell dual spec sync, sparse `edge_floors` masking, `<= 6.0 m` coplanar fork-stub dedup, pinched dual-motorway width capping, staggered abutment centerline ground snapping, soffit/underpass headroom floor protection during deck smoothing, arch-preserving kink relaxation, curved `_rp_orig` arc-length projection, and off-road NaN mark fill & abutment lip feathering.
+  - *Underpasses & Grading (`grading.py`):* Extends `sag_extra` soffit carving to `20..30 m` spans, clamps raised-approach apron pokes via `_deck_surface_ceil`, keeps short open-abutment spans unburied under `1.5..4.5 m` ridges, and adds junction-pinned continuous-run steep underpass fallback.
+  - *Tunnels & Solvers (`portals.py`, `amg_esdf.py`, `hermite_twist.py`, `clothoid_ease.py`, `spectral_cert.py`):* Adds centerline-split flat cut-and-cover box roofs, low-tube flare-joint lift caps, low-cover portal lip retraction, `O(m)` Toeplitz biharmonic solver, and Eikonal/Hodge-Helmholtz clearance cuts.
+  - *DEM-Void & Mesh Hardening (`19` server modules):* Hardens `railstationmesh`, `railunderpass`, `railbridges`, `railcrossings`, `railprofile`, `busstationmesh`, `plazas`, `carriageways`, `medians`, `islands`, `riverlines`, `sidewalks`, `fences`, `bridgetypes`, `surface`, `tunnellids`, `roadcorners`, `roundabouts`, `roadlanes`, `roadsmooth`, and `streetfront` against non-finite DEM/geometry edge cases.
+
 ## v0.7.1
 
 ### Upstream `v1.11.3-beta` & `dev.741` Compatibility Hotfix

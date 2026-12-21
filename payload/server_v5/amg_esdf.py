@@ -508,15 +508,17 @@ def _infer_same_fid_bridge_chords(
     *,
     clear_m: float = 7.15,
     min_span_m: float = 5.0,
-    max_span_m: float = 140.0,
+    max_span_m: float = 260.0,
 ) -> list[tuple[np.ndarray, np.ndarray, float, float, tuple[bool, bool], str]]:
-    """Reconstruct bridge deck span chords between same-fid open abutment ends."""
+    """Reconstruct bridge deck span chords between same-fid and collinear cross-fid abutments."""
     by_fid: dict[str, list[int]] = {}
     for pk, orig_i in enumerate(valid_idx):
         if abuts[pk][0] or abuts[pk][1]:
             fid_s = str(plans[orig_i][0])
             by_fid.setdefault(fid_s, []).append(pk)
     chords: list[tuple[np.ndarray, np.ndarray, float, float, tuple[bool, bool], str]] = []
+    matched_out: set[int] = set()
+    matched_in: set[int] = set()
     for fid_s, pks in by_fid.items():
         if len(pks) < 2:
             continue
@@ -556,6 +558,8 @@ def _infer_same_fid_bridge_chords(
             if best is not None:
                 _L, kb, pb, zb = best
                 used_in.add(kb)
+                matched_out.add(ka)
+                matched_in.add(kb)
                 chords.append((
                     np.array([[float(pa[0]), float(pa[1])], [float(pb[0]), float(pb[1])]], np.float64),
                     np.array([za, zb], np.float64),
@@ -563,6 +567,59 @@ def _infer_same_fid_bridge_chords(
                     float(clear_m),
                     (True, True),
                     fid_s,
+                ))
+    # Pair remaining unpaired strictly collinear cross-fid facing abutments (e.g. way-split viaducts)
+    rem_out: list[tuple[int, str, np.ndarray, float, np.ndarray, float]] = []
+    rem_in: list[tuple[int, str, np.ndarray, float, np.ndarray, float]] = []
+    for fid_s, pks in by_fid.items():
+        for pk in pks:
+            if len(xys[pk]) < 2:
+                continue
+            if abuts[pk][1] and pk not in matched_out:
+                p = xys[pk][-1]
+                t = p - xys[pk][-2]
+                nt = float(math.hypot(float(t[0]), float(t[1])))
+                if nt > 1e-6:
+                    rem_out.append((pk, fid_s, p, float(zs[pk][-1]), t / nt, float(hws[pk])))
+            if abuts[pk][0] and pk not in matched_in:
+                p = xys[pk][0]
+                t = p - xys[pk][1]  # outward into gap
+                nt = float(math.hypot(float(t[0]), float(t[1])))
+                if nt > 1e-6:
+                    rem_in.append((pk, fid_s, p, float(zs[pk][0]), t / nt, float(hws[pk])))
+    if rem_out and rem_in:
+        cross_used_in: set[int] = set()
+        for ka, fa, pa, za, ta_u, hwa in rem_out:
+            best_c = None
+            for kb, fb, pb, zb, tb_u, hwb in rem_in:
+                if kb == ka or kb in cross_used_in or fa == fb:
+                    continue
+                if abs(hwa - hwb) > 2.0:
+                    continue
+                ch = pb - pa
+                L = float(math.hypot(float(ch[0]), float(ch[1])))
+                if L < min_span_m or L > max_span_m:
+                    continue
+                if abs(zb - za) > 0.14 * L + 1.5:
+                    continue
+                ch_u = ch / L
+                c1 = float(ta_u[0] * ch_u[0] + ta_u[1] * ch_u[1])
+                c2 = float(-tb_u[0] * ch_u[0] - tb_u[1] * ch_u[1])
+                if c1 >= 0.90 and c2 >= 0.90:
+                    if best_c is None or L < best_c[0]:
+                        best_c = (L, kb, fb, pb, zb, hwb)
+            if best_c is not None:
+                _L, kb, _fb, pb, zb, hwb = best_c
+                cross_used_in.add(kb)
+                matched_out.add(ka)
+                matched_in.add(kb)
+                chords.append((
+                    np.array([[float(pa[0]), float(pa[1])], [float(pb[0]), float(pb[1])]], np.float64),
+                    np.array([za, zb], np.float64),
+                    max(hwa, hwb),
+                    float(clear_m),
+                    (True, True),
+                    fa,
                 ))
     # Propagate parallel unpaired twin-carriageway abutments running alongside an inferred bridge chord
     if chords:
@@ -575,6 +632,8 @@ def _infer_same_fid_bridge_chords(
             for pk in pks:
                 a0, a1 = abuts[pk]
                 if a0 == a1 or len(xys[pk]) < 2:
+                    continue
+                if (a1 and pk in matched_out) or (a0 and pk in matched_in):
                     continue
                 if a1:
                     pu = xys[pk][-1]
@@ -848,6 +907,19 @@ def _resolve_coupled_difference_constraints(
     )
     stats["dc_elapsed_ms"] = float(sol.get("elapsed_ms", 0.0))
     stats["dc_conflicts_resolved"] = float(sol.get("conflicts_resolved", 0))
+    if (not sol.get("feasible") or sol.get("conflicts_resolved", 0) > 0) and len(z_init_sub) <= 128:
+        hodge_edges = [
+            (sub_off[hi_pk] + hi_vi, sub_off[lo_pk] + lo_vi, req_sep)
+            for hi_pk, hi_vi, lo_pk, lo_vi, req_sep in coupled_edges
+        ]
+        h_sol = spectral_cert.solve_hodge_helmholtz_clearance_cut(
+            z_init_sub, hodge_edges,
+            grade_edges=grade_edges, lower_bounds=lb_sub, upper_bounds=ub_sub,
+        )
+        stats["hodge_elapsed_ms"] = float(h_sol.get("elapsed_ms", 0.0))
+        stats["hodge_cut_edges"] = float(h_sol.get("n_cut_edges", 0))
+        if not sol.get("feasible") and h_sol.get("ok"):
+            sol = {"feasible": True, "z": h_sol["z"], "conflicts_resolved": sol.get("conflicts_resolved", 0)}
     if not sol.get("feasible"):
         return 0, 0.0
 
@@ -1142,6 +1214,7 @@ def relax_cell_plans(
         return got
 
     portal_pins: dict[int, list[int]] = {}
+    eik_pks_all: set[int] = set()
 
     # 1. Deck-span clearance constraints (stacked viaducts & overpasses)
     if deck_obstacles:
@@ -1203,9 +1276,20 @@ def relax_cell_plans(
             if inferred:
                 skip_mask = np.zeros(total_v, dtype=bool)
                 for pk_a in range(np_valid):
-                    if abuts[pk_a][0] or abuts[pk_a][1] or tunnels[pk_a]:
-                        skip_mask[plan_offs[pk_a]:plan_offs[pk_a + 1]] = True
+                    p0_a = int(plan_offs[pk_a])
+                    p1_a = int(plan_offs[pk_a + 1])
+                    if tunnels[pk_a]:
+                        skip_mask[p0_a:p1_a] = True
+                    elif abuts[pk_a][0] or abuts[pk_a][1]:
+                        _sl_a, sc_a = _get_s(pk_a)
+                        L_a = float(sc_a[-1]) if len(sc_a) else 0.0
+                        if abuts[pk_a][0]:
+                            skip_mask[p0_a:p1_a] |= sc_a <= 12.0
+                        if abuts[pk_a][1]:
+                            skip_mask[p0_a:p1_a] |= (L_a - sc_a) <= 12.0
+                eik_sources: list[tuple[int, int, float, bool]] = []
                 for dxy_a, dz_a, dhw, dclr, _ab_c, br_fid in inferred:
+                    dclr_eff = max(float(dclr), 7.75) if float(dhw) >= 3.8 else float(dclr)
                     pad_d = float(dhw) + 1.5
                     dx0 = min(float(dxy_a[0, 0]), float(dxy_a[1, 0])) - pad_d
                     dy0 = min(float(dxy_a[0, 1]), float(dxy_a[1, 1])) - pad_d
@@ -1231,13 +1315,18 @@ def relax_cell_plans(
                         (dist <= lim_d)
                         & (s_dk >= 1.5)
                         & ((L_c - s_dk) >= 1.5)
-                        & (sep >= 2.0)
-                        & (sep < float(dclr))
+                        & (sep >= 0.5)
+                        & (sep < dclr_eff)
                     )
                     if not hit_sub.any():
                         continue
                     cand_i = ib[hit_sub]
-                    z_tgt = np.maximum(z_dk[hit_sub] - float(dclr), all_z[cand_i] - 1.20)
+                    sep_sub = sep[hit_sub]
+                    s_dk_sub = s_dk[hit_sub]
+                    z_dk_sub = z_dk[hit_sub]
+                    c_end0 = dxy_a[0]
+                    c_end1 = dxy_a[1]
+                    abut_touch_cache: dict[int, bool] = {}
                     for ci_k, gi in enumerate(cand_i.tolist()):
                         pk_l = int(all_pid[gi])
                         if str(plans[valid_idx[pk_l]][0]) == br_fid:
@@ -1245,7 +1334,12 @@ def relax_cell_plans(
                         loc = gi - int(plan_offs[pk_l])
                         xy_l = xys[pk_l]
                         lv = len(xy_l)
-                        if loc == 0 or loc == lv - 1:
+                        sep_v = float(sep_sub[ci_k])
+                        s_v = float(s_dk_sub[ci_k])
+                        is_end = (loc == 0 or loc == lv - 1)
+                        if is_end:
+                            if sep_v < 2.0:
+                                continue
                             # Protect junction endpoints and tunnel portals; only lower isolated free dead-ends
                             gx_e, gy_e = float(all_x[gi]), float(all_y[gi])
                             other_d2 = (all_x - gx_e) ** 2 + (all_y - gy_e) ** 2
@@ -1256,15 +1350,39 @@ def relax_cell_plans(
                                 for m_xy, _mz, _mr in portal_mouths
                             ):
                                 continue
+                        elif sep_v < 2.0:
+                            # Shallow initial terrain separation: require strict mid-span transverse crossing
+                            # >= 6 m from both bridge abutments and >= 4 m clearance from abutment seats
+                            if s_v < 6.0 or (L_c - s_v) < 6.0:
+                                continue
+                            touched = abut_touch_cache.get(pk_l)
+                            if touched is None:
+                                d2_0 = (xy_l[:, 0] - float(c_end0[0])) ** 2 + (xy_l[:, 1] - float(c_end0[1])) ** 2
+                                d2_1 = (xy_l[:, 0] - float(c_end1[0])) ** 2 + (xy_l[:, 1] - float(c_end1[1])) ** 2
+                                touched = bool((d2_0.min() <= 16.0) or (d2_1.min() <= 16.0))
+                                abut_touch_cache[pk_l] = touched
+                            if touched:
+                                continue
                         p_prev = xy_l[max(0, loc - 1)]
                         p_next = xy_l[min(lv - 1, loc + 1)]
                         dlx = float(p_next[0] - p_prev[0])
                         dly = float(p_next[1] - p_prev[1])
                         dll = math.hypot(dlx, dly)
-                        if dll > 1e-6 and abs((dlx / dll) * tx_c + (dly / dll) * ty_c) > 0.65:
+                        cos_lim = 0.50 if sep_v < 2.0 else 0.72
+                        if dll > 1e-6 and abs((dlx / dll) * tx_c + (dly / dll) * ty_c) > cos_lim:
                             continue
-                        if float(z_tgt[ci_k]) < ub_all[gi]:
-                            ub_all[gi] = float(z_tgt[ci_k])
+                        eik_sources.append((pk_l, loc, float(z_dk_sub[ci_k]) - dclr_eff, is_end))
+                if eik_sources:
+                    eik_ub, eik_st = spectral_cert.propagate_eikonal_clearance_field(
+                        xys, zs, abuts, tunnels, eik_sources, _get_s,
+                        portal_mouths=portal_mouths,
+                    )
+                    stats.update(eik_st)
+                    for (pk_u, loc_u), z_u in eik_ub.items():
+                        gi_u = int(plan_offs[pk_u]) + loc_u
+                        if z_u < ub_all[gi_u]:
+                            ub_all[gi_u] = z_u
+                            eik_pks_all.add(pk_u)
 
     # 2. Plan-vs-plan multi-level stacked crossing constraints (pre-filtered to abutment uppers / tunnel lowers)
     abut_uppers: list[int] = []
@@ -1469,7 +1587,7 @@ def relax_cell_plans(
         p0 = int(plan_offs[pk])
         p1 = int(plan_offs[pk + 1])
         z_a = zs[pk]
-        sl, _sc = _get_s(pk)
+        sl, sc_k = _get_s(pk)
         n_k = p1 - p0
         ub_k = ub_all[p0:p1]
         lb_k = lb_all[p0:p1]
@@ -1482,6 +1600,17 @@ def relax_cell_plans(
             w_k[-1] = AMG_W_PIN
             ub_k[-1] = float(z_a[-1])
             lb_k[-1] = float(z_a[-1])
+        if pk in eik_pks_all and (abuts[pk][0] or abuts[pk][1]):
+            L_pin = float(sc_k[-1]) if len(sc_k) else 0.0
+            pin_col = np.zeros(n_k, dtype=bool)
+            if abuts[pk][0]:
+                pin_col |= sc_k <= 10.0
+            if abuts[pk][1]:
+                pin_col |= (L_pin - sc_k) <= 10.0
+            if pin_col.any():
+                w_k[pin_col] = AMG_W_PIN
+                ub_k[pin_col] = z_a[pin_col]
+                lb_k[pin_col] = z_a[pin_col]
         for pi in portal_pins.get(pk, ()):
             w_k[pi] = AMG_W_PIN
         k_k = AMG_STIFFNESS / np.maximum(sl, 1.0)
@@ -2132,7 +2261,7 @@ def build_deck_obstacles_from_cache(
         (
             _x0, _y0, _x1, _y1, xy, _seg, _slen, s_br, L_br,
             hw_slab, z0, z1, j0, j1, dk_depth, cw_prof, sof_active, _surf_prof, z_rel,
-        ) = entry
+        ) = entry[:19]
         if not sof_active or not z_rel or len(xy) < 2 or L_br <= 1.0:
             continue
         s_a = np.asarray(s_br, np.float64)
