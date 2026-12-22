@@ -2513,12 +2513,14 @@ def _roads_tile(aid, lat, lon, zoom, tx, ty, out_dir, vfs_dir, sidewalks, lift, 
     mesh = roadmeshmod.build(frame, P.chunks, P.elev, P.origin, lift, clip=P.box, follow=True, q=q, drawn=P.drawn,
                              context=P.ctx, ground=P.cover)
     mark("mesh")
+    n_pre_merge = 0 if mesh is None else len(mesh[1])
     if not lift:                    # (detail mode, the road lift over the drawn block: the block draws the squares)
         mesh = _with_plazas(mesh, frame, P.box, P.elev, P.origin, getattr(_s, "surface", None))
     mesh = _with_stations(mesh, frame, P.box, P.elev, P.origin, getattr(_s, "md", None),
                           drawn_fn=lambda xy: roadmeshmod.drawn_ground(frame, P.drawn, xy, q), dem=_s.dem)
     mesh = _with_rail_stations(mesh, frame, P.box, P.elev, P.origin, getattr(_s, "md", None),
                                drawn_fn=lambda xy: roadmeshmod.drawn_ground(frame, P.drawn, xy, q))
+    mesh = _clean_merged_road_marks(mesh, roadmeshmod, n_pre_merge=n_pre_merge)
     mark("plazas")
     out = roadsmod.write_tile(out_dir, vfs_dir, aid, tx, ty, P.chunks, P.walks if sidewalks else None, mesh, P.dmesh,
                               P.bld, P.props, P.wires, P.park, tunnel_mesh=P.tmesh, fuel=P.fuel, rail_mesh=P.rmesh,
@@ -3314,10 +3316,12 @@ def _geo_skin_build(aid, lat, lon, zoom, gx, gy, out_dir, vfs_dir, sidewalks, li
     mesh = roadmeshmod.build(frame, chunks, elev, origin, lift, clip=bbox, follow=True, q=q, drawn=drawn,
                              context=ctx, clip_poly=quad, ground=ground_c)
     mark("mesh")
+    n_pre_merge = 0 if mesh is None else len(mesh[1])
     if not lift:                    # (detail mode, the road lift over the drawn block: the block draws the squares)
         mesh = _with_plazas(mesh, frame, bbox, elev, origin, getattr(_s, "surface", None), quad=quad)
     mesh = _with_rail_stations(mesh, frame, bbox, elev, origin, getattr(_s, "md", None), quad=quad,
                                drawn_fn=lambda xy: roadmeshmod.drawn_ground(frame, drawn, xy, q))
+    mesh = _clean_merged_road_marks(mesh, roadmeshmod, n_pre_merge=n_pre_merge)
     mark("plazas")
     names = geo_names(tile.key, aid)
     data = {"v": roadsmod.VERSION, "key": tile.key, "anchorId": aid, "lift": round(float(lift), 3),
@@ -4229,6 +4233,24 @@ def _us_square_looks(frame):
                 out[k] = (plazas.BRICK, plazas.BRICK_REPEAT_M) if red else plazas.PAVERS
         return out
     return looks
+
+
+def _clean_merged_road_marks(mesh, roadmeshmod, n_pre_merge=None):
+    """Re-run _post_clean_mark_tris when post-build merges (plazas, bus/rail stations) add line markings."""
+    if mesh is None or len(mesh) < 5:
+        return mesh
+    P, T, UV, mats, M = mesh[:5]
+    if not len(T) or M is None or (n_pre_merge is not None and len(T) <= n_pre_merge):
+        return mesh
+    if not any(roadmeshmod._is_audit_line_mat(m) for m in mats):
+        return mesh
+    T_arr = np.asarray(T, np.int64)
+    M_arr = np.asarray(M, np.int64)
+    RI_dummy = np.zeros(len(T_arr), dtype=np.int64)
+    T2, M2, _RI2 = roadmeshmod._post_clean_mark_tris(np.asarray(P, np.float64), T_arr, M_arr, RI_dummy, mats)
+    if len(T2) == len(T_arr):
+        return mesh
+    return (P, T2, UV, mats, M2) + tuple(mesh[5:])
 
 
 def _with_plazas(mesh, frame, box, elev, origin, surface, quad=None):
