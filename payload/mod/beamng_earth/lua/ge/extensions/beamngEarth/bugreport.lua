@@ -6,7 +6,7 @@ local M = {}
 M.LEVEL_ID = 'beamng_earth'
 M.ADDON_ID = 'beamng-earth-bridge-rail-fixes'
 M.SOURCE_MOD = 'bridge-rail-fixes'
-M.ADDON_VERSION = '0.7.5'
+M.ADDON_VERSION = '0.7.6'
 M.DIR = 'beamngEarth/bridge_rail_reports/'
 M.POLL_TIMEOUT_S = 22
 M.FIX_NOTIFY_SETTLE_S = 3.0
@@ -595,6 +595,12 @@ function M.onUpdate()
   end
   if pending then
     local receipt = pending.rel .. 'uploaded.json'
+    if FS and not FS:fileExists(receipt) then
+      local altReceipt = pending.rel:gsub('^beamngEarth/', 'beamngearth/') .. 'uploaded.json'
+      if FS:fileExists(altReceipt) then
+        receipt = altReceipt
+      end
+    end
     if FS and FS:fileExists(receipt) then
       local txt = readFile(receipt)
       local okD, res = pcall(jsonDecode, txt or '')
@@ -609,6 +615,7 @@ function M.onUpdate()
       end
       pending = nil
     elseif t > pending.deadline then
+      showToast('Saved locally (upload timed out -- check connection)', 5)
       pending = nil
     end
   end

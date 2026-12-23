@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import ssl
 import struct
 import sys
 import threading
@@ -35,7 +36,7 @@ ALLOWED_RELEASE_URL_PREFIX = (
 MAX_RELEASE_JSON_BYTES = 65536
 ADDON_ID = "beamng-earth-bridge-rail-fixes"
 SOURCE_MOD = "bridge-rail-fixes"
-ADDON_VERSION = "0.7.5"
+ADDON_VERSION = "0.7.6"
 _BRIDGE_FIXES_STATES = frozenset({"active", "installed_disabled", "not_installed", "unknown"})
 MAX_SHOT_BYTES = int(1.45 * 1024 * 1024)
 ALLOWED_KINDS = ("bridge", "rail", "tunnel", "road", "other")
@@ -50,6 +51,9 @@ BUNDLED_FIXED_REPORTS = {
 _VERSION_RE = re.compile(r"^v?([0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9]+)*)$")
 _FIXED_CHECK_LOCK = threading.Lock()
 _FIXED_CHECKED_KEYS = set()
+_REPORT_SUBDIRS = ("beamngearth", "beamngEarth")
+_TRANSIENT_HTTP_CODES = frozenset({500, 502, 503, 504})
+_RETRY_BACKOFF_S = (0.6, 1.4)
 ALLOWED_KEYS = frozenset({
     "lat", "lon", "kind", "addonId", "sourceMod", "summary", "note",
     "earthVersion", "addonVersion", "bridgeFixesInstalled", "bridgeFixesState", "bridgeFixesVersion",
@@ -464,11 +468,94 @@ def _atomic_write_json(path, data):
     os.replace(tmp, path)
 
 
+def _reports_root_for(user_dir):
+    base = Path(user_dir).resolve()
+    for sub in _REPORT_SUBDIRS:
+        cand = base / sub / "bridge_rail_reports"
+        if cand.is_dir():
+            return cand
+    return base / "beamngEarth" / "bridge_rail_reports"
+
+
+def _ssl_contexts():
+    """Return ordered verified TLS contexts (never CERT_NONE)."""
+    ctxs = []
+    seen = set()
+
+    def _add(ctx, tag):
+        if ctx is not None and tag not in seen:
+            seen.add(tag)
+            ctxs.append(ctx)
+
+    netfetch_ctx = None
+    try:
+        import netfetch
+        win_fn = getattr(netfetch, "windows_ssl_context", None)
+        if callable(win_fn):
+            netfetch_ctx = win_fn()
+            _add(netfetch_ctx, "netfetch_windows")
+    except Exception:
+        pass
+
+    if netfetch_ctx is None and os.name == "nt":
+        try:
+            import truststore
+            _add(truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT), "truststore_nt")
+        except Exception:
+            pass
+
+    try:
+        import certifi
+        _add(ssl.create_default_context(cafile=certifi.where()), "certifi")
+    except Exception:
+        pass
+
+    try:
+        _add(ssl.create_default_context(), "stdlib_default")
+    except Exception:
+        pass
+
+    return ctxs
+
+
+def _default_ssl_context():
+    ctxs = _ssl_contexts()
+    return ctxs[0] if ctxs else ssl.create_default_context()
+
+
+def _is_ssl_error(err):
+    if isinstance(err, ssl.SSLError):
+        return True
+    if isinstance(err, urllib.error.URLError) and isinstance(err.reason, ssl.SSLError):
+        return True
+    msg = str(err).lower()
+    return ("certificate" in msg) or ("ssl:" in msg) or ("tlsv1" in msg)
+
+
+def _is_upstream_auth_error(body):
+    if not isinstance(body, str) or not body:
+        return False
+    try:
+        doc = json.loads(body)
+        if isinstance(doc, dict) and doc.get("upstreamStatus") in (401, 403):
+            return True
+    except (ValueError, TypeError):
+        pass
+    low = body.lower()
+    return '"upstreamstatus":401' in low or '"upstreamstatus": 401' in low or '"upstreamstatus":403' in low or '"upstreamstatus": 403' in low
+
+
 def _resolve_report_dir(user_dir, rel):
     if not user_dir or not isinstance(rel, str):
         return None
     rel_clean = rel.replace("\\", "/").lstrip("/")
-    if ".." in rel_clean.split("/") or not rel_clean.startswith("beamngEarth/"):
+    if ".." in rel_clean.split("/"):
+        return None
+    if rel_clean.startswith("beamngEarth/"):
+        alt_clean = "beamngearth/" + rel_clean[len("beamngEarth/"):]
+    elif rel_clean.startswith("beamngearth/"):
+        alt_clean = "beamngEarth/" + rel_clean[len("beamngearth/"):]
+    else:
         return None
     base = Path(user_dir).resolve()
     target = (base / rel_clean).resolve()
@@ -476,6 +563,14 @@ def _resolve_report_dir(user_dir, rel):
         target.relative_to(base)
     except ValueError:
         return None
+    if not target.exists():
+        alt = (base / alt_clean).resolve()
+        try:
+            alt.relative_to(base)
+            if alt.exists():
+                return alt
+        except ValueError:
+            pass
     return target
 
 
@@ -501,9 +596,24 @@ def upload_report(user_dir, msg, endpoint=DEFAULT_ENDPOINT, timeout_s=20.0, wait
         if shot_path is None and candidate.is_file() and candidate.stat().st_size > 0:
             shot_path = candidate
 
-    payload = build_payload(msg, shot_path=shot_path, options=opts, user_dir=user_dir)
+    try:
+        payload = build_payload(msg, shot_path=shot_path, options=opts, user_dir=user_dir)
+    except Exception as err:
+        result = {"ok": False, "error": redact_paths(str(err))}
+        if report_dir is not None:
+            try:
+                _atomic_write_json(report_dir / "uploaded.json", result)
+            except OSError as io_err:
+                log.warning("bridge_rail_report: failed writing uploaded.json: %s", io_err)
+        log.warning("bridge_rail_report: payload build failed (%s)", result.get("error"))
+        return result
 
-    def _post_json(body_dict):
+    contexts = _ssl_contexts()
+    if not contexts:
+        contexts = [ssl.create_default_context()]
+    ctx_idx = 0
+
+    def _post_json(body_dict, ssl_ctx):
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(body_dict, allow_nan=False).encode("utf-8"),
@@ -513,14 +623,16 @@ def upload_report(user_dir, msg, endpoint=DEFAULT_ENDPOINT, timeout_s=20.0, wait
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_s, context=ssl_ctx) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     cur_payload = dict(payload)
     result = None
-    for _attempt in range(3):
+    compat_attempts = 0
+    net_retries = 0
+    while True:
         try:
-            result = _post_json(cur_payload)
+            result = _post_json(cur_payload, contexts[ctx_idx])
             break
         except urllib.error.HTTPError as err:
             body = err.read().decode("utf-8", errors="replace")[:300]
@@ -528,7 +640,8 @@ def upload_report(user_dir, msg, endpoint=DEFAULT_ENDPOINT, timeout_s=20.0, wait
                 k in cur_payload for k in _OPTIONAL_TELEMETRY_KEYS
             )
             unsupported_kind = cur_payload.get("kind") == "tunnel" and "kind" in body.lower()
-            if err.code == 400 and _attempt < 2 and (unsupported_field or unsupported_kind):
+            if err.code == 400 and compat_attempts < 2 and (unsupported_field or unsupported_kind):
+                compat_attempts += 1
                 nxt = {
                     k: v
                     for k, v in cur_payload.items()
@@ -562,9 +675,29 @@ def upload_report(user_dir, msg, endpoint=DEFAULT_ENDPOINT, timeout_s=20.0, wait
                     nxt["note"] = note
                 cur_payload = nxt
                 continue
+            if (
+                err.code in _TRANSIENT_HTTP_CODES
+                and not _is_upstream_auth_error(body)
+                and net_retries < len(_RETRY_BACKOFF_S)
+            ):
+                time.sleep(_RETRY_BACKOFF_S[net_retries])
+                net_retries += 1
+                continue
             result = {"ok": False, "status": err.code, "error": redact_paths(body or str(err))}
             break
         except Exception as err:
+            if _is_ssl_error(err) and (ctx_idx + 1) < len(contexts):
+                log.debug("bridge_rail_report: TLS context fallback (%s)", err)
+                ctx_idx += 1
+                continue
+            if (
+                isinstance(err, (urllib.error.URLError, TimeoutError, OSError))
+                and not _is_ssl_error(err)
+                and net_retries < len(_RETRY_BACKOFF_S)
+            ):
+                time.sleep(_RETRY_BACKOFF_S[net_retries])
+                net_retries += 1
+                continue
             result = {"ok": False, "error": redact_paths(str(err))}
             break
 
@@ -646,7 +779,7 @@ def fetch_fixed_reports(fixed_url=FIXED_REPORTS_URL, timeout_s=4.0):
             },
             method="GET",
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_s, context=_default_ssl_context()) as resp:
             raw = resp.read(MAX_FIXED_REPORTS_BYTES + 1)
         if len(raw) > MAX_FIXED_REPORTS_BYTES:
             raise ValueError("fixed_reports manifest exceeds size cap")
@@ -662,7 +795,7 @@ def check_fixed_reports(user_dir, fixed_url=FIXED_REPORTS_URL, timeout_s=4.0, op
     if not user_dir:
         return []
     opts = options if options is not None else _read_addon_options()
-    reports_root = Path(user_dir).resolve() / "beamngEarth" / "bridge_rail_reports"
+    reports_root = _reports_root_for(user_dir)
     pending_path = reports_root / "pending_fix_notifications.json"
 
     def _clear_pending():
@@ -803,7 +936,7 @@ def check_addon_update(
     if not user_dir:
         return None
     opts = options if options is not None else _read_addon_options()
-    reports_root = Path(user_dir).resolve() / "beamngEarth" / "bridge_rail_reports"
+    reports_root = _reports_root_for(user_dir)
     pending_path = reports_root / "pending_update_notification.json"
     dismissed_path = reports_root / "dismissed_update.json"
 
@@ -835,7 +968,7 @@ def check_addon_update(
             },
             method="GET",
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_s, context=_default_ssl_context()) as resp:
             raw = resp.read(MAX_RELEASE_JSON_BYTES + 1)
         if len(raw) > MAX_RELEASE_JSON_BYTES:
             raise ValueError("release payload exceeds size cap")
