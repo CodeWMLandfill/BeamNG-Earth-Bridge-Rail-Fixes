@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "20261223T202938Z-b91c699c",
+  "createdAt": "2026-12-23T20:29:38.603Z",
+  "lat": 0,
+  "lon": 0,
+  "kind": "other",
+  "addonId": "beamng-earth-bridge-rail-fixes",
+  "sourceMod": "bridge-rail-fixes",
+  "summary": "Automated post-token-rotation E2E smoke check",
+  "note": "Verifying rotated GITHUB_TOKEN on active route; safe to close.",
+  "addonVersion": "0.7.6",
+  "bridgeFixesInstalled": true,
+  "bridgeFixesState": "active",
+  "bridgeFixesVersion": "0.7.6"
+}
