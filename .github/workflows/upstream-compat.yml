@@ -237,10 +237,21 @@ jobs:
                   _kind, pos, length = toc[mod]
                   code = marshal.loads(zlib.decompress(pyz[pos:pos + length]))
                   assert code is not None
-                  patched_exports[mod] = {
+                  exports = {
                       ins.argval for ins in dis.get_instructions(code)
                       if ins.opname in ('STORE_NAME', 'STORE_GLOBAL')
                   }
+                  if '__getattr__' in exports:
+                      for c in code.co_consts:
+                          if hasattr(c, 'co_code') and getattr(c, 'co_name', None) == '__getattr__':
+                              for gc in c.co_consts:
+                                  if isinstance(gc, str) and gc.isidentifier():
+                                      exports.add(gc)
+                                  elif isinstance(gc, (tuple, frozenset)):
+                                      for gitem in gc:
+                                          if isinstance(gitem, str) and gitem.isidentifier():
+                                              exports.add(gitem)
+                  patched_exports[mod] = exports
 
               replaced_set = set(patched_exports)
               missing_exports = []
