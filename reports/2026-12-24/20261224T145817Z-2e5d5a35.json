@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "20261224T145817Z-2e5d5a35",
+  "createdAt": "2026-12-24T14:58:17.892Z",
+  "lat": 36.631848,
+  "lon": 139.036742,
+  "kind": "bridge",
+  "addonId": "beamng-earth-bridge-rail-fixes",
+  "sourceMod": "bridge-rail-fixes",
+  "summary": "In-game bridge report @ 36.63185, 139.03674",
+  "note": "Captured with Ctrl+Shift+B silent 1-hotkey reporter. [loading_incomplete: roads_pending]",
+  "earthVersion": "1.11.6-beta",
+  "addonVersion": "0.7.6",
+  "bridgeFixesInstalled": true,
+  "bridgeFixesState": "active",
+  "bridgeFixesVersion": "0.7.6",
+  "headingDeg": 25.59,
+  "altM": 315.3,
+  "speedMs": 0,
+  "camera": {
+    "forward": [
+      -0.30605611787887,
+      -0.94426517434087,
+      -0.12121441018264
+    ],
+    "pos": [
+      609.122894388,
+      215.10043350491,
+      315.4037871812
+    ]
+  },
+  "nearest": {
+    "loading": {
+      "reason": "roads_pending",
+      "roadsDone": 31,
+      "roadsWant": 33
+    }
+  },
+  "loading_incomplete": true,
+  "loading_reason": "roads_pending",
+  "screenshotPath": "screenshots/2026-12-24/20261224T145817Z-2e5d5a35.jpg"
+}
