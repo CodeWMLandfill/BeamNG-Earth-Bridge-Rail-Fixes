@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "id": "20261224T111623Z-66abb750",
+  "createdAt": "2026-12-24T11:16:23.347Z",
+  "lat": 40.008823,
+  "lon": -75.169254,
+  "kind": "bridge",
+  "addonId": "beamng-earth-bridge-rail-fixes",
+  "sourceMod": "bridge-rail-fixes",
+  "summary": "In-game bridge report @ 40.00882, -75.16925",
+  "note": "Captured with Ctrl+Shift+B silent 1-hotkey reporter.",
+  "earthVersion": "1.11.6-beta",
+  "addonVersion": "0.7.6",
+  "bridgeFixesInstalled": true,
+  "bridgeFixesState": "active",
+  "bridgeFixesVersion": "0.7.6",
+  "headingDeg": 239.2,
+  "altM": 36.83,
+  "speedMs": 0,
+  "camera": {
+    "forward": [
+      0.30585395815691,
+      0.66725564295275,
+      -0.67913420119109
+    ],
+    "pos": [
+      -5074.8563879398,
+      -3480.5086981557,
+      46.904947175068
+    ]
+  },
+  "nearest": {
+    "experimentalFlags": [
+      "roadSigns",
+      "expNlRoadSigns",
+      "expSurfaceOverlay",
+      "expEuScenery",
+      "expDropRails",
+      "expPriorityStops",
+      "expWearStrips",
+      "expCliffWalls",
+      "expWinter",
+      "expWetRoads",
+      "expPuddlesV2",
+      "expLeafCycle",
+      "expLocalSnow",
+      "expLocalRoadState"
+    ]
+  },
+  "experimentalFlags": [
+    "roadSigns",
+    "expNlRoadSigns",
+    "expSurfaceOverlay",
+    "expEuScenery",
+    "expDropRails",
+    "expPriorityStops",
+    "expWearStrips",
+    "expCliffWalls",
+    "expWinter",
+    "expWetRoads",
+    "expPuddlesV2",
+    "expLeafCycle",
+    "expLocalSnow",
+    "expLocalRoadState"
+  ],
+  "screenshotPath": "screenshots/2026-12-24/20261224T111623Z-66abb750.jpg"
+}
