@@ -1595,9 +1595,24 @@ def _pack_deck_segs(decks):
             AB, np.maximum((AB * AB).sum(1), 1e-12))
 
 
-def _clear_of_decks(beams, P, other_decks=(), road_lines=(), ground_fn=None):
-    """The members [(p, q, w, h, ...)] that keep CLEAR_HEADROOM_M over every deck of P, sibling/crossing other_decks,
-    and ground road_lines they pass over. Members beside the roadways or under them stay. Pure."""
+_BRF_BRIDGE = None
+_BRF_BRIDGE_LOADED = False
+
+
+def _get_brf_bridge():
+    global _BRF_BRIDGE, _BRF_BRIDGE_LOADED
+    if not _BRF_BRIDGE_LOADED:
+        _BRF_BRIDGE_LOADED = True
+        try:
+            import brf_bridge as _bb
+            _BRF_BRIDGE = _bb
+        except Exception:
+            _BRF_BRIDGE = None
+    return _BRF_BRIDGE
+
+
+def _clear_of_decks_py(beams, P, other_decks=(), road_lines=(), ground_fn=None):
+    """Pure-Python/NumPy reference for _clear_of_decks."""
     if not beams:
         return beams
     own = _pack_deck_segs(P)
@@ -1676,4 +1691,111 @@ def _clear_of_decks(beams, P, other_decks=(), road_lines=(), ground_fn=None):
                             blocked = True
         if not blocked:
             out.append(b)
+    return out
+
+
+def _as_contig_pack(pack):
+    if pack is None:
+        return None
+    A, B, ZA, ZB, HW, AB, L2 = pack
+    if not len(ZA):
+        return None
+    return (
+        np.ascontiguousarray(A, np.float64),
+        np.ascontiguousarray(B, np.float64),
+        np.ascontiguousarray(ZA, np.float64),
+        np.ascontiguousarray(ZB, np.float64),
+        np.ascontiguousarray(HW, np.float64),
+        np.ascontiguousarray(AB, np.float64),
+        np.ascontiguousarray(L2, np.float64),
+    )
+
+
+def _clear_of_decks(beams, P, other_decks=(), road_lines=(), ground_fn=None):
+    """The members [(p, q, w, h, ...)] that keep CLEAR_HEADROOM_M over every deck of P, sibling/crossing other_decks,
+    and ground road_lines they pass over. Members beside the roadways or under them stay. Pure."""
+    if not beams:
+        return beams
+    _bb = _get_brf_bridge()
+    _rust = _bb.brf_fast if (_bb is not None and _bb.HAS_RUST and _bb.MODE != "off") else None
+    if _rust is None or not hasattr(_rust, "beams_blocked_by_decks"):
+        return _clear_of_decks_py(beams, P, other_decks=other_decks, road_lines=road_lines, ground_fn=ground_fn)
+
+    own = _pack_deck_segs(P)
+    oth = _pack_deck_segs([(np.asarray(xy, np.float64)[:, :2], np.asarray(z, np.float64), float(w))
+                           for xy, z, w in other_decks]) if other_decks else None
+    has_roads = bool(road_lines) and ground_fn is not None
+    r_cache = None
+    if not callable(road_lines) and has_roads:
+        rsegs = []
+        for item in road_lines:
+            ln, hw = _as_road(item)
+            ln = np.asarray(ln, np.float64)
+            if ln.ndim == 2 and len(ln) >= 2:
+                rsegs.append((ln[:-1, :2], ln[1:, :2], float(hw) if hw is not None else ROAD_GAP_M))
+        if rsegs:
+            RA = np.ascontiguousarray(np.concatenate([a for a, _, _ in rsegs]), np.float64)
+            RB = np.ascontiguousarray(np.concatenate([b for _, b, _ in rsegs]), np.float64)
+            RAB = np.ascontiguousarray(RB - RA, np.float64)
+            RL2 = np.ascontiguousarray(np.maximum((RAB * RAB).sum(1), 1e-12), np.float64)
+            RHW = np.ascontiguousarray(np.concatenate([np.full(len(a), hw) for a, _, hw in rsegs]), np.float64)
+            r_cache = (RA, RB, RAB, RL2, RHW)
+    if own is None and oth is None and not has_roads:
+        return beams
+
+    step = min(HEADROOM_STEP_M, 1.0)
+    bp = np.ascontiguousarray([b[0] for b in beams], np.float64)
+    bq = np.ascontiguousarray([b[1] for b in beams], np.float64)
+    bw = np.ascontiguousarray([float(b[2]) if len(b) > 2 else 0.0 for b in beams], np.float64)
+    bh = np.ascontiguousarray([float(b[3]) if len(b) > 3 else 0.0 for b in beams], np.float64)
+    own_c = _as_contig_pack(own)
+    oth_c = _as_contig_pack(oth)
+    blocked = _rust.beams_blocked_by_decks(
+        bp, bq, bw, bh, float(step), float(CLEAR_HEADROOM_M), own_c, oth_c,
+    )
+    out = []
+    keep_idx = []
+    for k, b in enumerate(beams):
+        if blocked[k]:
+            continue
+        is_blk = False
+        if has_roads:
+            p, q = bp[k], bq[k]
+            n = max(int(dnp.norm(q - p) / step), 1) + 1
+            pts = np.ascontiguousarray(p[None] + (q - p)[None] * np.linspace(0.0, 1.0, n)[:, None], np.float64)
+            rp = r_cache
+            if callable(road_lines):
+                rsegs = []
+                for item in road_lines(pts[:, :2]) or ():
+                    ln, hw = _as_road(item)
+                    ln = np.asarray(ln, np.float64)
+                    if ln.ndim == 2 and len(ln) >= 2:
+                        rsegs.append((ln[:-1, :2], ln[1:, :2], float(hw) if hw is not None else ROAD_GAP_M))
+                if rsegs:
+                    RA = np.ascontiguousarray(np.concatenate([a for a, _, _ in rsegs]), np.float64)
+                    RB = np.ascontiguousarray(np.concatenate([b_ for _, b_, _ in rsegs]), np.float64)
+                    RAB = np.ascontiguousarray(RB - RA, np.float64)
+                    RL2 = np.ascontiguousarray(np.maximum((RAB * RAB).sum(1), 1e-12), np.float64)
+                    RHW = np.ascontiguousarray(np.concatenate([np.full(len(a), hw) for a, _, hw in rsegs]), np.float64)
+                    rp = (RA, RB, RAB, RL2, RHW)
+                else:
+                    rp = None
+            if rp is not None:
+                RA, RB, RAB, RL2, RHW = rp
+                in_r = _rust.beam_road_in_mask(pts, RA, RB, RAB, RL2, RHW, float(max(0.0, bw[k] / 2.0 - 0.1)))
+                if in_r.any():
+                    gz = np.asarray(ground_fn(pts[:, :2]), np.float64)
+                    dz = pts[:, 2] - gz
+                    bh_h = bh[k] / 2.0
+                    if (in_r & (dz + bh_h > 0.15) & (dz - bh_h < CLEAR_HEADROOM_M)).any():
+                        is_blk = True
+        if not is_blk:
+            out.append(b)
+            keep_idx.append(k)
+    if _bb.MODE == "verify":
+        py_out = _clear_of_decks_py(beams, P, other_decks=other_decks, road_lines=road_lines, ground_fn=ground_fn)
+        py_idx = [k for k, b in enumerate(beams) if any(b is pb for pb in py_out)]
+        if keep_idx != py_idx:
+            raise AssertionError(f"brf_fast _clear_of_decks diverged: rust={keep_idx} py={py_idx}")
+        return py_out
     return out

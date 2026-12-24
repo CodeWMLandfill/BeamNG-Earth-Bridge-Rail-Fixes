@@ -30,8 +30,8 @@ import uuid
 import zipfile
 import zlib
 
-VERSION = "0.7.6"
-MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_7_6"
+VERSION = "0.8.0"
+MARKER = "EARTH_BRIDGE_RAIL_FIXES_0_8_0"
 MARKER_PREFIX = "EARTH_BRIDGE_RAIL_FIXES_"
 TAG = "earthBridgeRailFixes"
 MAX_SOLVER_FAST_VERSION = 305
@@ -139,7 +139,8 @@ V4_FULL_OVERLAY_MODULES = (
 )
 V5_FULL_OVERLAY_MODULES = (
     "airportgrade", "amg_esdf", "areaprops", "blockworker",
-    "bridgetypes", "bsp_prism_gate", "buildings", "busfurniture",
+    "brf_bridge", "brf_fast_bin", "bridgetypes", "bsp_prism_gate",
+    "buildings", "busfurniture",
     "busstationmesh", "busstationpark", "busstationsign", "busyard",
     "cablebarriers", "carriageways", "catenary", "cdae",
     "cdae_invariants", "citysigns", "clothoid_ease", "delineators",
@@ -166,6 +167,8 @@ V5_FULL_OVERLAY_MODULES = (
 )
 V5_ADDED_OVERLAY_MODULES = frozenset((
     "amg_esdf",
+    "brf_bridge",
+    "brf_fast_bin",
     "bsp_prism_gate",
     "cdae_invariants",
     "clothoid_ease",

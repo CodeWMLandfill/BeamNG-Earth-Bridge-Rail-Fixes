@@ -3320,11 +3320,24 @@ def _deck_seg_bvh(seg_bvhs, d_idx, xy):
     return bvh
 
 
-def _proj_polyline_bvh(ec, nc, ax, ay, dx, dy, l2, seg_bvh, max_dist, cell_m=32.0):
-    """Project (ec, nc) onto polyline segments using segment BVH + spatial tiles when work > 16384.
+_BRF_BRIDGE = None
+_BRF_BRIDGE_LOADED = False
 
-    Guaranteed exact for all points with true closest distance <= max_dist; culled tiles return dist=inf.
-    """
+
+def _get_brf_bridge():
+    global _BRF_BRIDGE, _BRF_BRIDGE_LOADED
+    if not _BRF_BRIDGE_LOADED:
+        _BRF_BRIDGE_LOADED = True
+        try:
+            import brf_bridge as _bb
+            _BRF_BRIDGE = _bb
+        except Exception:
+            _BRF_BRIDGE = None
+    return _BRF_BRIDGE
+
+
+def _proj_polyline_bvh_py(ec, nc, ax, ay, dx, dy, l2, seg_bvh, max_dist, cell_m=32.0):
+    """Pure-Python/NumPy reference for _proj_polyline_bvh."""
     n_c = len(ec)
     n_s = len(ax)
     if seg_bvh is None or n_s < 8 or (n_c * n_s) <= 16384:
@@ -3382,6 +3395,50 @@ def _proj_polyline_bvh(ec, nc, ax, ay, dx, dy, l2, seg_bvh, max_dist, cell_m=32.
         t_out[ti] = t[rt, jl]
         traw_out[ti] = t_raw[rt, jl]
     return bj_out, dist_out, t_out, traw_out
+
+
+def _proj_polyline_bvh(ec, nc, ax, ay, dx, dy, l2, seg_bvh, max_dist, cell_m=32.0):
+    """Project (ec, nc) onto polyline segments using Rust brf_fast or segment BVH + spatial tiles.
+
+    Guaranteed exact for all points with true closest distance <= max_dist; culled tiles return dist=inf.
+    """
+    _bb = _get_brf_bridge()
+    _rust = _bb.brf_fast if (_bb is not None and _bb.HAS_RUST and _bb.MODE != "off") else None
+    if _rust is not None and len(ec) and len(ax):
+        if _bb.MODE == "verify":
+            bj_py, d_py, t_py, tr_py = _proj_polyline_bvh_py(ec, nc, ax, ay, dx, dy, l2, seg_bvh, max_dist, cell_m)
+            bj_rs, d_rs, t_rs, tr_rs = _rust.proj_polyline_exact(
+                np.ascontiguousarray(ec, dtype=np.float64),
+                np.ascontiguousarray(nc, dtype=np.float64),
+                np.ascontiguousarray(ax, dtype=np.float64),
+                np.ascontiguousarray(ay, dtype=np.float64),
+                np.ascontiguousarray(dx, dtype=np.float64),
+                np.ascontiguousarray(dy, dtype=np.float64),
+                np.ascontiguousarray(l2, dtype=np.float64),
+                float(max_dist),
+            )
+            near = np.isfinite(d_py) & (d_py <= float(max_dist))
+            if near.any():
+                if not np.array_equal(bj_py[near], bj_rs[near]):
+                    raise AssertionError("brf_fast proj_polyline_exact bj diverged from Python")
+                if not np.allclose(d_py[near], d_rs[near], rtol=0.0, atol=1e-11):
+                    raise AssertionError("brf_fast proj_polyline_exact dist diverged from Python")
+                if not np.allclose(t_py[near], t_rs[near], rtol=0.0, atol=1e-11):
+                    raise AssertionError("brf_fast proj_polyline_exact t diverged from Python")
+                if not np.allclose(tr_py[near], tr_rs[near], rtol=0.0, atol=1e-11):
+                    raise AssertionError("brf_fast proj_polyline_exact t_raw diverged from Python")
+            return bj_py, d_py, t_py, tr_py
+        return _rust.proj_polyline_exact(
+            np.ascontiguousarray(ec, dtype=np.float64),
+            np.ascontiguousarray(nc, dtype=np.float64),
+            np.ascontiguousarray(ax, dtype=np.float64),
+            np.ascontiguousarray(ay, dtype=np.float64),
+            np.ascontiguousarray(dx, dtype=np.float64),
+            np.ascontiguousarray(dy, dtype=np.float64),
+            np.ascontiguousarray(l2, dtype=np.float64),
+            float(max_dist),
+        )
+    return _proj_polyline_bvh_py(ec, nc, ax, ay, dx, dy, l2, seg_bvh, max_dist, cell_m)
 
 
 def _replan(p, xy, z, abut=None, cut=False, half=None):
@@ -17720,10 +17777,15 @@ class _Planner:
                 pz_g = np.asarray(p.z, np.float64) if len(getattr(p, "z", ())) == len(pxy) else None
                 ab_raw = getattr(p, "abut", (False, False))
                 p_ab = (bool(ab_raw[0]), bool(ab_raw[1])) if len(ab_raw) >= 2 else (False, False)
-                cached_g = (len(pxy), ph, pxy[:-1], pseg, pl2, pu, ph * ph, pxy[0], pxy[-1],
+                cached_g = (len(pxy), ph,
+                            np.ascontiguousarray(pxy[:-1], np.float64),
+                            np.ascontiguousarray(pseg, np.float64),
+                            np.ascontiguousarray(pl2, np.float64),
+                            np.ascontiguousarray(pu, np.float64),
+                            ph * ph, pxy[0], pxy[-1],
                             p_ab,
-                            pz_g[:-1] if pz_g is not None else None,
-                            np.diff(pz_g) if pz_g is not None else None)
+                            np.ascontiguousarray(pz_g[:-1], np.float64) if pz_g is not None else None,
+                            np.ascontiguousarray(np.diff(pz_g), np.float64) if pz_g is not None else None)
                 if len(sof_geom) > 8192:
                     sof_geom.clear()
                 sof_geom[gk_p] = cached_g
@@ -17782,6 +17844,14 @@ class _Planner:
                 best_d2 = np.full(len(hi_s), np.inf, np.float64)
                 best_dot = np.ones(len(hi_s), np.float64)
                 best_pz = np.full(len(hi_s), np.nan, np.float64)
+                _bb_sof = _get_brf_bridge()
+                _rs_sof = _bb_sof.brf_fast if (_bb_sof is not None and _bb_sof.HAS_RUST and _bb_sof.MODE != "off") else None
+                _use_rs_gp = _rs_sof is not None and hasattr(_rs_sof, "soffit_gplan_update")
+                if _use_rs_gp:
+                    ex_sc = np.ascontiguousarray(ex_s, np.float64)
+                    ny_sc = np.ascontiguousarray(ny_s, np.float64)
+                    dux_c = np.ascontiguousarray(dux, np.float64)
+                    duy_c = np.ascontiguousarray(duy, np.float64)
                 for gbx0, gby0, gbx1, gby1, pax, pseg, pl2, pu, ph2, ep0, ep1, p_ab, pz0_g, pdz_g in gplans:
                     if gbx1 < ds_x0 or gbx0 > ds_x1 or gby1 < ds_y0 or gby0 > ds_y1:
                         continue
@@ -17807,6 +17877,21 @@ class _Planner:
                         es = s_br[ej] + tep[ei, ej] * slen[ej]
                         if bool(((edp <= hw_slab + 1.0) & (np.minimum(es, L_br - es) >= abut_cut_start)).any()):
                             continue
+                    if _use_rs_gp:
+                        if _bb_sof.MODE == "verify":
+                            d2_r = best_d2.copy()
+                            dot_r = best_dot.copy()
+                            pz_r = best_pz.copy()
+                            _rs_sof.soffit_gplan_update(
+                                ex_sc, ny_sc, dux_c, duy_c, d2_r, dot_r, pz_r,
+                                pax, pseg, pl2, pu, float(ph2), pz0_g, pdz_g, float(lift),
+                            )
+                        else:
+                            _rs_sof.soffit_gplan_update(
+                                ex_sc, ny_sc, dux_c, duy_c, best_d2, best_dot, best_pz,
+                                pax, pseg, pl2, pu, float(ph2), pz0_g, pdz_g, float(lift),
+                            )
+                            continue
                     tp = np.clip(((ex_s[:, None] - pax[None, :, 0]) * pseg[None, :, 0]
                                   + (ny_s[:, None] - pax[None, :, 1]) * pseg[None, :, 1]) / pl2[None, :], 0.0, 1.0)
                     pd2 = dnp.sq(ex_s[:, None] - (pax[None, :, 0] + tp * pseg[None, :, 0])) + \
@@ -17821,6 +17906,11 @@ class _Planner:
                             tk_r = np.flatnonzero(take)
                             tk_c = pj[tk_r]
                             best_pz[tk_r] = pz0_g[tk_c] + tp[tk_r, tk_c] * pdz_g[tk_c] + float(lift)
+                    if _use_rs_gp and _bb_sof.MODE == "verify":
+                        if not (np.allclose(best_d2, d2_r, rtol=0.0, atol=1e-11, equal_nan=True)
+                                and np.allclose(best_dot, dot_r, rtol=0.0, atol=1e-11, equal_nan=True)
+                                and np.allclose(best_pz, pz_r, rtol=0.0, atol=1e-11, equal_nan=True)):
+                            raise AssertionError("brf_fast soffit_gplan_update diverged from Python")
             s_s = s_proj[past]
             d0_p = d0[past]
             d1_p = d1[past]
@@ -17854,9 +17944,28 @@ class _Planner:
                 fx0, fx1 = float(ex_f.min()), float(ex_f.max())
                 fy0, fy1 = float(ny_f.min()), float(ny_f.max())
                 shield_ab = np.zeros(len(hi_s), dtype=bool)
+                _bb_ab = _get_brf_bridge()
+                _rs_ab = _bb_ab.brf_fast if (_bb_ab is not None and _bb_ab.HAS_RUST and _bb_ab.MODE != "off") else None
+                _use_rs_ab = _rs_ab is not None and hasattr(_rs_ab, "soffit_shield_ab_update")
+                if _use_rs_ab:
+                    ex_fc = np.ascontiguousarray(ex_f, np.float64)
+                    ny_fc = np.ascontiguousarray(ny_f, np.float64)
+                    z_sof_c = np.ascontiguousarray(z_sof, np.float64)
                 for abx0, aby0, abx1, aby1, pax, pseg, pl2, pz0, pdz, ph2_a, ab_pts in same_ab_plans:
                     if abx1 < fx0 or abx0 > fx1 or aby1 < fy0 or aby0 > fy1:
                         continue
+                    if _use_rs_ab:
+                        ab_arr = np.ascontiguousarray(ab_pts, np.float64)
+                        if _bb_ab.MODE == "verify":
+                            sh_r = shield_ab.copy()
+                            _rs_ab.soffit_shield_ab_update(
+                                sh_r, ex_fc, ny_fc, z_sof_c, pax, pseg, pl2, pz0, pdz, float(ph2_a), ab_arr,
+                            )
+                        else:
+                            _rs_ab.soffit_shield_ab_update(
+                                shield_ab, ex_fc, ny_fc, z_sof_c, pax, pseg, pl2, pz0, pdz, float(ph2_a), ab_arr,
+                            )
+                            continue
                     tp = np.clip(((ex_f[:, None] - pax[None, :, 0]) * pseg[None, :, 0]
                                   + (ny_f[:, None] - pax[None, :, 1]) * pseg[None, :, 1]) / pl2[None, :], 0.0, 1.0)
                     pd2 = dnp.sq(ex_f[:, None] - (pax[None, :, 0] + tp * pseg[None, :, 0])) + \
@@ -17865,6 +17974,8 @@ class _Planner:
                     ri_a = np.arange(len(hi_s))
                     on_ap = pd2[ri_a, pj] <= ph2_a
                     if not on_ap.any():
+                        if _use_rs_ab and _bb_ab.MODE == "verify" and not np.array_equal(shield_ab, sh_r):
+                            raise AssertionError("brf_fast soffit_shield_ab_update diverged from Python")
                         continue
                     zp_q = pz0[pj] + tp[ri_a, pj] * pdz[pj]
                     same_lvl = np.zeros(len(hi_s), dtype=bool)
@@ -17872,6 +17983,8 @@ class _Planner:
                         de2 = dnp.sq(ex_f - ax_e) + dnp.sq(ny_f - ay_e)
                         same_lvl |= (de2 <= 2.5 * 2.5) & (az_e > z_sof + 0.15)
                     shield_ab |= on_ap & same_lvl & (zp_q > z_sof + 0.15)
+                    if _use_rs_ab and _bb_ab.MODE == "verify" and not np.array_equal(shield_ab, sh_r):
+                        raise AssertionError("brf_fast soffit_shield_ab_update diverged from Python")
                 if shield_ab.all():
                     continue
                 hi_s = hi_s[~shield_ab]
@@ -23916,9 +24029,7 @@ def _on_plans_pack(plans, core, all_end_caps):
     return pack
 
 
-def _apply_on_plans_caps(mask, ee, nn, emin, emax, nmin, nmax, hits, n_sub, cap_mat, cap_pid_arr):
-    if cap_mat is None:
-        return
+def _apply_on_plans_caps_py(mask, ee, nn, emin, emax, nmin, nmax, hits, n_sub, cap_mat, cap_pid_arr):
     in_p = np.zeros(n_sub, bool)
     in_p[hits] = True
     hw_c = cap_mat[:, 5]
@@ -23955,6 +24066,43 @@ def _apply_on_plans_caps(mask, ee, nn, emin, emax, nmin, nmax, hits, n_sub, cap_
         hit_p = ((par_c >= -0.05) & (par_c <= sub_cb[None, :, 4]) & (perp_c <= sub_cb[None, :, 5])).any(axis=1)
         if hit_p.any():
             mask[p_in[hit_p]] = True
+
+
+def _apply_on_plans_caps(mask, ee, nn, emin, emax, nmin, nmax, hits, n_sub, cap_mat, cap_pid_arr):
+    if cap_mat is None:
+        return
+    _bb = _get_brf_bridge()
+    _rust = _bb.brf_fast if (_bb is not None and _bb.HAS_RUST and _bb.MODE != "off") else None
+    if _rust is not None and len(ee) and len(hits):
+        ee_f = np.ascontiguousarray(ee, dtype=np.float64)
+        nn_f = np.ascontiguousarray(nn, dtype=np.float64)
+        hits_i = np.ascontiguousarray(hits, dtype=np.int64)
+        pid_i = np.ascontiguousarray(cap_pid_arr, dtype=np.int64)
+        cm_f = np.ascontiguousarray(cap_mat, dtype=np.float64)
+        if _bb.MODE != "verify":
+            if mask.dtype == np.bool_ and mask.flags.c_contiguous and mask.flags.writeable:
+                _rust.apply_on_plans_caps(
+                    mask, ee_f, nn_f, float(emin), float(emax), float(nmin), float(nmax),
+                    hits_i, int(n_sub), cm_f, pid_i,
+                )
+            else:
+                m_tmp = np.ascontiguousarray(mask, dtype=np.bool_)
+                _rust.apply_on_plans_caps(
+                    m_tmp, ee_f, nn_f, float(emin), float(emax), float(nmin), float(nmax),
+                    hits_i, int(n_sub), cm_f, pid_i,
+                )
+                mask |= m_tmp
+            return
+        m_rust = np.array(mask, dtype=np.bool_, copy=True, order="C")
+        _rust.apply_on_plans_caps(
+            m_rust, ee_f, nn_f, float(emin), float(emax), float(nmin), float(nmax),
+            hits_i, int(n_sub), cm_f, pid_i,
+        )
+        _apply_on_plans_caps_py(mask, ee, nn, emin, emax, nmin, nmax, hits, n_sub, cap_mat, cap_pid_arr)
+        if not np.array_equal(mask, m_rust):
+            raise AssertionError("brf_fast apply_on_plans_caps diverged from Python")
+        return
+    _apply_on_plans_caps_py(mask, ee, nn, emin, emax, nmin, nmax, hits, n_sub, cap_mat, cap_pid_arr)
 
 
 def _on_plans_fast(e, n, plans, core):
@@ -24179,6 +24327,38 @@ def _guard_burial_apply_packed(e, n, out, entries_all, hit_p, lift_f, new_ceil, 
         seg_idx = np.flatnonzero((sx1 >= qx0) & (sx0 <= qx1) & (sy1 >= qy0) & (sy0 <= qy1))
         if not len(seg_idx):
             continue
+        _bb_gb = _get_brf_bridge()
+        _rs_gb = _bb_gb.brf_fast if (_bb_gb is not None and _bb_gb.HAS_RUST and _bb_gb.MODE != "off") else None
+        _use_rs_gb = _rs_gb is not None and hasattr(_rs_gb, "guard_burial_project_plan")
+        if _use_rs_gb and _bb_gb.MODE == "on":
+            ih_all, dh_all, zh_all, own_all = _rs_gb.guard_burial_project_plan(
+                np.ascontiguousarray(e, dtype=np.float64),
+                np.ascontiguousarray(n, dtype=np.float64),
+                np.ascontiguousarray(sub, dtype=np.int64),
+                np.ascontiguousarray(seg_idx, dtype=np.int64),
+                np.ascontiguousarray(pxy[:, :2], dtype=np.float64),
+                np.ascontiguousarray(pz, dtype=np.float64),
+                np.ascontiguousarray(pa, dtype=np.float64),
+                np.ascontiguousarray(pab, dtype=np.float64),
+                np.ascontiguousarray(pl2, dtype=np.float64),
+                float(rh),
+                float(reach_out),
+                float(lift_f),
+                float(own_pad),
+                bool(a0),
+                bool(a1),
+            )
+            if len(ih_all):
+                if new_ceil:
+                    if is_active:
+                        _update_owner_ceilings(max_active_owner_z, ih_all, zh_all, own_all)
+                    elif own_all.any():
+                        has_dem_owner = True
+                    _update_owner_ceilings(max_owner_z, ih_all, zh_all, own_all)
+                else:
+                    _update_owner_ceilings(max_owner_z, max_active_owner_z, ih_all, zh_all, own_all, is_active)
+                per_plan.append((ih_all, dh_all, zh_all, rh, reach_full, reach_out, has_bank, is_active))
+            continue
         use_all_segs = len(seg_idx) == len(pa)
         pa_c = pa if use_all_segs else pa[seg_idx]
         pab_c = pab if use_all_segs else pab[seg_idx]
@@ -24227,6 +24407,36 @@ def _guard_burial_apply_packed(e, n, out, entries_all, hit_p, lift_f, new_ceil, 
             if not new_ceil:
                 _update_owner_ceilings(max_owner_z, max_active_owner_z, ih, zh, own, is_active)
             chunks.append((ih, dh, zh, own))
+        if _use_rs_gb and _bb_gb.MODE == "verify":
+            rs_ih, rs_dh, rs_zh, rs_own = _rs_gb.guard_burial_project_plan(
+                np.ascontiguousarray(e, dtype=np.float64),
+                np.ascontiguousarray(n, dtype=np.float64),
+                np.ascontiguousarray(sub, dtype=np.int64),
+                np.ascontiguousarray(seg_idx, dtype=np.int64),
+                np.ascontiguousarray(pxy[:, :2], dtype=np.float64),
+                np.ascontiguousarray(pz, dtype=np.float64),
+                np.ascontiguousarray(pa, dtype=np.float64),
+                np.ascontiguousarray(pab, dtype=np.float64),
+                np.ascontiguousarray(pl2, dtype=np.float64),
+                float(rh),
+                float(reach_out),
+                float(lift_f),
+                float(own_pad),
+                bool(a0),
+                bool(a1),
+            )
+            py_ih = np.concatenate([c[0] for c in chunks]) if chunks else np.empty(0, np.int64)
+            py_dh = np.concatenate([c[1] for c in chunks]) if chunks else np.empty(0, np.float64)
+            py_zh = np.concatenate([c[2] for c in chunks]) if chunks else np.empty(0, np.float64)
+            py_own = np.concatenate([c[3] for c in chunks]) if chunks else np.empty(0, bool)
+            if not np.array_equal(rs_ih, py_ih):
+                raise AssertionError("brf_fast guard_burial_project_plan ih diverged from Python")
+            if len(py_ih) and not np.allclose(rs_dh, py_dh, rtol=1e-12, atol=1e-12):
+                raise AssertionError("brf_fast guard_burial_project_plan dh diverged from Python")
+            if len(py_ih) and not np.allclose(rs_zh, py_zh, rtol=1e-12, atol=1e-12):
+                raise AssertionError("brf_fast guard_burial_project_plan zh diverged from Python")
+            if not np.array_equal(rs_own, py_own):
+                raise AssertionError("brf_fast guard_burial_project_plan own diverged from Python")
         if chunks:
             ih_all = np.concatenate([c[0] for c in chunks])
             dh_all = np.concatenate([c[1] for c in chunks])

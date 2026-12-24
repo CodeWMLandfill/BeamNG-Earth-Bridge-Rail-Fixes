@@ -2527,25 +2527,28 @@ def _refine_frontage(P, T, UV, M, RI, material, mask, repeat):
     added = np.concatenate(tris)
     return (np.concatenate(xyz), np.concatenate((T[keep], added)), np.concatenate(uvs),
             np.r_[M[keep], np.full(len(added), material)], np.r_[RI[keep], np.full(len(added), -1)])
-def _subdivide_marks_on_deck_kinks(P, UV, T, M, RI, fixed, mats, cell=2.0):
-    """Bisect fixed deck marking triangles whose chords sag or arch > 8 mm across grade breaks in fixed base triangles."""
-    if not len(T) or not fixed.any():
-        return P, UV, T, M, RI, fixed
-    m_arr = np.asarray(M, np.int64)
-    mark = np.array([LAYERS_OF_MAT.get(m) == {"mark"} or layer_of({"m": m}) == "mark" for m in mats], bool)[m_arr]
-    ot = mark & fixed
-    no_bt = np.array([overlay_material(m) or ("sidewalk" in str(m).lower()) for m in mats], bool)[m_arr]
-    bt = ~mark & ~no_bt & fixed
-    if not ot.any() or not bt.any():
-        return P, UV, T, M, RI, fixed
-    B, _ = _dedup_coplanar_upward_tris(P, T[bt], np.zeros(int(bt.sum()), np.int64), 0)
-    if not len(B):
-        return P, UV, T, M, RI, fixed
-    A, Bv, C = P[B[:, 0]], P[B[:, 1]], P[B[:, 2]]
+_BRF_BRIDGE = None
+_BRF_BRIDGE_LOADED = False
+
+
+def _get_brf_bridge():
+    global _BRF_BRIDGE, _BRF_BRIDGE_LOADED
+    if not _BRF_BRIDGE_LOADED:
+        _BRF_BRIDGE_LOADED = True
+        try:
+            import brf_bridge as _bb
+            _BRF_BRIDGE = _bb
+        except Exception:
+            _BRF_BRIDGE = None
+    return _BRF_BRIDGE
+
+
+def _subdivide_marks_on_deck_kinks_py(P, UV, T, M, RI, fixed, A, Bv, C, ot, cell=2.0):
+    """Pure-Python/NumPy reference for _subdivide_marks_on_deck_kinks."""
     lo = np.floor((np.minimum(np.minimum(A, Bv), C)[:, :2] - 0.5) / cell).astype(np.int64)
     hi = np.floor((np.maximum(np.maximum(A, Bv), C)[:, :2] + 0.5) / cell).astype(np.int64)
     grid = {}
-    for t in range(len(B)):
+    for t in range(len(A)):
         for gx in range(lo[t, 0], hi[t, 0] + 1):
             for gy in range(lo[t, 1], hi[t, 1] + 1):
                 grid.setdefault((gx, gy), []).append(t)
@@ -2660,6 +2663,59 @@ def _subdivide_marks_on_deck_kinks(P, UV, T, M, RI, fixed, mats, cell=2.0):
     P_out = np.vstack(P_list) if len(P_list) > 1 else P_list[0]
     UV_out = np.vstack(UV_list) if len(UV_list) > 1 else UV_list[0]
     return P_out, UV_out, T, M, RI, fixed
+
+
+def _subdivide_marks_on_deck_kinks(P, UV, T, M, RI, fixed, mats, cell=2.0):
+    """Bisect fixed deck marking triangles whose chords sag or arch > 8 mm across grade breaks in fixed base triangles."""
+    if not len(T) or not fixed.any():
+        return P, UV, T, M, RI, fixed
+    m_arr = np.asarray(M, np.int64)
+    mark = np.array([LAYERS_OF_MAT.get(m) == {"mark"} or layer_of({"m": m}) == "mark" for m in mats], bool)[m_arr]
+    ot = mark & fixed
+    no_bt = np.array([overlay_material(m) or ("sidewalk" in str(m).lower()) for m in mats], bool)[m_arr]
+    bt = ~mark & ~no_bt & fixed
+    if not ot.any() or not bt.any():
+        return P, UV, T, M, RI, fixed
+    B, _ = _dedup_coplanar_upward_tris(P, T[bt], np.zeros(int(bt.sum()), np.int64), 0)
+    if not len(B):
+        return P, UV, T, M, RI, fixed
+    A, Bv, C = P[B[:, 0]], P[B[:, 1]], P[B[:, 2]]
+    _bb = _get_brf_bridge()
+    _rust = _bb.brf_fast if (_bb is not None and _bb.HAS_RUST and _bb.MODE != "off") else None
+    if _rust is not None and hasattr(_rust, "subdivide_marks_on_deck_kinks"):
+        P_r, UV_r, T_r, added_src = _rust.subdivide_marks_on_deck_kinks(
+            np.ascontiguousarray(P, np.float64),
+            np.ascontiguousarray(UV, np.float64),
+            np.ascontiguousarray(T, np.int64),
+            np.ascontiguousarray(ot, bool),
+            np.ascontiguousarray(A, np.float64),
+            np.ascontiguousarray(Bv, np.float64),
+            np.ascontiguousarray(C, np.float64),
+            float(cell),
+        )
+        M_arr = np.asarray(M)
+        RI_arr = np.asarray(RI)
+        if len(added_src):
+            M_r = np.concatenate([M_arr, M_arr[added_src]])
+            RI_r = np.concatenate([RI_arr, RI_arr[added_src]])
+            fixed_r = np.concatenate([fixed, np.ones(len(added_src), bool)])
+        else:
+            M_r = M_arr.copy()
+            RI_r = RI_arr.copy()
+            fixed_r = fixed.copy()
+        if _bb.MODE == "verify":
+            P_p, UV_p, T_p, M_p, RI_p, fixed_p = _subdivide_marks_on_deck_kinks_py(
+                P, UV, T, M, RI, fixed, A, Bv, C, ot, cell=cell,
+            )
+            if not (np.array_equal(T_p, T_r) and np.array_equal(M_p, M_r)
+                    and np.array_equal(RI_p, RI_r) and np.array_equal(fixed_p, fixed_r)):
+                raise AssertionError("brf_fast subdivide_marks_on_deck_kinks topology diverged from Python")
+            if not (np.allclose(P_p, P_r, rtol=0.0, atol=1e-11)
+                    and np.allclose(UV_p, UV_r, rtol=0.0, atol=1e-11)):
+                raise AssertionError("brf_fast subdivide_marks_on_deck_kinks geometry diverged from Python")
+            return P_p, UV_p, T_p, M_p, RI_p, fixed_p
+        return P_r, UV_r, T_r.astype(T.dtype, copy=False), M_r, RI_r, fixed_r
+    return _subdivide_marks_on_deck_kinks_py(P, UV, T, M, RI, fixed, A, Bv, C, ot, cell=cell)
 
 
 def _align_rp_orig_arc_shift(mid0, mid_c, s0, s_cur_raw):
@@ -2974,11 +3030,31 @@ def _ctx_deck_tris(ctx, junctions=None, gr_corrs=None, other_decks=None):
     return np.concatenate(As), np.concatenate(Bs), np.concatenate(Cs)
 
 
+class _DeckGridDict(dict):
+    """Dict subclass carrying an optional native Rust DeckTriGrid handle."""
+    __slots__ = ("_rust_grid",)
+
+    def __init__(self, rust_grid=None):
+        super().__init__()
+        self._rust_grid = rust_grid
+
+
 def _build_deck_grid(A, Bv, C, cell=2.0, pad=1.45):
     """Build spatial hash grid mapping 2D cells to padded upward deck triangles."""
     lo = np.floor((np.minimum(np.minimum(A, Bv), C)[:, :2] - pad) / cell).astype(np.int64)
     hi = np.floor((np.maximum(np.maximum(A, Bv), C)[:, :2] + pad) / cell).astype(np.int64)
-    grid = {}
+    _bb = _get_brf_bridge()
+    _rust = _bb.brf_fast if (_bb is not None and _bb.HAS_RUST and _bb.MODE != "off") else None
+    rust_grid = None
+    if _rust is not None and hasattr(_rust, "DeckTriGrid"):
+        rust_grid = _rust.DeckTriGrid(
+            np.ascontiguousarray(A, np.float64),
+            np.ascontiguousarray(Bv, np.float64),
+            np.ascontiguousarray(C, np.float64),
+            float(cell),
+            float(pad),
+        )
+    grid = _DeckGridDict(rust_grid)
     for t in range(len(A)):
         for gx in range(lo[t, 0], hi[t, 0] + 1):
             for gy in range(lo[t, 1], hi[t, 1] + 1):
@@ -2986,8 +3062,8 @@ def _build_deck_grid(A, Bv, C, cell=2.0, pad=1.45):
     return grid
 
 
-def _pts_conflict_with_decks(pts, A, Bv, C, grid, cell=2.0, strict_v=True, fascia_edge=False, hi_dz_edge=0.17):
-    """True if any 3D query point lies inside a deck slab with conflicting z or stepped within 1.45 m of a deck edge."""
+def _pts_conflict_with_decks_py(pts, A, Bv, C, grid, cell=2.0, strict_v=True, fascia_edge=False, hi_dz_edge=0.17):
+    """Pure-Python/NumPy reference for _pts_conflict_with_decks."""
     for qpt in pts:
         vx, vy, vz = float(qpt[0]), float(qpt[1]), float(qpt[2])
         qcand = grid.get((int(np.floor(vx / cell)), int(np.floor(vy / cell))))
@@ -3025,6 +3101,27 @@ def _pts_conflict_with_decks(pts, A, Bv, C, grid, cell=2.0, strict_v=True, fasci
                     or ((dz_e < -0.015) & (dz_e >= -0.35)).any()):
                 return True
     return False
+
+
+def _pts_conflict_with_decks(pts, A, Bv, C, grid, cell=2.0, strict_v=True, fascia_edge=False, hi_dz_edge=0.17):
+    """True if any 3D query point lies inside a deck slab with conflicting z or stepped within 1.45 m of a deck edge."""
+    _bb = _get_brf_bridge()
+    _rust_grid = getattr(grid, "_rust_grid", None)
+    if _rust_grid is not None and _bb is not None and _bb.HAS_RUST and _bb.MODE != "off":
+        res_r = bool(_rust_grid.pts_conflict(pts, bool(strict_v), bool(fascia_edge), float(hi_dz_edge)))
+        if _bb.MODE == "verify":
+            res_p = _pts_conflict_with_decks_py(
+                pts, A, Bv, C, grid, cell=cell, strict_v=strict_v,
+                fascia_edge=fascia_edge, hi_dz_edge=hi_dz_edge,
+            )
+            if res_r != res_p:
+                raise AssertionError(f"brf_fast DeckTriGrid.pts_conflict diverged: rust={res_r} py={res_p}")
+            return res_p
+        return res_r
+    return _pts_conflict_with_decks_py(
+        pts, A, Bv, C, grid, cell=cell, strict_v=strict_v,
+        fascia_edge=fascia_edge, hi_dz_edge=hi_dz_edge,
+    )
 
 
 def _relax_deck_edges_for_skin(c_d, l_d, r_d, el, er, z_d, bk=None):
@@ -3274,7 +3371,7 @@ def _clip_tris_under_slabs(P, UV, T, M, cand_mask, A_sl, B_sl, C_sl, aux_tri=(),
         return P, UV, T, M, aux_tri, uvs2
     grid_sl = _build_deck_grid(A_sl, B_sl, C_sl, cell=2.0, pad=0.05)
 
-    def _buried_mask(pts3):
+    def _buried_mask_py(pts3):
         hit = np.zeros(len(pts3), dtype=bool)
         for pi in range(len(pts3)):
             vx, vy, vz = float(pts3[pi, 0]), float(pts3[pi, 1]), float(pts3[pi, 2])
@@ -3296,6 +3393,19 @@ def _clip_tris_under_slabs(P, UV, T, M, cand_mask, A_sl, B_sl, C_sl, aux_tri=(),
             if ((dz > min_dz) & (dz <= max_dz)).any():
                 hit[pi] = True
         return hit
+
+    def _buried_mask(pts3):
+        _bb = _get_brf_bridge()
+        _rg = getattr(grid_sl, "_rust_grid", None)
+        if _rg is not None and _bb is not None and _bb.HAS_RUST and _bb.MODE != "off" and hasattr(_rg, "buried_mask"):
+            hit_r = _rg.buried_mask(np.ascontiguousarray(pts3, np.float64), float(min_dz), float(max_dz))
+            if _bb.MODE == "verify":
+                hit_p = _buried_mask_py(pts3)
+                if not np.array_equal(hit_r, hit_p):
+                    raise AssertionError("brf_fast DeckTriGrid.buried_mask diverged from Python")
+                return hit_p
+            return hit_r
+        return _buried_mask_py(pts3)
 
     tv0 = P[T]
     x_lo = np.floor(tv0[:, :, 0].min(axis=1) / 2.0).astype(np.int64)
@@ -8694,9 +8804,8 @@ def _pier_clearance_ribbons(chunks):
     return out
 
 
-def _weld_parapets_to_tops(pp, tt, uu, mm, top_mi, side_mi, pier_mask=None):
-    """Weld non-pier DECK_SIDE barrier/parapet components (including sloping runs and mid-span trimmed runs)
-    onto their parent DECK_TOP superstructure while keeping genuine support piers distinct."""
+def _weld_parapets_to_tops_py(pp, tt, uu, mm, top_mi, side_mi, pier_mask=None):
+    """Pure-Python/NumPy reference for _weld_parapets_to_tops."""
     if not len(tt):
         return pp, tt, uu, mm
     top_mask = mm == top_mi
@@ -8832,6 +8941,38 @@ def _weld_parapets_to_tops(pp, tt, uu, mm, top_mi, side_mi, pier_mask=None):
     if len(tt_list) == 1:
         return pp, tt_list[0], uu_list[0], mm_list[0]
     return pp, np.vstack(tt_list), np.vstack(uu_list), np.concatenate(mm_list)
+
+
+def _weld_parapets_to_tops(pp, tt, uu, mm, top_mi, side_mi, pier_mask=None):
+    """Weld non-pier DECK_SIDE barrier/parapet components (including sloping runs and mid-span trimmed runs)
+    onto their parent DECK_TOP superstructure while keeping genuine support piers distinct."""
+    if not len(tt):
+        return pp, tt, uu, mm
+    _bb = _get_brf_bridge()
+    _rust = _bb.brf_fast if (_bb is not None and _bb.HAS_RUST and _bb.MODE != "off") else None
+    if _rust is not None and hasattr(_rust, "weld_parapets_to_tops"):
+        pm_arg = np.ascontiguousarray(pier_mask, dtype=bool) if pier_mask is not None else None
+        pp_r, tt_r, uu_r, mm_r = _rust.weld_parapets_to_tops(
+            np.ascontiguousarray(pp, np.float64),
+            np.ascontiguousarray(tt, np.int64),
+            np.ascontiguousarray(uu, np.float64),
+            np.ascontiguousarray(mm, np.int64),
+            int(top_mi),
+            int(side_mi),
+            pm_arg,
+        )
+        tt_r = tt_r.astype(tt.dtype, copy=False)
+        mm_r = mm_r.astype(mm.dtype, copy=False)
+        if _bb.MODE == "verify":
+            pp_p, tt_p, uu_p, mm_p = _weld_parapets_to_tops_py(pp, tt, uu, mm, top_mi, side_mi, pier_mask=pier_mask)
+            if not (np.array_equal(tt_p, tt_r) and np.array_equal(mm_p, mm_r)):
+                raise AssertionError("brf_fast weld_parapets_to_tops topology diverged from Python")
+            if not (np.allclose(pp_p, pp_r, rtol=0.0, atol=1e-11)
+                    and np.allclose(uu_p, uu_r, rtol=0.0, atol=1e-11)):
+                raise AssertionError("brf_fast weld_parapets_to_tops geometry diverged from Python")
+            return pp_p, tt_p, uu_p, mm_p
+        return pp_r, tt_r, uu_r, mm_r
+    return _weld_parapets_to_tops_py(pp, tt, uu, mm, top_mi, side_mi, pier_mask=pier_mask)
 
 
 def _reconcile_parapet_heights(specs):

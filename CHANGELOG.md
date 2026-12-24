@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.0
+
+### Native Rust Acceleration With Automatic Python Fallback
+- **Pure-Rust Stage 0-2 and Stage 1D kernels:** The bridge, deck, and burial-planning hot paths now run through a native `brf_fast` module (core version 5, including the `guard_burial_project_plan` kernel). Output is identical to the Python implementation; when the native module is unavailable the add-on falls back to Python/NumPy automatically.
+- **Embedded, verified binaries:** Native builds for Windows x64 and Linux x64 ship inside the single-file add-on and are SHA-256-verified before they are loaded. There are no external runtime dependencies and nothing extra to install.
+- **`BNE_BRF_RUST` control:** Set `BNE_BRF_RUST=on`, `off`, or `verify` to force the native path, force the Python path, or run both and compare results.
+- **Patcher support:** `patch_server.py` now treats `brf_bridge` and `brf_fast_bin` as part of the full `server_v5` overlay so they are bundled, signature-audited, and restored byte-exact like every other overlay module.
 ## v0.7.6
 
 ### Wave 49-71 Stepped-Median Context Skin Parity, Overlap-Trim Mark Clip, Tight-Curve Unfold, Tunnel Sidewall Cull, Headwall Grade Lift, Stepped-Deck Per-Tri Seam Guard, Truss Beam Dedup, Steep Sliver Flip, One-Sided & Sub-2cm Dimple Fairing, Ground-Trim `_rp_orig` Sync, Abutment Fill Ratchet Guard, Signed Underpass Floors & Loop-Ramp Approach Cap
