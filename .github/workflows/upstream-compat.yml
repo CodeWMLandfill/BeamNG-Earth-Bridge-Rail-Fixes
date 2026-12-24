@@ -136,10 +136,11 @@ jobs:
               info = patch_server.inspect_target(exe)
               print('Inspect result:', json.dumps(info, indent=2))
               if not info['compatible']:
-                  raise SystemExit(f'Upstream executable incompatible ({tag}): {info[\"reason\"]}')
+                  reason = info.get('reason')
+                  raise SystemExit(f'Upstream executable incompatible ({tag}): {reason}')
 
               # 0. Strict AST PYZ-import allowlist audit for active server overlay
-              mode_to_sub = {'direct': 'server', 'server_v2': 'server_v2', 'server_v3': 'server_v3', 'server_v4': 'server_v4'}
+              mode_to_sub = {'direct': 'server', 'server_v2': 'server_v2', 'server_v3': 'server_v3', 'server_v4': 'server_v4', 'server_v5': 'server_v5'}
               ov_sub = mode_to_sub.get(info.get('solverMode') or '')
               if ov_sub and (payload_dir / ov_sub).is_dir():
                   s0, _t0, _c0, _p0, _l0, e0 = patch_server.archive_entries(orig_bytes)
