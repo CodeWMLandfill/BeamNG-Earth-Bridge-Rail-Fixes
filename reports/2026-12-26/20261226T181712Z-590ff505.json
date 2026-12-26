@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "id": "20261226T181712Z-590ff505",
+  "createdAt": "2026-12-26T18:17:12.269Z",
+  "lat": 39.420423,
+  "lon": -104.888427,
+  "kind": "bridge",
+  "addonId": "beamng-earth-bridge-rail-fixes",
+  "sourceMod": "bridge-rail-fixes",
+  "summary": "In-game bridge report @ 39.42042, -104.88843",
+  "note": "Captured with Ctrl+Shift+B silent 1-hotkey reporter. [loading_incomplete: queued_road_tiles]",
+  "earthVersion": "1.11.6-beta",
+  "addonVersion": "0.8.0",
+  "bridgeFixesInstalled": true,
+  "bridgeFixesState": "active",
+  "bridgeFixesVersion": "0.8.0",
+  "headingDeg": 296.47,
+  "altM": 1835.83,
+  "speedMs": 0.03,
+  "camera": {
+    "forward": [
+      -0.89637236205544,
+      0.44296248186152,
+      -0.017344399852215
+    ],
+    "pos": [
+      -1586.4716817094,
+      8927.6899204834,
+      1830.5317554478
+    ]
+  },
+  "nearest": {
+    "loading": {
+      "reason": "queued_road_tiles",
+      "roadsQueued": 71
+    },
+    "experimentalFlags": [
+      "roadSigns",
+      "expDropRails",
+      "expEntranceFlares",
+      "expPriorityStops",
+      "expRoughDirt",
+      "expGradeGuard",
+      "expCliffWalls",
+      "expWinter",
+      "expWetRoads",
+      "expLeafCycle",
+      "expLocalSnow",
+      "expLocalRoadState"
+    ]
+  },
+  "experimentalFlags": [
+    "roadSigns",
+    "expDropRails",
+    "expEntranceFlares",
+    "expPriorityStops",
+    "expRoughDirt",
+    "expGradeGuard",
+    "expCliffWalls",
+    "expWinter",
+    "expWetRoads",
+    "expLeafCycle",
+    "expLocalSnow",
+    "expLocalRoadState"
+  ],
+  "loading_incomplete": true,
+  "loading_reason": "queued_road_tiles",
+  "screenshotPath": "screenshots/2026-12-26/20261226T181712Z-590ff505.jpg"
+}
