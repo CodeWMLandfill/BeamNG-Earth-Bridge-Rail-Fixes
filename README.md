@@ -1,8 +1,21 @@
-# BeamNG.Earth - Bridge, Rail & Tunnel Fixes
+# BeamNG.Earth - Bridge, Rail & Tunnel Fixes (Retired / Archived)
 
-Fixes broken bridges, ramps, piers, divided highways, railway crossings, tunnel portals, multi-bore tunnel clearance, and lane transitions in **BeamNG.Earth**, and includes an optional **`Ctrl+Shift+B`** hotkey to flag bad spots while driving without pausing.
+> **Project Retired -- Please Use Stock BeamNG.Earth (`v1.11.6-beta.dev.809+` / Next Beta):**
+> Huge thanks to **TecnaGamer** and the **BeamNG.Earth** community contributors for an incredible December engineering push! Upstream `BeamNG.Earth` (`v1.11.6-beta.dev.809+` and newer) has natively absorbed the vast majority of the bridge, pier, ramp, railway, tunnel, and building fixes this add-on originally addressed -- alongside our own merged upstream pull requests ([`#1660`](https://github.com/TecnaGamer/BeamNG.Earth/pull/1660), [`#1661`](https://github.com/TecnaGamer/BeamNG.Earth/pull/1661), [`#1662`](https://github.com/TecnaGamer/BeamNG.Earth/pull/1662), [`#2196`](https://github.com/TecnaGamer/BeamNG.Earth/pull/2196), [`#2197`](https://github.com/TecnaGamer/BeamNG.Earth/pull/2197), [`#2198`](https://github.com/TecnaGamer/BeamNG.Earth/pull/2198)) and our final upstream PR for detached-house front-porch road clearance ([`#2493`](https://github.com/TecnaGamer/BeamNG.Earth/pull/2493)).
+>
+> - **Do NOT install this add-on on `BeamNG.Earth v1.11.6-beta.dev.809+` or newer (`earthfast` native ABI `> 703`):** Its solver overlay is intentionally disabled past native ABI `703`, and upstream's native Rust road/bridge/tunnel pipelines supersede it.
+> - **Already installed?** Use the **Uninstall / Restore Original App** steps right below before updating to the latest **BeamNG.Earth**.
 
-> **Work in Progress - Accelerated by Community Reports:** This add-on **does not fix every bridge, railway, and tunnel in the game**. Because **BeamNG.Earth** generates roads, bridges, railways, and tunnels across the entire world, this project is an active work in progress that is **accelerated by community bug reporting**. When you run into a broken bridge, overpass, railway crossing, or tunnel portal, press **`Ctrl+Shift+B`** while driving to report it so that structural pattern can be fixed in future updates.
+## Uninstall / Restore Original App (Recommended Before Updating)
+
+- **Inside BeamNG.Earth:** Open **Add-ons** -> **Options**, choose **`Restore original app`**, click **Save**, click **Start**, and restart **BeamNG.Earth**.
+- **Standalone:** Double-click **`1_Click_Uninstall.bat`** on Windows, or run **`./1_Click_Uninstall.sh`** (`python3 beamng_earth_bridge_rail_fixes.py uninstall`) on Linux, to restore the original **BeamNG.Earth** byte-for-byte (SHA-256 verified).
+
+---
+
+*Historical archive documentation below (for legacy `v1.9.1-beta.dev.424` through `v1.11.6-beta` / `dev.776` installs only).*
+
+Fixes broken bridges, ramps, piers, divided highways, railway crossings, tunnel portals, multi-bore tunnel clearance, and lane transitions in legacy **BeamNG.Earth** builds, and included an optional **`Ctrl+Shift+B`** hotkey to flag bad spots while driving without pausing.
 
 ## Global Feature & Archetype Completion Metrics
 
@@ -69,4 +82,4 @@ Press **`Ctrl+Shift+B`** anytime while driving to silently send a quick screensh
 ## Requirements
 
 - **Windows 10 or 11** (`64-bit`) or **Linux** (`x86_64`, native **BeamNG.Earth** `AppImage` / source + native Linux **BeamNG.drive**).
-- **BeamNG.Earth v1.9.1-beta.dev.424** through **v1.11.3-beta** and **dev.728+**, with automatic compatibility fallback for newer preview builds (older pre-`dev.424` builds are skipped safely with a clear notice).
+- **Legacy compatibility ceiling:** **BeamNG.Earth v1.9.1-beta.dev.424** through **v1.11.6-beta** / **dev.776** (`earthfast` native ABI `<= 703`). **Do NOT install on `v1.11.6-beta.dev.809+` or newer** -- use stock **BeamNG.Earth** instead.
